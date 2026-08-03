@@ -115,7 +115,7 @@ pub(super) fn on_connected(
 ///
 /// This gate answers "does pausing release the firewall at all?" — it does not
 /// answer "is anyone else still protected?". That second question is
-/// [`decide_kill_switch_teardown`], shared with the destroy path.
+/// [`crate::app::signal_handlers::decide_kill_switch_teardown`], shared with the destroy path.
 fn should_teardown_on_pause(enable_kill_switch: bool, block_during_pause: bool) -> bool {
     enable_kill_switch && !block_during_pause
 }

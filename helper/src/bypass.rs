@@ -345,8 +345,9 @@ pub async fn teardown_routing() -> Result<()> {
     Ok(())
 }
 
-/// Classify a canonical CIDR by family. Reuses parsing logic equivalent to
-/// service::canonicalize_cidr — kept local to avoid a cross-module dep loop.
+/// Classify a canonical CIDR by family. Parses locally (only the address
+/// family is needed, not a full host-bit-mask canonicalization) rather than
+/// calling `validation::canonicalize_cidr`.
 fn cidr_is_v6(cidr: &str) -> Result<bool> {
     let (addr_str, _) = cidr
         .split_once('/')

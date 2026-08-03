@@ -453,7 +453,7 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
 }
 
 /// Cheap in-process syntax check for the entry field. Mirrors the
-/// *parse* portion of `helper/src/service.rs::canonicalize_cidr` —
+/// *parse* portion of `helper/src/validation.rs::canonicalize_cidr` —
 /// rejects unparseable inputs, prefix-zero, and out-of-range prefixes.
 /// Does NOT replicate semantic rejections (loopback / multicast / etc.)
 /// — those run helper-side on Add/Update click via `ValidateBypassCidrs`.

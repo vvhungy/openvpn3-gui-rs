@@ -21,7 +21,7 @@ const RFC1918: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16";
 /// Writes to a String never fails, so the `writeln!` results are discarded.
 /// Caller is expected to validate `interface` and IP literals before calling
 /// — this function performs no sanitisation. Bypass CIDRs MUST be canonical
-/// (host bits masked) per `service::canonicalize_cidr` — they are inlined
+/// (host bits masked) per `validation::canonicalize_cidr` — they are inlined
 /// into named-set element lists verbatim.
 pub fn add_rules_script(
     interface: &str,
