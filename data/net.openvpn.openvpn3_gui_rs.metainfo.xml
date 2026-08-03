@@ -57,6 +57,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.7" date="2026-08-03">
+      <description>
+        <p>Internal testability and documentation-accuracy hardening. No user-facing or behavior change.</p>
+        <ul>
+          <li>Code structure: the kill-switch helper's most complex input-validation function (canonicalize CIDR addresses) was decomposed from one 19-complexity routine into a thin coordinator plus three pure, independently testable helpers (shared-address rejection, IPv4 normalization, IPv6 normalization).</li>
+          <li>Testing: the host-bit-masking logic that collapses a CIDR to its network address is now unit-tested directly (previously exercised only indirectly through the duplicate-detection path), along with the link-local boundary. The log-export filename sanitizer — previously in a module with no tests — gained coverage for path-traversal, shell-metacharacter, and extension-masquerade cases. The suite grew to 459 tests (helper canonicalization +13, log-export sanitizer +7).</li>
+          <li>Documentation: four stale source-path references left behind by an earlier module move were corrected, and a broken cross-module documentation link was resolved.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.6" date="2026-08-03">
       <description>
         <p>Internal reliability, testability, and packaging hardening. No user-facing behavior change.</p>
