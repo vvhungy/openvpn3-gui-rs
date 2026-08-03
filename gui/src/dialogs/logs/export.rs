@@ -86,3 +86,49 @@ fn sanitize_filename(name: &str) -> String {
         })
         .collect()
 }
+#[cfg(test)]
+mod tests {
+    use super::sanitize_filename;
+
+    #[test]
+    fn empty_is_empty() {
+        assert_eq!(sanitize_filename(""), "");
+    }
+
+    #[test]
+    fn alnum_underscore_dash_pass_through() {
+        assert_eq!(sanitize_filename("VPN_Log-1"), "VPN_Log-1");
+    }
+
+    #[test]
+    fn dot_is_replaced() {
+        // A dot in a filename lets a crafted name masquerade as a different
+        // extension or as a hidden file — collapse it to a safe char.
+        assert_eq!(sanitize_filename("my.log"), "my_log");
+        assert_eq!(sanitize_filename(".hidden"), "_hidden");
+    }
+
+    #[test]
+    fn path_separators_are_replaced() {
+        assert_eq!(sanitize_filename("a/b"), "a_b");
+        assert_eq!(sanitize_filename("a\\b"), "a_b");
+    }
+
+    #[test]
+    fn path_traversal_collapses() {
+        // "../" → three unsafe chars → three underscores (no traversal survives).
+        assert_eq!(sanitize_filename("../"), "___");
+        assert_eq!(sanitize_filename("../../etc"), "______etc");
+    }
+
+    #[test]
+    fn space_and_shell_metachars_are_replaced() {
+        assert_eq!(sanitize_filename("my log"), "my_log");
+        assert_eq!(sanitize_filename(";|&"), "___");
+    }
+
+    #[test]
+    fn non_ascii_is_replaced() {
+        assert_eq!(sanitize_filename("café"), "caf_");
+    }
+}
