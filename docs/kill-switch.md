@@ -25,12 +25,14 @@ Two-layer system for protecting user traffic when a VPN tunnel drops:
 
 A system D-Bus service running as root, activated on first call.
 
-- **`service.rs`** — D-Bus interface with `AddRules` and `RemoveRules`
-  methods. Validates all inputs before generating nft rules.
+- **`service.rs`** — D-Bus interface with `ApplyRules` and `RemoveRules`
+  methods (plus `AddRules`, the single-tunnel form older GUIs call).
+  Validates all inputs before generating nft rules.
 - **`nft.rs`** — Pure nft rule generator. Produces nft scripts for a
   dedicated `inet openvpn3_killswitch` table.
 - **`watcher.rs`** — Monitors the GUI's D-Bus bus name. Auto-removes rules
-  if the GUI disappears (crash, force-kill).
+  and bypass routes if the GUI disappears (quit, crash, force-kill), whichever
+  of the two is active.
 
 ### GUI proxy (`gui/src/dbus/killswitch.rs`)
 
@@ -49,10 +51,15 @@ A dedicated `inet` table — `openvpn3_killswitch` — holds all rules. This
 isolates them from ufw/firewalld and means cleanup is a single
 `nft delete table` command.
 
-**`AddRules(interface, vpn_server_ips, allow_lan)` emits:**
+**`ApplyRules(interfaces, vpn_server_ips, allow_lan)` emits:**
+
+The table is global and drops whatever it doesn't list, so the GUI always passes
+every connected VPN (`sync_kill_switch`), not just the one that changed. With a
+helper older than 0.4.7 it falls back to `AddRules`, which protects one at a
+time.
 
 The script is an **atomic replace**: nft applies a whole `-f` input as one
-transaction, so `AddRules` prepends an ensure-exists + teardown of any prior
+transaction, so the script prepends an ensure-exists + teardown of any prior
 table before rebuilding. This eliminates the no-enforcement window a separate
 remove-then-add pair would leave on every re-apply (reconnect, mid-session
 toggle, auto-reconnect). On first apply the teardown is a no-op.
@@ -68,7 +75,7 @@ table inet openvpn3_killswitch {
         ip  daddr { <ipv4 server ips> } accept
         ip6 daddr { <ipv6 server ips> } accept    # only if list non-empty
         ip  daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept    # if allow-lan
-        oifname "<interface>" accept
+        oifname "<interface>" accept              # one line per tunnel
     }
 }
 ```
@@ -76,10 +83,12 @@ table inet openvpn3_killswitch {
 **`RemoveRules()` emits:**
 
 ```nft
+add table inet openvpn3_killswitch
 delete table inet openvpn3_killswitch
 ```
 
-(idempotent — helper swallows "no such table" errors)
+(idempotent — the first line makes the delete succeed without a table, so any
+error is real. It is reported, and the GUI warns that traffic may stay blocked)
 
 ### Why each base rule
 
@@ -122,7 +131,8 @@ Security
 When `enable-kill-switch=true` and a session transitions to `ConnConnected`:
 
 1. Query `Session.device_name` and `Session.connected_to` via D-Bus.
-2. Call `killswitch::add_rules(device_name, [server_ip], allow_lan)`.
+2. Do so for every connected session, then call
+   `killswitch::add_rules(device_names, server_ips, allow_lan)`.
 3. Helper has replace semantics — re-firing on Reconnect is safe.
 
 ### On expected disconnect (user clicks Disconnect)
@@ -165,6 +175,8 @@ Flipping the kill-switch checkbox in Preferences takes immediate effect:
 
 - **ON** → rules applied for all currently-connected sessions.
 - **OFF** → rules removed immediately.
+- **Allow LAN or the bypass list changed while ON** → rules reloaded. Bypass
+  routes and list go first, since loading the rules writes that list into them.
 
 ### Cold start
 
@@ -236,9 +248,9 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
   the user is locked out of the internet. Mitigation: the helper watches
   the GUI's D-Bus name and auto-removes rules if the name disappears.
 - **Race condition on reconnect:** Old tunnel down, new tunnel not yet up.
-  Rules from old tunnel may block the new connection attempt. Mitigation:
-  the helper allows traffic to all VPN server IPs from the config, not
-  just the currently connected one.
+  Rules from old tunnel may block the new connection attempt. Partial
+  mitigation: the address of the server that was connected stays allowed. Other
+  servers in the profile are not.
 - **Split-tunnel coexistence (implemented):** kill-switch and split-tunnel
   share the `inet openvpn3_killswitch` table. The helper installs
   `bypass_set` / `bypass_set_v6` nft sets accepted before the catch-all
@@ -262,10 +274,11 @@ still receive metadata.
 For IPv4-only tunnels, `policy drop` on the `inet` output chain naturally
 catches IPv6 leaks. No blanket "drop all IPv6" rule needed.
 
-**DNS during reconnect window:** helper takes pre-resolved IPs. The GUI
-resolves the config's `<remote>` hostname before calling `AddRules`.
-Resolution happens *before* rules are applied, so no DNS allowance is
-needed in the ruleset.
+**DNS during reconnect window:** the rules hold only the addresses of the
+connected servers, and make no exception for DNS, which would leak lookups. A
+profile that names its server by hostname can therefore reconnect only if the
+name still resolves: from cache, or through a LAN resolver with "Allow LAN" on.
+Otherwise the reconnect fails and the user has to Dismiss first.
 
 ## Distro constraints
 
