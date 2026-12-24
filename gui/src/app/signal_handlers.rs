@@ -356,9 +356,13 @@ async fn run_teardown(
 }
 
 /// Release what an unexpectedly dropped tunnel left behind, after the user
-/// chose Dismiss. The notification is persistent, so decide from the sessions
+/// chose Dismiss, or Unblock Internet in the tray menu. The notification is persistent, so decide from the sessions
 /// that are up now: a tunnel connected since then keeps its protection.
 pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
+    // From the menu, the notification asking the same is still up.
+    if let Some((config_path, _)) = LAST_LOST.lock().ok().and_then(|mut last| last.take()) {
+        crate::dialogs::withdraw_reconnect_notification(&config_path);
+    }
     let sessions = super::status_handler::protection_snapshot(tray);
     // No path to exclude: a destroyed session no longer reads as connected.
     let teardown = decide_kill_switch_teardown("", false, sessions);

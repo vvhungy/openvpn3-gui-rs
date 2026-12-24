@@ -117,6 +117,7 @@ pub(crate) async fn sync_kill_switch(
         return Ok(KillSwitchSync::HelperMissing);
     }
     tray.update(|t| {
+        t.firewall_up = true;
         for path in &protected {
             if let Some(s) = t.sessions.get_mut(path) {
                 s.kill_switch_active = true;
@@ -171,6 +172,7 @@ async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
     let had_rules = crate::dbus::killswitch::rules_active();
     if crate::dbus::killswitch::remove_rules().await {
         tray.update(|t| {
+            t.firewall_up = false;
             for s in t.sessions.values_mut() {
                 s.kill_switch_active = false;
             }

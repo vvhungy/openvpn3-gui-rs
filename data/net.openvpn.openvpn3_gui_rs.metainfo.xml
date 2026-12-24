@@ -90,7 +90,8 @@
           <li>Notifications: split-tunneling warnings go away once it is off, and quitting no longer leaves a "Kill-Switch Active" notification behind.</li>
           <li>Preferences: choosing a profile to connect at startup no longer changes which one counts as most recent.</li>
           <li>Kill-switch: after a VPN is lost, closing the sign-in window, choosing Reconnect in the tray or OpenVPN3's session service going idle no longer removes the firewall. Only Dismiss, Disconnect, turning the kill-switch off or quitting does.</li>
-          <li>Testing: the suite grew to 520 tests, and CI now also builds and tests the kill-switch helper.</li>
+          <li>Kill-switch: while traffic is blocked and no VPN is connected, the tray menu says so and offers Unblock Internet.</li>
+          <li>Testing: the suite grew to 524 tests, and CI now also builds and tests the kill-switch helper.</li>
         </ul>
       </description>
     </release>

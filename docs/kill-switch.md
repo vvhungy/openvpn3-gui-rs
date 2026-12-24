@@ -157,6 +157,9 @@ ones replace them in one step.
 4. **Dismiss** — releases the rules, internet restored. Decided from the sessions
    up at that moment (`dismiss_drop`): if another protected tunnel is connected,
    the rules are rebound to it instead.
+5. The tray menu shows "Kill-switch: Blocking all traffic" with **Unblock
+   Internet**, which does the same as Dismiss, for as long as the rules are up and
+   no VPN is connected. A notification can be closed or dropped by the desktop.
 
 Until then nothing but turning the kill-switch off or quitting lifts the block.
 Closing the sign-in window of a reconnect only ends that attempt, and asks again
