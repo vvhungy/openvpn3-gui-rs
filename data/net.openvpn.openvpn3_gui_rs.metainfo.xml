@@ -81,7 +81,15 @@
           <li>Split tunneling: networks removed while disconnected are no longer still allowed through the firewall on the next connection.</li>
           <li>Preferences: deleting a bypass network while editing it no longer crashes the app.</li>
           <li>Packaging: members of the wheel group (the usual administrators on Fedora and Arch) can now use the kill-switch helper.</li>
-          <li>Testing: the suite grew to 508 tests, and CI now also builds and tests the kill-switch helper.</li>
+          <li>Packaging: the kill-switch helper now declares the iproute2 tools it needs, and recommends conntrack.</li>
+          <li>Kill-switch: disconnecting one VPN while another is still connecting no longer removes the new one's protection.</li>
+          <li>Kill-switch: if disconnecting fails, a later loss of that VPN no longer lets traffic out.</li>
+          <li>Kill-switch: the tray shows the right setting even if OpenVPN3 starts late.</li>
+          <li>Sign-in: the browser opens once instead of twice, the sign-in address is no longer written to the log, and the sign-in window closes when its connection ends.</li>
+          <li>Import: a profile is no longer accepted unchecked when OpenVPN3 fails to answer.</li>
+          <li>Notifications: split-tunneling warnings go away once it is off, and quitting no longer leaves a "Kill-Switch Active" notification behind.</li>
+          <li>Preferences: choosing a profile to connect at startup no longer changes which one counts as most recent.</li>
+          <li>Testing: the suite grew to 516 tests, and CI now also builds and tests the kill-switch helper.</li>
         </ul>
       </description>
     </release>
