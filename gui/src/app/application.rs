@@ -2,6 +2,9 @@
 //!
 //! No testable pure surface — GTK Application bootstrap and signal wiring.
 
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
 use futures::StreamExt;
 use gio::ApplicationFlags;
 use glib::ExitCode;
@@ -60,22 +63,42 @@ impl Application {
         // Keep a sender clone for signal handlers (reconnect notifications etc.)
         let action_tx_for_signals = action_tx.clone();
 
-        // Spawn the ksni tray using the blocking API (spawns its own thread)
-        let tray_handle = {
-            use ksni::blocking::TrayMethods;
-            let tray = VpnTray::new(action_tx);
-            tray.assume_sni_available(true).spawn()?
-        };
-        info!("Tray indicator spawned");
+        // Filled in by the startup signal, which only the primary instance gets.
+        // A second launch just hands its files over and exits; spawning a tray
+        // for it would leave an icon whose menu does nothing.
+        let tray_slot: Rc<OnceCell<ksni::blocking::Handle<VpnTray>>> = Rc::default();
+        let startup_error: Rc<RefCell<Option<anyhow::Error>>> = Rc::default();
+        let hold = Rc::new(RefCell::new(None));
 
         // --- Startup signal ---
         let dbus_conn = dbus_connection.clone();
         let settings_clone = settings.clone();
-        let tray_handle_clone = tray_handle.clone();
-        let action_rx = std::cell::RefCell::new(Some(action_rx));
+        let tray_slot_for_startup = tray_slot.clone();
+        let startup_error_out = startup_error.clone();
+        let hold_slot = hold.clone();
+        let action_rx = RefCell::new(Some(action_rx));
 
         gtk_app.connect_startup(move |gtk_app| {
             info!("Application startup");
+
+            // Keep running without a visible window.
+            *hold_slot.borrow_mut() = Some(gtk_app.hold());
+
+            // The blocking API runs the tray on its own thread.
+            let tray_handle_clone = {
+                use ksni::blocking::TrayMethods;
+                let tray = VpnTray::new(action_tx.clone());
+                match tray.assume_sni_available(true).spawn() {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        *startup_error_out.borrow_mut() = Some(e.into());
+                        gtk_app.quit();
+                        return;
+                    }
+                }
+            };
+            let _ = tray_slot_for_startup.set(tray_handle_clone.clone());
+            info!("Tray indicator spawned");
 
             // Register bundled icons so adw::AboutWindow (and any icon-name
             // lookup) finds them both when running from the build directory
@@ -225,8 +248,10 @@ impl Application {
 
         // --- Open signal (file associations) ---
         let dbus_conn = dbus_connection.clone();
-        let tray_for_open = tray_handle.clone();
         gtk_app.connect_open(move |app, files, _hint| {
+            let Some(tray_for_open) = tray_slot.get() else {
+                return;
+            };
             let parent = app.windows().into_iter().next();
             for file in files {
                 if let Some(path) = file.path() {
@@ -279,10 +304,13 @@ impl Application {
             }
         });
 
-        let _hold = gtk_app.hold();
         // Not `run()`: that forwards the raw command line, and GApplication
         // exits with "Unknown option" on our own flags.
         let code = gtk_app.run_with_args(&args.gtk_argv);
-        Ok(code)
+        drop(hold.take());
+        match startup_error.take() {
+            Some(e) => Err(e),
+            None => Ok(code),
+        }
     }
 }
