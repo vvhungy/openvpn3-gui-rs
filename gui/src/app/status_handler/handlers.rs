@@ -340,45 +340,56 @@ pub(super) fn handle_auth_failed(
         // Reset this config's retry budget so the user can reconnect within
         // the 5-min window (otherwise the path-keyed counter stays at/near MAX
         // and the next wrong password instantly disconnects again).
-        // disconnect_with_message no longer clears the counter (it doesn't
-        // receive the path); clear it here instead.
         if let Ok(mut attempts) = crate::app::credential_handler::CREDENTIAL_ATTEMPTS.lock() {
             attempts.remove(&config_path);
         }
-        glib::spawn_future_local(async move {
-            crate::app::session_ops::disconnect_with_message(
-                &dbus_conn,
-                &session_path,
-                "Authentication Failed",
-                &format!(
-                    "Too many failed attempts for '{}'. Session disconnected.",
-                    config_name
-                ),
-            )
-            .await;
-        });
+        // Never "was connected": auto-reconnecting with credentials the server
+        // just refused would only prompt again.
+        disconnect_failed_session(
+            &dbus_conn,
+            &session_path,
+            false,
+            "Authentication Failed",
+            format!(
+                "Too many failed attempts for '{}'. Session disconnected.",
+                config_name
+            ),
+        );
     }
 }
 
-/// Disconnect `path` asynchronously and surface `title`/`body` to the user.
+/// Disconnect a session the backend reported as failed and surface
+/// `title`/`body` to the user.
 ///
-/// Owns the clone-and-spawn pattern shared by the failure/error handlers below:
-/// every session-level disconnect-with-notification now routes through one
-/// place, so a future fix (e.g. clearing kill-switch state on failure) lands
-/// once instead of drifting between two copies.
-pub(super) fn disconnect_with_notification(
+/// Every failure/error disconnect goes through here so it is marked as a
+/// failure, not as user-initiated — SessDestroyed then keeps the kill-switch
+/// up instead of releasing it.
+fn disconnect_failed_session(
     conn: &zbus::Connection,
     path: &str,
+    was_connected: bool,
     title: &str,
     body: String,
 ) {
+    crate::app::session_ops::record_session_failure(path, was_connected);
     let session_path = path.to_string();
     let dbus_conn = conn.clone();
     let title = title.to_string();
     glib::spawn_future_local(async move {
-        crate::app::session_ops::disconnect_with_message(&dbus_conn, &session_path, &title, &body)
+        crate::app::session_ops::disconnect_and_notify(&dbus_conn, &session_path, &title, &body)
             .await;
     });
+}
+
+/// Whether this session's tunnel was ever up. `connected_at` can be missing
+/// when Connected was the first signal seen, so the kill-switch flag counts too.
+fn had_connected(tray: &ksni::blocking::Handle<VpnTray>, path: &str) -> bool {
+    tray.update(|t| {
+        t.sessions
+            .get(path)
+            .is_some_and(|s| s.connected_at.is_some() || s.kill_switch_active)
+    })
+    .unwrap_or(false)
 }
 
 /// Connection failure on `path`: disconnect the session with a user-facing message.
@@ -389,9 +400,10 @@ pub(super) fn handle_conn_failed(
 ) {
     warn!("Connection failed for session {}", path);
     let config_name = crate::tray::session_config_name(tray_for_status, path);
-    disconnect_with_notification(
+    disconnect_failed_session(
         conn,
         path,
+        had_connected(tray_for_status, path),
         "Connection Failed",
         format!("Connection failed for '{}'. Please try again.", config_name),
     );
@@ -417,7 +429,13 @@ pub(super) fn handle_session_error(
     } else {
         format!("VPN error for '{}': {}", config_name, message)
     };
-    disconnect_with_notification(conn, path, "VPN Error", body);
+    disconnect_failed_session(
+        conn,
+        path,
+        had_connected(tray_for_status, path),
+        "VPN Error",
+        body,
+    );
 }
 
 #[cfg(test)]

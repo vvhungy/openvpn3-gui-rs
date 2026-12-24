@@ -17,6 +17,32 @@ pub(crate) static USER_DISCONNECTED: std::sync::LazyLock<std::sync::Mutex<HashSe
 pub(crate) static AUTH_RETRY_SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
+/// Session paths the app is tearing down because the backend reported an error,
+/// with whether the tunnel had been up. Not a user request to drop protection:
+/// counting these as `USER_DISCONNECTED` released the firewall at the moment
+/// the tunnel died. Drained on SessDestroyed.
+static FAILED_SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Mark a session as failed. Call before spawning the disconnect so
+/// SessDestroyed can't be handled ahead of the marker. Poison-tolerant: an
+/// unmarked session reads as an unexpected drop, which keeps the firewall up.
+pub(crate) fn record_session_failure(session_path: &str, was_connected: bool) {
+    if let Ok(mut m) = FAILED_SESSIONS.lock() {
+        // Sticky: a session often reports several errors, and the tray entry
+        // that proves it was up may be gone by the later ones.
+        *m.entry(session_path.to_string()).or_default() |= was_connected;
+    }
+}
+
+/// Consume the failure marker: `Some(was_connected)` if the app ended the session.
+pub(crate) fn take_session_failure(session_path: &str) -> Option<bool> {
+    FAILED_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(session_path))
+}
+
 /// Last stall-driven auto-reconnect attempt, keyed by **config_path** — the
 /// stable identity across a session's destroy/recreate cycle. A stall-driven
 /// disconnect tears down the session (SessDestroyed) and the reconnect builds a
@@ -265,8 +291,11 @@ pub(crate) async fn resume_session(
     Ok(())
 }
 
-/// Disconnect a session and show an error notification.
+/// Disconnect a session at the user's request (e.g. a cancelled credentials
+/// dialog) and show an error notification.
 /// Marks the session as user-initiated so SessDestroyed won't show a redundant reconnect prompt.
+/// For backend errors use [`record_session_failure`] + [`disconnect_and_notify`]:
+/// the user-initiated marker also releases the kill-switch.
 pub(crate) async fn disconnect_with_message(
     dbus: &zbus::Connection,
     session_path: &str,
@@ -287,6 +316,17 @@ pub(crate) async fn disconnect_with_message(
     } else {
         warn!("USER_DISCONNECTED lock poisoned — SessDestroyed may show reconnect prompt");
     }
+    disconnect_and_notify(dbus, session_path, title, message).await;
+}
+
+/// Disconnect a session and show an error notification, without classifying
+/// why it ended.
+pub(crate) async fn disconnect_and_notify(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    title: &str,
+    message: &str,
+) {
     if let Err(e) = session_action(dbus, session_path, "disconnect").await {
         error!("Failed to disconnect session {}: {}", session_path, e);
     }
@@ -342,6 +382,23 @@ mod tests {
     #[test]
     fn test_user_disconnected_lock_accessible() {
         let _guard = USER_DISCONNECTED.lock().unwrap();
+    }
+
+    #[test]
+    fn session_failure_marker_is_consumed_once() {
+        const PATH: &str = "/net/openvpn/v3/sessions/test_failure_marker";
+        record_session_failure(PATH, true);
+        assert_eq!(take_session_failure(PATH), Some(true));
+        assert_eq!(take_session_failure(PATH), None);
+    }
+
+    #[test]
+    fn later_failure_signal_does_not_forget_the_tunnel_was_up() {
+        // ConnFailed then ProcStopped: by the second, the tray entry may be gone.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_failure_sticky";
+        record_session_failure(PATH, true);
+        record_session_failure(PATH, false);
+        assert_eq!(take_session_failure(PATH), Some(true));
     }
 
     #[test]

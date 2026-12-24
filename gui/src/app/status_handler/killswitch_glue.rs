@@ -27,9 +27,10 @@ static HELPER_MISSING_NOTIFIED: AtomicBool = AtomicBool::new(false);
 /// currently connected server IP, and ask the kill-switch helper to install
 /// rules that block all non-tunnel traffic.
 ///
-/// Returns `Ok(true)` if rules were attempted. Returns `Ok(false)` if the
-/// helper package is not installed (caller may surface a notification).
-/// Returns `Err` on real D-Bus or proxy failures.
+/// Returns `Ok(true)` only if the rules are in place. Returns `Ok(false)` if
+/// the helper package is not installed (caller may surface a notification).
+/// Returns `Err` when the rules could not be applied, including a session that
+/// doesn't report its interface or server yet — the caller must surface it.
 pub(crate) async fn apply_kill_switch(
     conn: &zbus::Connection,
     session_path: &str,
@@ -42,17 +43,13 @@ pub(crate) async fn apply_kill_switch(
         .await?;
     let device_name = proxy.device_name().await?;
     if device_name.is_empty() {
-        warn!("kill-switch: device_name empty on connected session — rules NOT applied");
-        return Ok(false);
+        anyhow::bail!("session reports no tunnel interface");
     }
     let (_proto, server_ip, _port) = proxy.connected_to().await?;
     if server_ip.is_empty() {
-        warn!("kill-switch: connected_to address empty — rules NOT applied");
-        return Ok(false);
+        anyhow::bail!("session reports no server address");
     }
-    let helper_installed =
-        crate::dbus::killswitch::add_rules(&device_name, vec![server_ip], allow_lan).await;
-    Ok(helper_installed)
+    crate::dbus::killswitch::add_rules(&device_name, vec![server_ip], allow_lan).await
 }
 
 pub(super) fn on_connected(
@@ -171,7 +168,7 @@ pub(super) fn on_paused(
                     Ok(true) => true,
                     Ok(false) => {
                         warn!(
-                            "kill-switch: pause rebind to {} skipped (not ready / helper absent); falling back to full teardown",
+                            "kill-switch: pause rebind to {} skipped (helper absent); falling back to full teardown",
                             session_path
                         );
                         false

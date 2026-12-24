@@ -12,6 +12,8 @@
 //! A persistent system-bus connection is kept alive for the GUI process
 //! lifetime so the helper's watcher does not auto-clean rules prematurely.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tokio::sync::OnceCell;
 use tracing::{info, warn};
 use zbus::fdo;
@@ -115,13 +117,18 @@ pub async fn helper_present(conn: &zbus::Connection) -> bool {
 /// and the resolved VPN server IP(s). Idempotent — the helper replaces any
 /// existing rules from a previous invocation.
 ///
-/// Returns `false` when the helper package is not installed (bus name not
-/// activatable). Returns `true` in all other cases (rules applied, or a
-/// D-Bus call was attempted and the outcome is logged).
-pub async fn add_rules(interface: &str, vpn_server_ips: Vec<String>, allow_lan: bool) -> bool {
-    let Some(conn) = system_bus().await else {
-        return true;
-    };
+/// Returns `Ok(true)` only when the helper confirmed the rules are in place,
+/// `Ok(false)` when the helper package is not installed (bus name not
+/// activatable), and `Err` when the rules could not be applied — the caller
+/// must surface that, since the user is unprotected.
+pub async fn add_rules(
+    interface: &str,
+    vpn_server_ips: Vec<String>,
+    allow_lan: bool,
+) -> anyhow::Result<bool> {
+    let conn = system_bus()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("system bus unavailable"))?;
     if !helper_present(conn).await {
         warn!(
             "kill-switch: helper not installed (bus name '{}' is not activatable; \
@@ -129,20 +136,28 @@ pub async fn add_rules(interface: &str, vpn_server_ips: Vec<String>, allow_lan: 
              has been run) — rules NOT applied",
             BUS_NAME
         );
-        return false;
+        return Ok(false);
     }
-    let proxy = match build_proxy(conn).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("kill-switch: proxy build failed: {}", e);
-            return true;
-        }
-    };
-    match proxy.AddRules(interface, vpn_server_ips, allow_lan).await {
-        Ok(()) => info!(interface = %interface, "kill-switch: rules applied"),
-        Err(e) => warn!("kill-switch: AddRules failed: {}", e),
-    }
-    true
+    let proxy = build_proxy(conn).await?;
+    let applied = add_rules_outcome(proxy.AddRules(interface, vpn_server_ips, allow_lan).await)?;
+    RULES_ACTIVE.store(true, Ordering::Relaxed);
+    info!(interface = %interface, "kill-switch: rules applied");
+    Ok(applied)
+}
+
+/// Map the `AddRules` reply to the [`add_rules`] outcome. Pure (I6).
+fn add_rules_outcome(reply: zbus::Result<()>) -> anyhow::Result<bool> {
+    reply.map_err(|e| anyhow::anyhow!("AddRules failed: {e}"))?;
+    Ok(true)
+}
+
+/// True while rules this GUI installed are standing. Per-session flags can't
+/// answer that after an unexpected drop: the rules stay up, but the session
+/// that carried the flag is gone.
+static RULES_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn rules_active() -> bool {
+    RULES_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Probe the helper's `Version` property. Returns `None` when the helper
@@ -175,7 +190,10 @@ pub async fn remove_rules() {
         }
     };
     match proxy.RemoveRules().await {
-        Ok(()) => info!("kill-switch: rules removed"),
+        Ok(()) => {
+            RULES_ACTIVE.store(false, Ordering::Relaxed);
+            info!("kill-switch: rules removed");
+        }
         Err(e) => warn!("kill-switch: RemoveRules failed: {}", e),
     }
 }
@@ -417,5 +435,17 @@ mod tests {
     fn bus_name_and_path_match_helper() {
         assert_eq!(BUS_NAME, "net.openvpn.v3.killswitch");
         assert_eq!(OBJECT_PATH, "/net/openvpn/v3/killswitch");
+    }
+
+    #[test]
+    fn accepted_add_rules_reply_is_applied() {
+        assert!(add_rules_outcome(Ok(())).unwrap());
+    }
+
+    #[test]
+    fn rejected_add_rules_reply_is_an_error_not_applied() {
+        // Reporting this as applied shows "Kill-Switch Active" with no firewall.
+        let reply = Err(zbus::Error::Failure("nft add: exit 1".into()));
+        assert!(add_rules_outcome(reply).is_err());
     }
 }

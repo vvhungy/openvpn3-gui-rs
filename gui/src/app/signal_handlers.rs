@@ -237,6 +237,42 @@ pub(super) fn decide_kill_switch_teardown(
     }
 }
 
+/// How `SessDestroyed` should treat a session that is gone.
+#[derive(Debug, PartialEq, Eq)]
+enum DropAction {
+    /// Wanted, or nothing left to protect — run the teardown decision.
+    Expected,
+    /// The tunnel was lost — keep the firewall; auto-reconnect or prompt.
+    Unexpected,
+    /// The attempt never came up while an earlier drop's firewall still stands.
+    /// Keep it and prompt, but don't auto-reconnect: a broken profile or a
+    /// dead server would loop forever.
+    PromptOnly,
+}
+
+/// Classify a destroyed session. Pure (I6).
+///
+/// `failure` is `Some(was_connected)` when the app itself ended the session
+/// because the backend reported an error. That is not a user request to drop
+/// protection, so it must never release the firewall on its own.
+fn classify_drop(
+    user_initiated: bool,
+    auth_retry: bool,
+    failure: Option<bool>,
+    rules_active: bool,
+    protected_survivor: bool,
+) -> DropAction {
+    if user_initiated || auth_retry {
+        return DropAction::Expected;
+    }
+    match failure {
+        None | Some(true) => DropAction::Unexpected,
+        // With a protected survivor the rules are its own: Expected rebinds.
+        Some(false) if rules_active && !protected_survivor => DropAction::PromptOnly,
+        Some(false) => DropAction::Expected,
+    }
+}
+
 /// Full kill-switch teardown: release rules + bypass routes, clear every
 /// session's `kill_switch_active` flag, reset bypass tray state, notify. The
 /// one path for "no protected survivor remains" — called both for the `Full`
@@ -325,7 +361,8 @@ fn handle_session_destroyed(
     // Classify the drop. USER_DISCONNECTED = a real user disconnect (tear the
     // firewall down). AUTH_RETRY_SESSIONS = a wrong-password swap (suppress the
     // reconnect prompt but leave the firewall alone — a replacement tunnel is
-    // coming). Drain both so the markers don't leak across sessions.
+    // coming). A failure marker = the app ended a session the backend reported
+    // as failed. Drain all three so the markers don't leak across sessions.
     let user_initiated = if let Ok(mut set) = super::session_ops::USER_DISCONNECTED.lock() {
         set.remove(&session_path)
     } else {
@@ -337,20 +374,28 @@ fn handle_session_destroyed(
         false
     };
 
-    if user_initiated || auth_retry {
+    let failure = super::session_ops::take_session_failure(&session_path);
+    let teardown = decide_kill_switch_teardown(&session_path, auth_retry, survivors_at_destroy);
+    let action = classify_drop(
+        user_initiated,
+        auth_retry,
+        failure,
+        crate::dbus::killswitch::rules_active(),
+        matches!(teardown, KillSwitchTeardown::RebindTo { .. }),
+    );
+
+    if action == DropAction::Expected {
         // Expected disconnect — release kill-switch rules so the user's internet
         // keeps working, UNLESS another protected session is still connected (the
         // helper's kill-switch is a single global table; a blanket teardown would
         // strip that survivor's protection — H2) or this was an auth-retry swap
-        // (Skip — H3). The pure decision runs against a live tray snapshot.
+        // (Skip — H3). `teardown` was decided from the snapshot captured at
+        // destroy time (#6), not re-read inside the future.
         let tray_clear = tray.clone();
         let dbus_rebind = dbus.clone();
         let destroyed = session_path.clone();
         glib::spawn_future_local(async move {
-            // #6: use the survivor snapshot captured at destroy time, not a
-            // freshly re-read live one — see the comment at capture site above.
-            let survivors = survivors_at_destroy;
-            match decide_kill_switch_teardown(&destroyed, auth_retry, survivors) {
+            match teardown {
                 KillSwitchTeardown::Full => {
                     full_killswitch_teardown(&tray_clear).await;
                 }
@@ -362,12 +407,10 @@ fn handle_session_destroyed(
                     let settings = crate::settings::Settings::new();
                     let allow_lan = settings.kill_switch_allow_lan();
                     // apply_kill_switch returns Ok(false) (not Err) when the
-                    // survivor can't anchor a live rule — device_name/server_ip
-                    // still empty, or the helper isn't installed. A swallowed
-                    // Ok(false) would leave the survivor flagged active while
-                    // the global table stays bound to the dead interface (leak),
-                    // so treat Ok(false) as a rebind failure and fall back to a
-                    // full teardown.
+                    // helper isn't installed. A swallowed Ok(false) would leave
+                    // the survivor flagged active while the global table stays
+                    // bound to the dead interface (leak), so treat it as a
+                    // rebind failure and fall back to a full teardown.
                     let rebind_ok = match super::status_handler::apply_kill_switch(
                         &dbus_rebind,
                         &session_path,
@@ -378,7 +421,7 @@ fn handle_session_destroyed(
                         Ok(true) => true,
                         Ok(false) => {
                             warn!(
-                                "kill-switch: rebind to surviving session {} skipped (not ready / helper absent); falling back to full teardown",
+                                "kill-switch: rebind to surviving session {} skipped (helper absent); falling back to full teardown",
                                 session_path
                             );
                             false
@@ -413,7 +456,7 @@ fn handle_session_destroyed(
         // Unexpected drop — keep rules in place; the notification's
         // Reconnect/Dismiss handlers manage their lifecycle from here.
         let settings = crate::settings::Settings::new();
-        if settings.auto_reconnect() {
+        if action == DropAction::Unexpected && settings.auto_reconnect() {
             // Pass only the resolved delay: the spawned future rebuilds
             // Settings::new() itself, so capturing a whole Settings here would
             // hold a live GSettings client for the reconnect window for nothing.
@@ -500,7 +543,73 @@ fn spawn_auto_reconnect(
 
 #[cfg(test)]
 mod tests {
-    use super::{KillSwitchTeardown, decide_kill_switch_teardown};
+    use super::{DropAction, KillSwitchTeardown, classify_drop, decide_kill_switch_teardown};
+
+    // classify_drop(user_initiated, auth_retry, failure, rules_active, protected_survivor)
+
+    #[test]
+    fn user_disconnect_is_expected_even_after_a_failure() {
+        assert_eq!(
+            classify_drop(true, false, None, true, false),
+            DropAction::Expected
+        );
+        assert_eq!(
+            classify_drop(true, false, Some(true), true, false),
+            DropAction::Expected
+        );
+    }
+
+    #[test]
+    fn auth_retry_swap_is_expected() {
+        assert_eq!(
+            classify_drop(false, true, None, true, false),
+            DropAction::Expected
+        );
+    }
+
+    #[test]
+    fn unmarked_drop_is_unexpected() {
+        assert_eq!(
+            classify_drop(false, false, None, false, false),
+            DropAction::Unexpected
+        );
+    }
+
+    #[test]
+    fn failure_of_a_connected_tunnel_is_unexpected() {
+        // The leak: ProcKilled/ConnFailed on a live tunnel released the firewall.
+        for rules_active in [true, false] {
+            assert_eq!(
+                classify_drop(false, false, Some(true), rules_active, false),
+                DropAction::Unexpected
+            );
+        }
+    }
+
+    #[test]
+    fn failed_reconnect_keeps_the_standing_firewall_without_looping() {
+        assert_eq!(
+            classify_drop(false, false, Some(false), true, false),
+            DropAction::PromptOnly
+        );
+    }
+
+    #[test]
+    fn failed_first_connect_without_firewall_is_expected() {
+        assert_eq!(
+            classify_drop(false, false, Some(false), false, false),
+            DropAction::Expected
+        );
+    }
+
+    #[test]
+    fn failed_connect_beside_a_protected_tunnel_rebinds_to_it() {
+        // The rules belong to the other tunnel; Expected leads to RebindTo.
+        assert_eq!(
+            classify_drop(false, false, Some(false), true, true),
+            DropAction::Expected
+        );
+    }
 
     const A: &str = "/net/openvpn/v3/sessions/aaaa";
     const B: &str = "/net/openvpn/v3/sessions/bbbb";
