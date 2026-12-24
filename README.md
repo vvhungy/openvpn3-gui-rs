@@ -25,12 +25,12 @@ A system tray GUI for [OpenVPN3 Linux](https://github.com/OpenVPN/openvpn3-linux
 ## Requirements
 
 - **OpenVPN3 Linux** — the D-Bus services must be installed and running
-- **GTK4** — `libgtk-4-dev` / `gtk4-devel`
+- **GTK4** — `libgtk-4-dev` / `gtk4-devel` (to build)
+- **libadwaita** — `libadwaita-1-dev` / `libadwaita-devel` (to build)
 - **Rust** — 1.85 or later (`rustup.rs`)
 
-> **Note:** The project uses pure-Rust D-Bus and Secret Service crates (`zbus`, `oo7`).
-> Your package manager may pull in `libdbus-1-dev` and `libsecret-1-dev` as transitive
-> dependencies depending on the platform and Cargo feature flags.
+> **Note:** D-Bus and the Secret Service are reached through pure-Rust crates (`zbus`,
+> `oo7`), so the libdbus and libsecret development packages are not needed.
 
 ## Build from source
 

@@ -23,8 +23,6 @@ jobs:
           sudo apt-get install -y \
             libgtk-4-dev \
             libadwaita-1-dev \
-            libdbus-1-dev \
-            libsecret-1-dev \
             dbus \
             pkg-config
 
