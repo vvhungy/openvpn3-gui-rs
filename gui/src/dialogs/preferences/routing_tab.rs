@@ -248,11 +248,8 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
                         }
                         // If user was editing the deleted row, reset to
                         // "adding fresh" mode.
-                        if let Some(editing_idx) = *editing.borrow()
-                            && editing_idx == idx
-                        {
+                        if stop_editing_deleted_row(&editing, idx) {
                             entry.set_text("");
-                            editing.replace(None);
                             add_btn.set_label("Add");
                             cancel_edit_btn.set_visible(false);
                             validation_label.set_visible(false);
@@ -452,6 +449,19 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
     (routing, widgets)
 }
 
+/// Leave edit mode if the row being edited (`idx`) was just deleted. Returns
+/// whether it was.
+fn stop_editing_deleted_row(editing: &RefCell<Option<usize>>, idx: usize) -> bool {
+    // Copy the value out first: a borrow taken in an `if let` condition lives
+    // through the body, where `replace` would panic.
+    let current = *editing.borrow();
+    let was_editing = current == Some(idx);
+    if was_editing {
+        editing.replace(None);
+    }
+    was_editing
+}
+
 /// Cheap in-process syntax check for the entry field. Mirrors the
 /// *parse* portion of `helper/src/validation.rs::canonicalize_cidr` —
 /// rejects unparseable inputs, prefix-zero, and out-of-range prefixes.
@@ -497,6 +507,21 @@ fn check_syntax(input: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_the_edited_row_leaves_edit_mode() {
+        // Used to panic with BorrowMutError inside a GTK callback → abort.
+        let editing = RefCell::new(Some(1));
+        assert!(stop_editing_deleted_row(&editing, 1));
+        assert_eq!(*editing.borrow(), None);
+    }
+
+    #[test]
+    fn deleting_another_row_keeps_edit_mode() {
+        let editing = RefCell::new(Some(1));
+        assert!(!stop_editing_deleted_row(&editing, 0));
+        assert_eq!(*editing.borrow(), Some(1));
+    }
 
     #[test]
     fn syntax_accepts_ipv4() {
