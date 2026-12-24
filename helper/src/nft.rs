@@ -67,7 +67,9 @@ pub fn add_rules_script(
     s.push_str("    chain output {\n");
     s.push_str("        type filter hook output priority 0; policy drop;\n");
     s.push_str("        oifname \"lo\" accept\n");
-    s.push_str("        ct state established,related accept\n");
+    // No `ct state established accept`: it has no interface limit, so a
+    // connection opened before the VPN would carry on in the clear once the
+    // tunnel is gone. The tunnel's own traffic has the server rules below.
 
     // MSS clamping (defence-in-depth per docs/split-tunneling.md). Harmless
     // on tunnel TCP — rt mtu equals the tun MTU; for bypass TCP, it sizes
@@ -338,8 +340,28 @@ mod tests {
         assert!(s.contains("table inet openvpn3_killswitch"));
         assert!(s.contains("type filter hook output priority 0; policy drop;"));
         assert!(s.contains("oifname \"lo\" accept"));
-        assert!(s.contains("ct state established,related accept"));
         assert!(s.contains("oifname \"tun0\" accept"));
+    }
+
+    #[test]
+    fn add_script_grants_nothing_to_already_open_connections() {
+        // Seen on a real device: a download started before the VPN stalled
+        // while it was up, then carried on over Wi-Fi once the tunnel was lost.
+        let s = add_rules_script(
+            &["tun0"],
+            &["1.2.3.4"],
+            &["2001:db8::1"],
+            true,
+            &["10.10.10.0/24"],
+            &["2001:db8:1::/48"],
+        );
+        assert!(!s.contains("ct "), "no accept by connection state: {s}");
+        // Every accept names an interface or a destination.
+        for line in s.lines().filter(|l| l.trim_end().ends_with("accept")) {
+            let named = ["oifname ", "ip daddr ", "ip6 daddr "];
+            let rule = line.trim_start();
+            assert!(named.iter().any(|n| rule.starts_with(n)), "{rule}");
+        }
     }
 
     #[test]

@@ -71,7 +71,6 @@ table inet openvpn3_killswitch {
     chain output {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept
-        ct state established,related accept
         ip  daddr { <ipv4 server ips> } accept
         ip6 daddr { <ipv6 server ips> } accept    # only if list non-empty
         ip  daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept    # if allow-lan
@@ -95,9 +94,14 @@ error is real. It is reported, and the GUI warns that traffic may stay blocked)
 | Rule | Reason |
 |------|--------|
 | `oifname lo accept` | Local resolver stubs, dbus, X11 — break without this |
-| `ct state established,related accept` | Keeps the existing tunnel flow alive across rule apply; otherwise we kill the connection we're protecting |
-| `ip daddr { server_ips }` | Lets reconnect attempts reach the gateway after a drop |
+| `ip daddr { server_ips }` | Carries the tunnel itself, and lets reconnect attempts reach the gateway after a drop |
 | `oifname "<interface>"` | The actual tunneled traffic |
+
+There is deliberately no `ct state established,related accept`. It applies to any
+interface, so a connection opened before the VPN, which stalls while the tunnel is
+up, carried on over the physical network once the tunnel was lost. The cost is that
+replies to connections coming in from outside the LAN are blocked too, and those
+from the LAN with "Allow LAN" off.
 
 ## Settings
 

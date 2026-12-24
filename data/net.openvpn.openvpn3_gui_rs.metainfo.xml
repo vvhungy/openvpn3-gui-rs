@@ -59,7 +59,7 @@
   <releases>
     <release version="0.4.8" date="2026-12-24">
       <description>
-        <p>Kill-switch, split-tunnel and sign-in reliability fixes. Update the app and the kill-switch helper together: protecting several VPNs at once needs both.</p>
+        <p>Kill-switch, split-tunnel and sign-in reliability fixes. Update the app and the kill-switch helper together: protecting several VPNs at once needs both, and one leak is fixed in the helper.</p>
         <ul>
           <li>Kill-switch: if the firewall rules cannot be applied, the app now reports the failure instead of showing the kill-switch as active.</li>
           <li>Kill-switch: when a protected tunnel fails, the firewall now stays up and the app reconnects or offers to, instead of treating the failure as a disconnect and letting traffic out.</li>
@@ -92,7 +92,8 @@
           <li>Kill-switch: after a VPN is lost, closing the sign-in window, choosing Reconnect in the tray or OpenVPN3's session service going idle no longer removes the firewall. Only Dismiss, Disconnect, turning the kill-switch off or quitting does.</li>
           <li>Kill-switch: while traffic is blocked and no VPN is connected, the tray menu says so and offers Unblock Internet.</li>
           <li>Notifications: Reconnect/Dismiss no longer waits unseen behind other notifications on desktops that show one at a time, such as GNOME. Clicking it opens a window with the same choice.</li>
-          <li>Testing: the suite grew to 527 tests, and CI now also builds and tests the kill-switch helper.</li>
+          <li>Kill-switch: connections opened before the VPN no longer carry on unprotected after it is lost. This needs the new helper.</li>
+          <li>Testing: the suite grew to 528 tests, and CI now also builds and tests the kill-switch helper.</li>
         </ul>
       </description>
     </release>
