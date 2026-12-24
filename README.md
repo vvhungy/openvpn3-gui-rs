@@ -52,6 +52,10 @@ make install-local
 
 This installs the binary, icons, desktop entry, GSettings schema, and metainfo.
 
+To remove it again, turn off **Launch on login** in Preferences, then use
+`sudo make uninstall` or `make uninstall-local`. Your settings and saved credentials
+are kept.
+
 ## Packaging
 
 ```bash

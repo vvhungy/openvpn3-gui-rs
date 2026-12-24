@@ -8,7 +8,7 @@ ICON_DIR = $(PREFIX)/share/icons/hicolor
 DESKTOP_DIR = $(PREFIX)/share/applications
 METAINFO_DIR = $(PREFIX)/share/metainfo
 
-.PHONY: all install uninstall clean deb rpm test smoke-test fmt lint run debug setup-hooks check bump-version
+.PHONY: all install uninstall install-local uninstall-local clean deb rpm test smoke-test fmt lint run debug setup-hooks check bump-version
 
 all:
 	cargo build --release --workspace
@@ -137,22 +137,10 @@ check:
 	bash tests/smoke_test.sh
 	@echo "All checks passed."
 
-# Install for testing (user-local, no sudo)
+# Install for the current user only (no sudo). Same steps as the system-wide
+# install, so the two can't drift apart.
 install-local: all
-	install -Dm755 target/release/$(BINARY) ~/.local/bin/$(BINARY)
-	install -Dm644 data/$(APP_ID).gschema.xml \
-		~/.local/share/glib-2.0/schemas/$(APP_ID).gschema.xml
-	glib-compile-schemas ~/.local/share/glib-2.0/schemas/
-	install -Dm644 data/icons/hicolor/scalable/apps/$(BINARY).svg \
-		~/.local/share/icons/hicolor/scalable/apps/$(BINARY).svg
-	for icon in data/icons/hicolor/scalable/status/*.svg; do \
-		install -Dm644 "$$icon" \
-			~/.local/share/icons/hicolor/scalable/status/$$(basename $$icon); \
-	done
-	for icon in data/icons/hicolor/scalable/mimetypes/*.svg; do \
-		install -Dm644 "$$icon" \
-			~/.local/share/icons/hicolor/scalable/mimetypes/$$(basename $$icon); \
-	done
-	install -Dm644 data/$(APP_ID).desktop \
-		~/.local/share/applications/$(APP_ID).desktop
-	gtk-update-icon-cache -f ~/.local/share/icons/hicolor 2>/dev/null || true
+	$(MAKE) install PREFIX=$(HOME)/.local
+
+uninstall-local:
+	$(MAKE) uninstall PREFIX=$(HOME)/.local
