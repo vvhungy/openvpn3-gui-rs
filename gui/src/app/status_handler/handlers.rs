@@ -269,6 +269,7 @@ pub(super) fn record_auth_attempt(config_path: &str) -> u32 {
 pub(super) fn handle_auth_failed(
     conn: &zbus::Connection,
     tray_for_status: &ksni::blocking::Handle<VpnTray>,
+    action_tx: &crate::tray::ActionSender,
     path: &str,
 ) {
     let session_path = path.to_string();
@@ -309,6 +310,7 @@ pub(super) fn handle_auth_failed(
         let settings = crate::settings::Settings::new();
         let sp_for_disconnect = session_path;
         let dbus_for_disconnect = dbus_conn.clone();
+        let action_tx = action_tx.clone();
         glib::spawn_future_local(async move {
             // Disconnect the failed session on D-Bus to prevent orphan
             // sessions from accumulating.
@@ -330,6 +332,9 @@ pub(super) fn handle_auth_failed(
             .await
             {
                 tracing::error!("Auto-reconnect after auth failure failed: {}", e);
+                // The old session's firewall was kept for a replacement that
+                // isn't coming; without this the user has no way out.
+                crate::dialogs::show_reconnect_notification(config_path, config_name, action_tx);
             }
         });
     } else {

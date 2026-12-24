@@ -38,15 +38,6 @@ fn needs_prune(len: usize) -> bool {
     len >= MAX_NOTIFICATION_IDS
 }
 
-/// Drop every tracked notification ID. Called when the sessions service
-/// vanishes permanently — all toasts it tracked are stale, so keeping them
-/// only risks replacing a toast that no longer exists (#2, T4).
-pub(crate) fn clear_all() {
-    if let Ok(mut map) = NOTIFICATION_IDS.lock() {
-        map.clear();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

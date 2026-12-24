@@ -59,6 +59,14 @@ pub trait KillSwitch {
         allow_lan: bool,
     ) -> zbus::Result<()>;
 
+    /// Multi-tunnel form of `AddRules`; helpers before 0.4.7 lack it.
+    fn ApplyRules(
+        &self,
+        interfaces: Vec<String>,
+        vpn_server_ips: Vec<String>,
+        allow_lan: bool,
+    ) -> zbus::Result<()>;
+
     fn RemoveRules(&self) -> zbus::Result<()>;
 
     fn SetBypassCidrs(&self, cidrs: Vec<String>) -> zbus::Result<()>;
@@ -113,16 +121,16 @@ pub async fn helper_present(conn: &zbus::Connection) -> bool {
     }
 }
 
-/// Ask the helper to apply kill-switch rules for the given tunnel interface
-/// and the resolved VPN server IP(s). Idempotent — the helper replaces any
-/// existing rules from a previous invocation.
+/// Ask the helper to apply kill-switch rules covering the given tunnel
+/// interfaces and VPN server IPs. Idempotent — the helper replaces any existing
+/// rules, so pass every tunnel that should keep working.
 ///
 /// Returns `Ok(true)` only when the helper confirmed the rules are in place,
 /// `Ok(false)` when the helper package is not installed (bus name not
 /// activatable), and `Err` when the rules could not be applied — the caller
 /// must surface that, since the user is unprotected.
 pub async fn add_rules(
-    interface: &str,
+    interfaces: Vec<String>,
     vpn_server_ips: Vec<String>,
     allow_lan: bool,
 ) -> anyhow::Result<bool> {
@@ -139,10 +147,34 @@ pub async fn add_rules(
         return Ok(false);
     }
     let proxy = build_proxy(conn).await?;
-    let applied = add_rules_outcome(proxy.AddRules(interface, vpn_server_ips, allow_lan).await)?;
+    let mut reply = proxy
+        .ApplyRules(interfaces.clone(), vpn_server_ips.clone(), allow_lan)
+        .await;
+    if reply.as_ref().is_err_and(is_unknown_method)
+        && let Some(interface) = interfaces.last()
+    {
+        if interfaces.len() > 1 {
+            warn!("kill-switch: helper is outdated and can only protect one VPN at a time");
+        }
+        reply = proxy.AddRules(interface, vpn_server_ips, allow_lan).await;
+    }
+    let applied = add_rules_outcome(reply)?;
     RULES_ACTIVE.store(true, Ordering::Relaxed);
-    info!(interface = %interface, "kill-switch: rules applied");
+    info!(?interfaces, "kill-switch: rules applied");
     Ok(applied)
+}
+
+/// True when the helper predates the called method.
+fn is_unknown_method(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => is_unknown_method_name(name.as_str()),
+        zbus::Error::FDO(e) => matches!(**e, fdo::Error::UnknownMethod(_)),
+        _ => false,
+    }
+}
+
+fn is_unknown_method_name(name: &str) -> bool {
+    name == "org.freedesktop.DBus.Error.UnknownMethod"
 }
 
 /// Map the `AddRules` reply to the [`add_rules`] outcome. Pure (I6).
@@ -173,28 +205,29 @@ pub async fn probe_version() -> Option<String> {
 }
 
 /// Ask the helper to tear down kill-switch rules. Idempotent — safe to call
-/// even if no rules are currently in place. No-op when the helper isn't
-/// installed.
-pub async fn remove_rules() {
+/// even if no rules are currently in place. Returns `false` when they may still
+/// be up, which leaves the user's traffic blocked.
+pub async fn remove_rules() -> bool {
     let Some(conn) = system_bus().await else {
-        return;
+        return !rules_active();
     };
     if !helper_present(conn).await {
-        return;
+        return !rules_active();
     }
-    let proxy = match build_proxy(conn).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("kill-switch: proxy build failed: {}", e);
-            return;
-        }
+    let reply = match build_proxy(conn).await {
+        Ok(proxy) => proxy.RemoveRules().await,
+        Err(e) => Err(e),
     };
-    match proxy.RemoveRules().await {
+    match reply {
         Ok(()) => {
             RULES_ACTIVE.store(false, Ordering::Relaxed);
             info!("kill-switch: rules removed");
+            true
         }
-        Err(e) => warn!("kill-switch: RemoveRules failed: {}", e),
+        Err(e) => {
+            warn!("kill-switch: RemoveRules failed: {}", e);
+            false
+        }
     }
 }
 
@@ -435,6 +468,21 @@ mod tests {
     fn bus_name_and_path_match_helper() {
         assert_eq!(BUS_NAME, "net.openvpn.v3.killswitch");
         assert_eq!(OBJECT_PATH, "/net/openvpn/v3/killswitch");
+    }
+
+    #[test]
+    fn only_a_missing_method_triggers_the_old_helper_fallback() {
+        assert!(is_unknown_method_name(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+        ));
+        for name in ["Failed", "AccessDenied", "InvalidArgs", "UnknownObject"] {
+            assert!(!is_unknown_method_name(&format!(
+                "org.freedesktop.DBus.Error.{name}"
+            )));
+        }
+        assert!(!is_unknown_method(&zbus::Error::Failure(
+            "UnknownMethod".into()
+        )));
     }
 
     #[test]

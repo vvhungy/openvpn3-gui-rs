@@ -15,6 +15,8 @@ use crate::dbus::{
 };
 use crate::tray::{SessionInfo, VpnTray};
 
+use super::status_handler::KillSwitchSync;
+
 /// Handles a newly created session: enables log forwarding and adds it to the tray.
 async fn handle_session_created(
     dbus: &zbus::Connection,
@@ -104,7 +106,7 @@ pub(crate) async fn setup_signal_handlers(
         .await;
     });
 
-    super::status_handler::setup_status_handler(dbus, &tray).await?;
+    super::status_handler::setup_status_handler(dbus, &tray, action_tx).await?;
 
     Ok(())
 }
@@ -287,30 +289,18 @@ fn mark_destroyed(session: &mut SessionInfo) {
     }
 }
 
-/// Full kill-switch teardown: release rules, clear every session's
-/// `kill_switch_active` flag, notify if rules were up. Bypass routes don't
-/// depend on the kill-switch (D4), so they go only once no tunnel uses them.
-/// The one path for "no protected survivor remains" — called both for the
-/// `Full` decision and as the fallback when a `RebindTo` can't actually keep a
-/// live rule bound to the survivor (apply_kill_switch returned Ok(false)/Err).
-/// Impure (D-Bus + tray + notification); no test surface.
+/// Full teardown: release the kill-switch, and the bypass routes once no tunnel
+/// uses them — they don't depend on the kill-switch (D4). The one path for "no
+/// protected survivor remains", also used when the rules can't be reloaded for
+/// a survivor. Impure (D-Bus + tray + notification); no test surface.
 async fn full_killswitch_teardown(tray: &ksni::blocking::Handle<VpnTray>) {
-    let had_rules = crate::dbus::killswitch::rules_active();
-    crate::dbus::killswitch::remove_rules().await;
+    super::status_handler::release_kill_switch(tray).await;
     let bypass_in_use = tray
-        .update(|t| {
-            for s in t.sessions.values_mut() {
-                s.kill_switch_active = false;
-            }
-            t.sessions.values().any(|s| s.status.is_connected())
-        })
+        .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
         .unwrap_or(false);
     if !bypass_in_use {
         crate::dbus::killswitch::remove_bypass_routes().await;
         tray.update(|t| t.bypass_state = crate::tray::BypassState::Off);
-    }
-    if had_rules {
-        crate::dialogs::show_killswitch_inactive_notification();
     }
 }
 
@@ -323,38 +313,30 @@ async fn run_teardown(
     gone: &str,
     teardown: KillSwitchTeardown,
 ) {
-    let session_path = match teardown {
+    match teardown {
         KillSwitchTeardown::Skip => return,
         KillSwitchTeardown::Full => return full_killswitch_teardown(tray).await,
-        KillSwitchTeardown::RebindTo { session_path } => session_path,
-    };
-    // Keep the firewall up; rebind the global table to the surviving protected
-    // tunnel's interface (the gone session's `oifname accept` is now stale).
-    // Bypass routes are global and independent — leave them in place.
-    let allow_lan = crate::settings::Settings::new().kill_switch_allow_lan();
-    // Ok(false) means the helper isn't installed. Either way a failed rebind
-    // would leave the survivor flagged active with the table bound to the dead
-    // interface (leak), so fall back to a full teardown.
-    match super::status_handler::apply_kill_switch(dbus, &session_path, allow_lan).await {
-        Ok(true) => {
+        KillSwitchTeardown::RebindTo { .. } => {}
+    }
+    // Keep the firewall up for the tunnels that remain, dropping the gone
+    // session's interface from it. Bypass routes are global and independent —
+    // leave them in place. If the reload fails, the table would stay bound to
+    // the dead interface with the survivor flagged active (leak), so fall back
+    // to a full teardown.
+    match super::status_handler::sync_kill_switch(dbus, tray).await {
+        Ok(KillSwitchSync::Applied(_)) => {
             tray.update(|t| {
                 if let Some(s) = t.sessions.get_mut(gone) {
                     s.kill_switch_active = false;
                 }
             });
         }
-        Ok(false) => {
-            warn!(
-                "kill-switch: rebind to surviving session {} skipped (helper absent); falling back to full teardown",
-                session_path
-            );
+        Ok(_) => {
+            warn!("kill-switch: no tunnel or helper left to reload for; full teardown");
             full_killswitch_teardown(tray).await;
         }
         Err(e) => {
-            warn!(
-                "kill-switch: rebind to surviving session {} failed: {}; falling back to full teardown",
-                session_path, e
-            );
+            warn!("kill-switch: reload for remaining tunnels failed: {e}; full teardown");
             full_killswitch_teardown(tray).await;
         }
     }

@@ -20,7 +20,7 @@ use handlers::{
 mod handlers;
 mod killswitch_glue;
 
-pub(crate) use killswitch_glue::apply_kill_switch;
+pub(crate) use killswitch_glue::{KillSwitchSync, release_kill_switch, sync_kill_switch};
 
 /// Update a session's status and reset the stats/idle baseline when the
 /// transition crosses the Connected boundary. Pure over `&mut SessionInfo`
@@ -116,6 +116,7 @@ pub(super) fn should_dispatch(
 pub(super) async fn setup_status_handler(
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
+    action_tx: crate::tray::ActionSender,
 ) -> anyhow::Result<()> {
     dbus.call_method(
         Some("org.freedesktop.DBus"),
@@ -230,7 +231,7 @@ pub(super) async fn setup_status_handler(
                     // precedence (AuthFailed > ConnFailed > generic error).
                     match classify_error(&status) {
                         ErrorAction::AuthFailed => {
-                            handle_auth_failed(&conn, &tray_for_status, &path);
+                            handle_auth_failed(&conn, &tray_for_status, &action_tx, &path);
                             continue;
                         }
                         ErrorAction::ConnFailed => {
@@ -264,7 +265,7 @@ pub(super) async fn setup_status_handler(
                     // sessions allow (a connected+protected survivor keeps the
                     // firewall up, rebound to it). Resume needs no explicit
                     // code — the ConnConnected transition re-fires
-                    // apply_kill_switch.
+                    // sync_kill_switch.
                     if status.is_paused() {
                         killswitch_glue::on_paused(&conn, &path, &tray_for_status);
                     }

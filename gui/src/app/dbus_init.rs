@@ -15,6 +15,8 @@ use crate::dbus::{
 use crate::settings::Settings;
 use crate::tray::{ConfigInfo, SessionInfo, VpnTray};
 
+use super::status_handler::KillSwitchSync;
+
 /// Initialize D-Bus: fetch configs/sessions, populate tray
 pub(crate) async fn init_dbus(
     dbus: &zbus::Connection,
@@ -330,36 +332,26 @@ async fn reapply_firewall_on_startup(
     if connected_paths.is_empty() || (!ks_enabled && bypass_cidrs.is_empty()) {
         return;
     }
-    let allow_lan = settings.kill_switch_allow_lan();
     let dbus_clone = dbus.clone();
     let tray_clone = tray.clone();
     glib::spawn_future_local(async move {
         crate::app::bypass_apply::apply_bypass(&tray_clone, bypass_cidrs, "startup re-apply").await;
 
         if ks_enabled {
-            for path in connected_paths {
-                match super::status_handler::apply_kill_switch(&dbus_clone, &path, allow_lan).await
-                {
-                    Ok(true) => {
-                        let p = path.clone();
-                        tray_clone.update(move |t| {
-                            if let Some(s) = t.sessions.get_mut(&p) {
-                                s.kill_switch_active = true;
-                            }
-                        });
-                        crate::dialogs::show_killswitch_active_notification();
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!("kill-switch: startup re-apply failed for {}: {}", path, e);
-                        crate::dialogs::show_error_notification(
-                            "Kill-Switch Re-Apply Failed",
-                            &format!(
-                                "Firewall rules could not be re-applied after restart: {}",
-                                e
-                            ),
-                        );
-                    }
+            match super::status_handler::sync_kill_switch(&dbus_clone, &tray_clone).await {
+                Ok(KillSwitchSync::Applied(_)) => {
+                    crate::dialogs::show_killswitch_active_notification();
+                }
+                Ok(KillSwitchSync::HelperMissing | KillSwitchSync::NoTunnel) => {}
+                Err(e) => {
+                    warn!("kill-switch: startup re-apply failed: {}", e);
+                    crate::dialogs::show_error_notification(
+                        "Kill-Switch Re-Apply Failed",
+                        &format!(
+                            "Firewall rules could not be re-applied after restart: {}",
+                            e
+                        ),
+                    );
                 }
             }
         }

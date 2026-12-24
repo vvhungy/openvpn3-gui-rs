@@ -58,9 +58,18 @@ pub(crate) async fn watch_service_restart(
         };
 
         if is_service_appeared(&name, OPENVPN3_SERVICE, &old_owner, &new_owner) {
-            handle_config_service_appeared(dbus, settings, tray).await;
+            // Spawned, like the arm below: these make calls on this same
+            // connection, and zbus stops reading it (replies included) once an
+            // undrained stream's queue is full.
+            let (dbus, settings, tray) = (dbus.clone(), settings.clone(), tray.clone());
+            glib::spawn_future_local(async move {
+                handle_config_service_appeared(&dbus, &settings, &tray).await;
+            });
         } else if is_service_lost(&name, OPENVPN3_SESSIONS_SERVICE, &old_owner, &new_owner) {
-            handle_sessions_service_lost(tray).await;
+            let tray = tray.clone();
+            glib::spawn_future_local(async move {
+                handle_sessions_service_lost(&tray).await;
+            });
         }
     }
 }
@@ -143,12 +152,7 @@ async fn handle_config_service_appeared(
             Ok(_) => {
                 info!("Re-initialization after service restart complete");
                 if STARTUP_CONNECT_DEFERRED.swap(false, Ordering::Relaxed) {
-                    // Spawned: it can wait on a keyring prompt, and this loop
-                    // must keep draining its stream.
-                    let (settings, dbus, tray) = (settings.clone(), dbus.clone(), tray.clone());
-                    glib::spawn_future_local(async move {
-                        handle_startup_connect(&settings, &dbus, &tray).await;
-                    });
+                    handle_startup_connect(settings, dbus, tray).await;
                 }
                 break;
             }
@@ -173,7 +177,7 @@ async fn handle_sessions_service_lost(tray: &ksni::blocking::Handle<VpnTray>) {
     // Tear down kill-switch firewall + bypass routes before clearing state;
     // the rules outlive the sessionmgr and would otherwise block all non-VPN
     // traffic with no live session to remove them.
-    crate::dbus::killswitch::remove_rules().await;
+    super::status_handler::release_kill_switch(tray).await;
     crate::dbus::killswitch::remove_bypass_routes().await;
 
     tray.update(|t| {
@@ -187,13 +191,8 @@ async fn handle_sessions_service_lost(tray: &ksni::blocking::Handle<VpnTray>) {
     if let Ok(mut map) = crate::app::session_ops::RECENT_DESTROYED_SESSIONS.lock() {
         map.clear();
     }
-    // Every tracked notification `replaces_id` is now stale as well; drop them
-    // so a reconnect after restart doesn't try to replace a toast that no
-    // longer exists.
-    crate::dialogs::clear_notification_dedup();
 
     if had_sessions {
-        crate::dialogs::show_killswitch_inactive_notification();
         crate::dialogs::show_info_notification(
             "OpenVPN3 Sessions Service Stopped",
             "Active connections were cleared. Reconnect after the service restarts.",
