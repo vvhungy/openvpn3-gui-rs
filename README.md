@@ -97,7 +97,10 @@ menu.
 ## Command-line options
 
 ```
-openvpn3-gui-rs [OPTIONS]
+openvpn3-gui-rs [OPTIONS] [FILE]...
+
+Arguments:
+  [FILE]...                   VPN profiles to import
 
 Options:
   -v, --verbose               Show more info (stackable, e.g. -vv)

@@ -7,6 +7,8 @@
 //!     `bypass_state`. Without this, killing the sessionmgr leaves dead
 //!     SessionInfo entries that silently fail every Disconnect/Pause/Resume.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use futures::StreamExt;
 use tracing::{debug, info, warn};
 use zbus::MessageStream;
@@ -16,7 +18,17 @@ use crate::config::{OPENVPN3_SERVICE, OPENVPN3_SESSIONS_SERVICE};
 use crate::settings::Settings;
 use crate::tray::{BypassState, VpnTray};
 
-use super::dbus_init::init_dbus;
+use super::dbus_init::{handle_startup_connect, init_dbus};
+
+/// Set when OpenVPN3 was unavailable at launch, so the startup auto-connect is
+/// still owed. Consumed once: later service restarts must not reconnect a VPN
+/// the user has disconnected.
+static STARTUP_CONNECT_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Run the startup auto-connect when the configuration service first appears.
+pub(crate) fn defer_startup_connect() {
+    STARTUP_CONNECT_DEFERRED.store(true, Ordering::Relaxed);
+}
 
 pub(crate) async fn watch_service_restart(
     dbus: &zbus::Connection,
@@ -130,6 +142,14 @@ async fn handle_config_service_appeared(
         match init_dbus(dbus, settings, tray).await {
             Ok(_) => {
                 info!("Re-initialization after service restart complete");
+                if STARTUP_CONNECT_DEFERRED.swap(false, Ordering::Relaxed) {
+                    // Spawned: it can wait on a keyring prompt, and this loop
+                    // must keep draining its stream.
+                    let (settings, dbus, tray) = (settings.clone(), dbus.clone(), tray.clone());
+                    glib::spawn_future_local(async move {
+                        handle_startup_connect(&settings, &dbus, &tray).await;
+                    });
+                }
                 break;
             }
             Err(e) => {

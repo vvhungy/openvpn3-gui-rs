@@ -16,7 +16,7 @@ use crate::tray::{TrayAction, VpnTray};
 
 use super::actions::handle_tray_action;
 use super::config_ops::{import_config, refresh_configs};
-use super::dbus_init::init_dbus;
+use super::dbus_init::{handle_startup_connect, init_dbus};
 use super::service_watcher::watch_service_restart;
 use super::signal_handlers::setup_signal_handlers;
 
@@ -24,6 +24,8 @@ use super::signal_handlers::setup_signal_handlers;
 #[derive(Debug, Clone, Default)]
 pub struct AppArgs {
     pub clear_secret_storage: bool,
+    /// Program name plus files to open, without the app's own flags.
+    pub gtk_argv: Vec<String>,
 }
 
 /// Main application
@@ -178,8 +180,11 @@ impl Application {
                     crate::dialogs::show_first_run_help_notification(action_tx.clone());
                 }
 
-                match setup_signal_handlers(&dbus, tray.clone(), action_tx).await {
-                    Ok(_) => info!("Signal handlers setup complete"),
+                let monitoring = match setup_signal_handlers(&dbus, tray.clone(), action_tx).await {
+                    Ok(_) => {
+                        info!("Signal handlers setup complete");
+                        true
+                    }
                     Err(e) => {
                         error!("Failed to setup signal handlers: {}", e);
                         crate::dialogs::show_error_notification(
@@ -187,11 +192,21 @@ impl Application {
                             "Could not subscribe to VPN status updates. \
                              The app will run but may not reflect connection changes.",
                         );
+                        false
                     }
-                }
+                };
 
                 // Start buffering Log signals for the log viewer
                 super::log_buffer::subscribe(&dbus, &tray).await;
+
+                // Auto-connect only once signals are being watched: the
+                // kill-switch and tray status are driven by them, so an earlier
+                // or unmonitored connect would run unprotected.
+                if monitoring && initialized {
+                    handle_startup_connect(&settings, &dbus, &tray).await;
+                } else if monitoring {
+                    super::service_watcher::defer_startup_connect();
+                }
             });
 
             // Watch for OpenVPN3 service restart — re-initializes tray on recovery
@@ -265,7 +280,9 @@ impl Application {
         });
 
         let _hold = gtk_app.hold();
-        let code = gtk_app.run();
+        // Not `run()`: that forwards the raw command line, and GApplication
+        // exits with "Unknown option" on our own flags.
+        let code = gtk_app.run_with_args(&args.gtk_argv);
         Ok(code)
     }
 }

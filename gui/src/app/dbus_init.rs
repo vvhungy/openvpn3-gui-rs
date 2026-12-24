@@ -78,9 +78,6 @@ pub(crate) async fn init_dbus(
     // connected before this GUI instance started (e.g., after a GUI restart).
     reapply_firewall_on_startup(dbus, tray, settings, connected_paths).await;
 
-    // Auto-connect on startup based on GSettings preference
-    handle_startup_connect(settings, dbus, tray).await;
-
     Ok(())
 }
 
@@ -369,8 +366,10 @@ async fn reapply_firewall_on_startup(
     });
 }
 
-/// Trigger auto-connect after tray is populated
-async fn handle_startup_connect(
+/// Auto-connect per the GSettings preference. Call once per app run, after the
+/// tray is populated and the signal handlers are attached — not from
+/// [`init_dbus`], which runs again whenever the config service restarts.
+pub(crate) async fn handle_startup_connect(
     settings: &Settings,
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
@@ -416,6 +415,12 @@ async fn startup_connect(
             "Startup auto-connect: saved config path not found: {}",
             path
         );
+        return;
+    }
+    // The VPN outlives the GUI, so it may already be up — or waiting for
+    // credentials, which init_dbus has just asked for.
+    if tray.update(|t| t.has_open_session(path)).unwrap_or(false) {
+        info!("Startup auto-connect: '{}' already has a session", name);
         return;
     }
     info!("Startup auto-connect: connecting to '{}'", name);

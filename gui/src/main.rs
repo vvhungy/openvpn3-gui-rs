@@ -45,6 +45,18 @@ struct Args {
     /// Remove all data stored in secret storage
     #[arg(short, long)]
     clear_secret_storage: bool,
+
+    /// VPN profiles to import
+    #[arg(value_name = "FILE")]
+    files: Vec<String>,
+}
+
+/// Arguments to hand to GTK: the program name plus files to open. GApplication
+/// exits on options it doesn't know, so our own flags must not reach it.
+fn gtk_argv(program: &str, files: &[String]) -> Vec<String> {
+    std::iter::once(program.to_string())
+        .chain(files.iter().cloned())
+        .collect()
 }
 
 fn setup_logging(args: &Args) {
@@ -71,24 +83,16 @@ fn setup_logging(args: &Args) {
 }
 
 fn main() -> ExitCode {
-    // Parse arguments, ignoring unknown ones (which will be passed to GTK)
     let args = match Args::try_parse() {
         Ok(args) => args,
         Err(e) => {
-            // If it's a help or version request, let clap handle it
-            e.print().unwrap();
-            if e.kind() == clap::error::ErrorKind::DisplayHelp
-                || e.kind() == clap::error::ErrorKind::DisplayVersion
-            {
-                return ExitCode::SUCCESS;
-            }
-            // Otherwise, try with defaults
-            Args {
-                verbose: 0,
-                debug: false,
-                silent: false,
-                clear_secret_storage: false,
-            }
+            // Also covers --help and --version, which clap reports as errors.
+            let _ = e.print();
+            return if e.use_stderr() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
         }
     };
 
@@ -104,6 +108,7 @@ fn main() -> ExitCode {
     // Convert args to AppArgs
     let app_args = AppArgs {
         clear_secret_storage: args.clear_secret_storage,
+        gtk_argv: gtk_argv(env!("CARGO_BIN_NAME"), &args.files),
     };
 
     // Run the GTK application
@@ -113,5 +118,23 @@ fn main() -> ExitCode {
             error!("Application error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_parse_alongside_files() {
+        let args = Args::try_parse_from(["gui", "--debug", "a.ovpn", "-c"]).unwrap();
+        assert!(args.debug && args.clear_secret_storage);
+        assert_eq!(args.files, ["a.ovpn"]);
+    }
+
+    #[test]
+    fn gtk_receives_files_but_no_flags() {
+        let args = Args::try_parse_from(["gui", "--debug", "-c", "a.ovpn", "b.ovpn"]).unwrap();
+        assert_eq!(gtk_argv("gui", &args.files), ["gui", "a.ovpn", "b.ovpn"]);
     }
 }
