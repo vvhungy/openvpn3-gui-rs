@@ -39,7 +39,9 @@ connection via `OnceCell` (ephemeral connections would trigger the helper's
 name-watcher cleanup).
 
 Graceful degradation: if the helper is not installed, proxy calls log a
-single `warn!` and return `Ok(())` — no user-facing error.
+single `warn!` and report "not installed" — a one-time notification on connect,
+no error. If the helper is installed but the rules can't be applied, `add_rules`
+returns an error and the GUI shows "Kill-Switch Failed", never "Active".
 
 ## Firewall rules
 
@@ -182,7 +184,7 @@ firewall enforcement.
 | Mode | Symptom | Detection |
 |------|---------|-----------|
 | `openvpn3-service` crashed | `SessDestroyed` signal, no prior `StatusChange` | `SessDestroyed` handler |
-| Backend process killed (OOM, signal) | `StatusChange` → `ProcStopped`/`ProcKilled` then `SessDestroyed` | `status_handler/mod.rs` error path → `disconnect_with_message()` |
+| Backend process killed (OOM, signal) | `StatusChange` → `ProcStopped`/`ProcKilled` then `SessDestroyed` | `status_handler/handlers.rs` error path → `disconnect_failed_session()` |
 | D-Bus service restart | Name owner changed on bus, all sessions destroyed | `watch_service_restart()` in `app/service_watcher.rs` |
 | Network interface removed | `StatusChange` → `ConnDisconnected` with error message | `status_handler/mod.rs` disconnected path |
 | User clicks Disconnect | `SessDestroyed` after explicit `Disconnect()` D-Bus call | `USER_DISCONNECTED` flag |
@@ -198,13 +200,23 @@ classifies disconnects:
 **Set (user-initiated) before:**
 - Tray "Disconnect" click → `actions.rs`
 - Tray "Reconnect" click → `actions.rs`
-- `disconnect_with_message()` (auth failure, connection error) → `session_ops.rs`
-- Auth-retry session cleanup → `status_handler/mod.rs`
+- `disconnect_with_message()` (cancelled credentials dialog) → `session_ops.rs`
+
+Two other markers cover sessions the app itself ends:
+- `AUTH_RETRY_SESSIONS` — wrong-password swap; the firewall is left alone.
+- `FAILED_SESSIONS` — the backend reported an error (connection failed, process
+  killed/stopped, config error, too many auth failures). Never treated as a
+  user disconnect.
 
 **Consumed (checked + removed) in:**
-- `SessDestroyed` handler → `signal_handlers.rs`
+- `SessDestroyed` handler → `signal_handlers.rs` (`classify_drop`)
 
-**If not in the set at `SessDestroyed` time → unexpected drop.**
+| At `SessDestroyed` | Firewall | Follow-up |
+|--------------------|----------|-----------|
+| User disconnect | Released (or rebound to another protected session) | — |
+| No marker, or failure of a tunnel that had been up | Kept | Auto-reconnect or Reconnect/Dismiss prompt |
+| Failure before connecting, rules from an earlier drop still up | Kept | Reconnect/Dismiss prompt, no auto-reconnect |
+| Failure before connecting, no rules up | Nothing to keep | Error notification only |
 
 ## Packaging
 
@@ -212,7 +224,7 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
 
 - DEB + RPM packaging metadata.
 - D-Bus system bus service file for activation.
-- Access policy: users in `netdev` or `sudo` group may invoke the helper.
+- Access policy: users in the `netdev`, `sudo` or `wheel` group may invoke the helper.
   No polkit — uses D-Bus system policy instead (trusted-group model).
 - GUI package `Recommends:` the helper — installs together but not required.
 
@@ -236,7 +248,7 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
 
 **Trusted-group over polkit:** polkit requires interactive authentication
 (prompts for password), which doesn't work for a background tray app.
-D-Bus system bus policy grants access to `netdev`/`sudo` group members
+D-Bus system bus policy grants access to `netdev`/`sudo`/`wheel` group members
 without interactive auth — same security model as NetworkManager.
 
 **LAN access (configurable):** GSettings `kill-switch-allow-lan` (default

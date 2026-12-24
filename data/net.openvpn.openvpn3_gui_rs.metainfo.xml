@@ -59,11 +59,17 @@
   <releases>
     <release version="0.4.7" date="2026-08-03">
       <description>
-        <p>Internal testability and documentation-accuracy hardening. No user-facing or behavior change.</p>
+        <p>Kill-switch and split-tunnel reliability fixes, plus internal testability and documentation work.</p>
         <ul>
+          <li>Kill-switch: if the firewall rules cannot be applied, the app now reports the failure instead of showing the kill-switch as active.</li>
+          <li>Kill-switch: when a protected tunnel fails, the firewall now stays up and the app reconnects or offers to, instead of treating the failure as a disconnect and letting traffic out.</li>
+          <li>Kill-switch: overlapping bypass networks (for example 10.0.0.0/8 with 10.1.0.0/16) no longer risk stopping the firewall from loading.</li>
+          <li>Split tunneling: networks removed while disconnected are no longer still allowed through the firewall on the next connection.</li>
+          <li>Preferences: deleting a bypass network while editing it no longer crashes the app.</li>
+          <li>Packaging: members of the wheel group (the usual administrators on Fedora and Arch) can now use the kill-switch helper.</li>
           <li>Code structure: the kill-switch helper's most complex input-validation function (canonicalize CIDR addresses) was decomposed from one 19-complexity routine into a thin coordinator plus three pure, independently testable helpers (shared-address rejection, IPv4 normalization, IPv6 normalization).</li>
-          <li>Testing: the host-bit-masking logic that collapses a CIDR to its network address is now unit-tested directly (previously exercised only indirectly through the duplicate-detection path), along with the link-local boundary. The log-export filename sanitizer — previously in a module with no tests — gained coverage for path-traversal, shell-metacharacter, and extension-masquerade cases. The suite grew to 459 tests (helper canonicalization +13, log-export sanitizer +7).</li>
-          <li>Documentation: four stale source-path references left behind by an earlier module move were corrected, and a broken cross-module documentation link was resolved.</li>
+          <li>Testing: the host-bit-masking logic that collapses a CIDR to its network address is now unit-tested directly, along with the link-local boundary. The log-export filename sanitizer — previously in a module with no tests — gained coverage for path-traversal, shell-metacharacter, and extension-masquerade cases. The suite grew to 477 tests.</li>
+          <li>Documentation: three stale source-path references left behind by an earlier module move were corrected, and a broken cross-module documentation link was resolved.</li>
         </ul>
       </description>
     </release>
