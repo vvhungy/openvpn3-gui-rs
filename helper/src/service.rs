@@ -19,7 +19,7 @@ use zbus::Connection;
 use zbus::fdo;
 use zbus::interface;
 
-use crate::validation::{split_ips, validate_bypass_cidrs, validate_interface};
+use crate::validation::{collapse_contained, split_ips, validate_bypass_cidrs, validate_interface};
 use crate::{bypass, nft, watcher};
 
 // Absolute path — a root system service must not trust ambient `PATH`.
@@ -110,7 +110,8 @@ impl KillSwitch {
             let state = self.state.lock().expect("state mutex poisoned");
             state.bypass_cidrs.clone()
         };
-        let (bypass_v4, bypass_v6) = bypass::split_by_family(&bypass_cidrs)
+        // nft rejects overlapping elements, which would leave no firewall at all.
+        let (bypass_v4, bypass_v6) = bypass::split_by_family(&collapse_contained(&bypass_cidrs))
             .map_err(|e| fdo::Error::Failed(format!("bypass split: {e}")))?;
         let bypass_v4_refs: Vec<&str> = bypass_v4.iter().map(String::as_str).collect();
         let bypass_v6_refs: Vec<&str> = bypass_v6.iter().map(String::as_str).collect();
@@ -255,6 +256,10 @@ impl KillSwitch {
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         let desired_v6 = validate_bypass_cidrs(&desired_v6)
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        // Same collapse `add_rules` applied to the live sets, or a contained
+        // network would read as permanently missing.
+        let desired_v4 = collapse_contained(&desired_v4);
+        let desired_v6 = collapse_contained(&desired_v6);
         let dv4: Vec<&str> = desired_v4.iter().map(|s| s.as_str()).collect();
         let dv6: Vec<&str> = desired_v6.iter().map(|s| s.as_str()).collect();
 

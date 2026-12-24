@@ -90,6 +90,60 @@ pub(crate) fn validate_bypass_cidrs(cidrs: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Drop every CIDR that lies inside another one on the list. nft refuses a
+/// `flags interval` set whose elements overlap, so `10.0.0.0/8` next to
+/// `10.1.0.0/16` would make the whole kill-switch script fail to load. The
+/// accepted address range is unchanged — a contained network adds nothing to
+/// the one containing it. Pure (I6).
+///
+/// Expects the canonical, duplicate-free output of [`validate_bypass_cidrs`];
+/// an unparseable entry is kept so the caller's own parsing still reports it.
+pub(crate) fn collapse_contained(cidrs: &[String]) -> Vec<String> {
+    let nets: Vec<Option<Net>> = cidrs.iter().map(|c| Net::parse(c)).collect();
+    cidrs
+        .iter()
+        .zip(&nets)
+        .filter(|(_, inner)| {
+            !inner
+                .as_ref()
+                .is_some_and(|inner| nets.iter().flatten().any(|outer| outer.contains(inner)))
+        })
+        .map(|(cidr, _)| cidr.clone())
+        .collect()
+}
+
+/// A network with its address left-aligned in 128 bits, so one prefix
+/// comparison serves both families.
+struct Net {
+    is_v6: bool,
+    bits: u128,
+    prefix: u32,
+}
+
+impl Net {
+    fn parse(cidr: &str) -> Option<Self> {
+        let (addr, prefix) = cidr.split_once('/')?;
+        let prefix = prefix.parse().ok()?;
+        let (is_v6, bits) = match addr.parse().ok()? {
+            IpAddr::V4(v4) => (false, u128::from(u32::from(v4)) << 96),
+            IpAddr::V6(v6) => (true, u128::from(v6)),
+        };
+        Some(Self {
+            is_v6,
+            bits,
+            prefix,
+        })
+    }
+
+    /// True when `inner` is a strictly smaller network inside `self`.
+    fn contains(&self, inner: &Self) -> bool {
+        let host_bits = 128u32.saturating_sub(self.prefix);
+        self.is_v6 == inner.is_v6
+            && self.prefix < inner.prefix
+            && (self.bits ^ inner.bits).checked_shr(host_bits).unwrap_or(0) == 0
+    }
+}
+
 fn canonicalize_cidr(s: &str) -> Result<String> {
     let (addr_str, prefix_str) = s
         .split_once('/')
@@ -357,6 +411,47 @@ mod tests {
     fn validate_bypass_cidrs_accepts_empty_list() {
         let r = validate_bypass_cidrs(&[]).unwrap();
         assert!(r.is_empty());
+    }
+
+    // --- collapse_contained: nft interval sets reject overlapping elements. ---
+
+    fn collapse(cidrs: &[&str]) -> Vec<String> {
+        let owned: Vec<String> = cidrs.iter().map(|c| c.to_string()).collect();
+        collapse_contained(&owned)
+    }
+
+    #[test]
+    fn collapse_drops_v4_network_inside_a_wider_one() {
+        assert_eq!(collapse(&["10.0.0.0/8", "10.1.0.0/16"]), ["10.0.0.0/8"]);
+    }
+
+    #[test]
+    fn collapse_is_independent_of_list_order() {
+        assert_eq!(
+            collapse(&["10.1.2.3/32", "10.1.0.0/16", "10.0.0.0/8"]),
+            ["10.0.0.0/8"]
+        );
+    }
+
+    #[test]
+    fn collapse_drops_v6_network_inside_a_wider_one() {
+        assert_eq!(
+            collapse(&["2001:db8:1::/48", "2001:db8::/32"]),
+            ["2001:db8::/32"]
+        );
+    }
+
+    #[test]
+    fn collapse_keeps_adjacent_and_disjoint_networks() {
+        let disjoint = ["10.0.0.0/9", "10.128.0.0/9", "192.168.1.0/24"];
+        assert_eq!(collapse(&disjoint), disjoint);
+    }
+
+    #[test]
+    fn collapse_never_mixes_address_families() {
+        // a00::/8 has the same leading bits as 10.0.0.0/8.
+        let mixed = ["a00::/8", "10.1.0.0/16"];
+        assert_eq!(collapse(&mixed), mixed);
     }
 
     // --- canonicalize_cidr accept/normalize round-trip (T2: the masking
