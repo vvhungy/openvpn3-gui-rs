@@ -20,7 +20,8 @@ pub use core::{
 };
 pub use interactive::{
     show_first_run_help_notification, show_reconnect_notification,
-    withdraw_first_run_help_notification, withdraw_reconnect_notification,
+    withdraw_all_reconnect_notifications, withdraw_first_run_help_notification,
+    withdraw_reconnect_notification,
 };
 pub use killswitch::{
     show_helper_missing_notification, show_killswitch_active_notification,

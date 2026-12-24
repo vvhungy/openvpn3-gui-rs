@@ -213,13 +213,13 @@ pub(super) enum KillSwitchTeardown {
     /// up, clear only the destroyed session's flag, and rebind the global table
     /// to the survivor at `session_path`.
     RebindTo { session_path: String },
-    /// This drop was not a genuine user disconnect (auth-retry swap) — leave the
+    /// This drop was not a genuine user disconnect (a swap for a new tunnel) — leave the
     /// firewall entirely untouched; a replacement tunnel is coming.
     Skip,
 }
 
 /// Decide the teardown action for a destroyed session. Pure: the caller passes
-/// the destroyed path, whether it was an auth-retry teardown, and the surviving
+/// the destroyed path, whether it was a swap for a new tunnel, and the surviving
 /// sessions as `(path, is_connected, kill_switch_active)` tuples, so this is
 /// hermetic and unit-testable while the async teardown that consumes it is not.
 pub(super) fn decide_kill_switch_teardown(
@@ -356,12 +356,13 @@ async fn run_teardown(
 }
 
 /// Release what an unexpectedly dropped tunnel left behind, after the user
-/// chose Dismiss, or Unblock Internet in the tray menu. The notification is persistent, so decide from the sessions
-/// that are up now: a tunnel connected since then keeps its protection.
+/// chose Dismiss, or Unblock Internet in the tray menu. The notification is
+/// persistent, so decide from the sessions that are up now: a tunnel connected
+/// since then keeps its protection.
 pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
-    // From the menu, the notification or window asking the same is still up.
-    if let Some((config_path, _)) = LAST_LOST.lock().ok().and_then(|mut last| last.take()) {
-        crate::dialogs::close_drop_prompts(&config_path);
+    // Answered. Prompts still up are closed once the block is really lifted.
+    if let Ok(mut last) = LAST_LOST.lock() {
+        *last = None;
     }
     let sessions = super::status_handler::protection_snapshot(tray);
     // No path to exclude: a destroyed session no longer reads as connected.
@@ -444,9 +445,9 @@ fn handle_session_destroyed(
     info!("Session destroyed, scheduled delayed removal");
 
     // Classify the drop. USER_DISCONNECTED = a real user disconnect (tear the
-    // firewall down). AUTH_RETRY_SESSIONS = a wrong-password swap (suppress the
-    // reconnect prompt but leave the firewall alone — a replacement tunnel is
-    // coming). A failure marker = the app ended a session the backend reported
+    // firewall down). AUTH_RETRY_SESSIONS = being replaced by a new tunnel, after
+    // a wrong password or by the tray's Reconnect (suppress the reconnect prompt
+    // but leave the firewall alone). A failure marker = the app ended a session the backend reported
     // as failed. Drain all three so the markers don't leak across sessions.
     let user_initiated = if let Ok(mut set) = super::session_ops::USER_DISCONNECTED.lock() {
         set.remove(&session_path)
@@ -473,7 +474,7 @@ fn handle_session_destroyed(
         // Expected disconnect — release kill-switch rules so the user's internet
         // keeps working, UNLESS another protected session is still connected (the
         // helper's kill-switch is a single global table; a blanket teardown would
-        // strip that survivor's protection — H2) or this was an auth-retry swap
+        // strip that survivor's protection — H2) or a new tunnel is replacing this one
         // (Skip — H3). `teardown` was decided from the snapshot captured at
         // destroy time (#6), not re-read inside the future.
         let tray_clear = tray.clone();

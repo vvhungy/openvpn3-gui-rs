@@ -101,14 +101,15 @@ There is deliberately no `ct state established,related accept`. It applies to an
 interface, so a connection opened before the VPN, which stalls while the tunnel is
 up, carried on over the physical network once the tunnel was lost. The cost is that
 replies to connections coming in from outside the LAN are blocked too, and those
-from the LAN with "Allow LAN" off.
+from the LAN with "Allow LAN" off. "Allow LAN" covers the private IPv4 ranges only,
+so replies over IPv6 are blocked either way.
 
 ## Settings
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `enable-kill-switch` | bool | `false` | Master toggle. When true, firewall rules are applied on connect. |
-| `kill-switch-allow-lan` | bool | `true` | Allow RFC1918 LAN traffic through the firewall. |
+| `kill-switch-allow-lan` | bool | `true` | Allow RFC1918 (IPv4) LAN traffic through the firewall. |
 | `kill-switch-block-during-pause` | bool | `false` | Keep rules applied during Pause. `false` = remove on pause, re-apply on resume. |
 | `warn-on-unexpected-disconnect` | bool | `true` | Show persistent notification on unexpected tunnel drop. |
 

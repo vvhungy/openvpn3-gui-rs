@@ -11,8 +11,10 @@ use gtk4::{Box as GtkBox, Label, Orientation};
 use super::layout::{CONTENT_MARGIN, make_button_row};
 use crate::tray::{ActionSender, TrayAction};
 
+const WINDOW_KEY_PREFIX: &str = "drop-";
+
 fn window_key(config_path: &str) -> String {
-    format!("drop-{config_path}")
+    format!("{WINDOW_KEY_PREFIX}{config_path}")
 }
 
 /// Ask what to do about the lost VPN `config_name`. Closing the window decides
@@ -32,10 +34,16 @@ pub fn show_drop_dialog(
 }
 
 /// Withdraw the question about `config_path`, notification and window: it is
-/// connected again, or the block has been lifted.
+/// connected again.
 pub fn close_drop_prompts(config_path: &str) {
     super::notification::withdraw_reconnect_notification(config_path);
     super::singleton::dismiss_keyed(&window_key(config_path));
+}
+
+/// Withdraw the question about every lost VPN: the block they mention is lifted.
+pub fn close_all_drop_prompts() {
+    super::notification::withdraw_all_reconnect_notifications();
+    super::singleton::dismiss_with_prefix(WINDOW_KEY_PREFIX);
 }
 
 fn build_drop_window(
@@ -81,10 +89,13 @@ fn build_drop_window(
     vbox.append(&label);
 
     let send_and_close = |action: TrayAction| {
-        let (window, action_tx) = (window.clone(), action_tx.clone());
+        // Weak: the window owns the button, so it would keep itself alive.
+        let (window, action_tx) = (window.downgrade(), action_tx.clone());
         move || {
             let _ = action_tx.unbounded_send(action.clone());
-            window.close();
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
         }
     };
     vbox.append(&make_button_row(

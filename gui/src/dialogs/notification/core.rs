@@ -63,6 +63,22 @@ pub(super) fn withdraw(key: &str) {
     });
 }
 
+/// Keys starting with `prefix` that a toast was sent under, or is being sent
+/// under right now.
+fn sent_keys(prefix: &str) -> Vec<String> {
+    // Every send takes its key's lock before it starts.
+    let Ok(locks) = SEND_LOCKS.lock() else {
+        return Vec::new();
+    };
+    let matching = locks.keys().filter(|k| k.starts_with(prefix));
+    matching.cloned().collect()
+}
+
+/// [`withdraw`] every toast whose key starts with `prefix`.
+pub(super) fn withdraw_with_prefix(prefix: &str) {
+    sent_keys(prefix).iter().for_each(|key| withdraw(key));
+}
+
 /// Close every toast this app still has on screen. For quitting.
 pub async fn close_all_notifications() {
     let ids = dedup::take_all();
@@ -92,7 +108,7 @@ static SEND_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
 /// serialize. The `Arc<Mutex<()>>` is created lazily and reused across calls;
 /// `futures::lock::Mutex` is executor-agnostic so it works under `glib`'s
 /// `spawn_future_local`.
-async fn with_key_serialized<F, Fut, R>(key: &str, f: F) -> R
+pub(super) async fn with_key_serialized<F, Fut, R>(key: &str, f: F) -> R
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = R>,
@@ -391,6 +407,17 @@ mod tests {
         let err = SendError::Deserialize(anyhow::anyhow!("bad body"));
         assert_eq!(next_retry_id(&err, 99), None);
         assert_eq!(next_retry_id(&err, 0), None);
+    }
+
+    #[test]
+    fn sent_keys_include_a_toast_still_being_sent() {
+        // Not recorded yet, but it would appear after the others were closed.
+        const KEY: &str = "__sent_keys_test__/c/work";
+        let seen = futures::executor::block_on(with_key_serialized(KEY, || async {
+            sent_keys("__sent_keys_test__")
+        }));
+        assert_eq!(seen, [KEY]);
+        assert!(sent_keys("__sent_keys_test__/c/home").is_empty());
     }
 
     #[test]

@@ -168,23 +168,17 @@ struct NotifSpec<'a> {
     dedup_key: String,
 }
 
-/// Run an interactive notification to completion, dispatching each
-/// `ActionInvoked` signal to `on_action`. Returns when the handler signals a
-/// terminal action or the notification closes. Shared scaffold for reconnect
-/// and first-run help — only the [`NotifSpec`] and the handler differ.
-///
-/// `on_action` returns a boxed `'static` future per click so it can `await`
-/// across the dispatch loop (`ActionSender`/`Handle` are cheap Arc clones,
-/// moved into the future rather than borrowed). Both callers already produce
-/// this boxed form, so the handler type is concrete — no `<F, Fut>` generics
-/// or where-clause needed.
-async fn run_action_notification(
-    spec: NotifSpec<'_>,
-    on_action: impl Fn(String) -> Pin<Box<dyn Future<Output = bool>>>,
-) -> anyhow::Result<()> {
+/// Show the notification in place of an older one under the same key. Returns its
+/// connection, the signals arriving there and its id. The caller holds the key's
+/// send lock.
+async fn open_action_notification(
+    spec: &NotifSpec<'_>,
+) -> anyhow::Result<(zbus::Connection, zbus::MessageStream, u32)> {
     // Not the shared connection: this one's signal stream lives as long as the toast.
     let conn = zbus::Connection::session().await?;
     subscribe_to_notification_signals(&conn).await?;
+    // Before sending, so an answer can't arrive unseen.
+    let stream = zbus::MessageStream::from(&conn);
 
     // Single shared Notify call (core::send_notify) — interactive toasts are
     // always fresh (replaces_id 0); the dedup map records the id for the
@@ -205,8 +199,28 @@ async fn run_action_notification(
         super::core::close_notification(&conn, older).await;
     }
     super::dedup::record(&spec.dedup_key, notification_id);
+    Ok((conn, stream, notification_id))
+}
 
-    let mut stream = zbus::MessageStream::from(&conn);
+/// Run an interactive notification to completion, dispatching each
+/// `ActionInvoked` signal to `on_action`. Returns when the handler signals a
+/// terminal action or the notification closes. Shared scaffold for reconnect
+/// and first-run help — only the [`NotifSpec`] and the handler differ.
+///
+/// `on_action` returns a boxed `'static` future per click so it can `await`
+/// across the dispatch loop (`ActionSender`/`Handle` are cheap Arc clones,
+/// moved into the future rather than borrowed). Both callers already produce
+/// this boxed form, so the handler type is concrete — no `<F, Fut>` generics
+/// or where-clause needed.
+async fn run_action_notification(
+    spec: NotifSpec<'_>,
+    on_action: impl Fn(String) -> Pin<Box<dyn Future<Output = bool>>>,
+) -> anyhow::Result<()> {
+    // Serialized from the start, so that a withdrawal arriving before the toast
+    // is up waits for it and closes it, instead of finding nothing to close.
+    let (conn, mut stream, notification_id) =
+        super::core::with_key_serialized(&spec.dedup_key, || open_action_notification(&spec))
+            .await?;
     // `terminal_action` distinguishes "we broke because the user picked
     // Reconnect/Dismiss" (toast still on screen → close it, #11) from "we broke
     // because the daemon closed the toast" (nothing to close).
@@ -296,7 +310,14 @@ fn reconnect_spec(config_path: &str, config_name: &str, blocked: bool) -> NotifS
 /// Not the config name, which the status toasts use: a "Disconnected" arriving
 /// late would replace this toast with one that has no buttons.
 fn reconnect_key(config_path: &str) -> String {
-    format!("__reconnect__{config_path}")
+    format!("{RECONNECT_KEY_PREFIX}{config_path}")
+}
+
+const RECONNECT_KEY_PREFIX: &str = "__reconnect__";
+
+/// Close every Reconnect/Dismiss toast.
+pub fn withdraw_all_reconnect_notifications() {
+    super::core::withdraw_with_prefix(RECONNECT_KEY_PREFIX);
 }
 
 /// Close the Reconnect/Dismiss toast of a config that is connected again.
@@ -338,6 +359,7 @@ pub fn show_reconnect_notification(
     if !rules_up && !Settings::new().warn_on_unexpected_disconnect() {
         return;
     }
+    // Not only when `blocked`: this has to be seen beside another VPN as well.
     if rules_up {
         // Persistent and critical as well, so they would stay in front.
         super::killswitch::withdraw_killswitch_notification();

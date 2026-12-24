@@ -93,7 +93,7 @@
           <li>Kill-switch: while traffic is blocked and no VPN is connected, the tray menu says so and offers Unblock Internet.</li>
           <li>Notifications: Reconnect/Dismiss no longer waits unseen behind other notifications on desktops that show one at a time, such as GNOME. Clicking it opens a window with the same choice.</li>
           <li>Kill-switch: connections opened before the VPN no longer carry on unprotected after it is lost. This needs the new helper.</li>
-          <li>Testing: the suite grew to 528 tests, and CI now also builds and tests the kill-switch helper.</li>
+          <li>Testing: the suite grew to 535 tests, and CI now also builds and tests the kill-switch helper.</li>
         </ul>
       </description>
     </release>

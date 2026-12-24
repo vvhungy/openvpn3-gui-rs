@@ -16,7 +16,7 @@ use crate::dbus::{
 use crate::settings::Settings;
 use crate::tray::{ConfigInfo, SessionInfo, VpnTray};
 
-use super::status_handler::KillSwitchSync;
+use super::status_handler::{KillSwitchSync, apply_status_transition};
 
 /// Initialize D-Bus: fetch configs/sessions, populate tray
 pub(crate) async fn init_dbus(
@@ -230,7 +230,9 @@ async fn scan_initial_sessions(
 ///
 /// This also runs while the app is in use, when the configuration service comes
 /// back. Tracked entries are kept current by signals and may be newer than the
-/// scan, so it only fills in what they lack. Pure (I6).
+/// scan, so it only fills in what they lack. The exception is a tunnel tracked as
+/// coming up that the scan found connected: at startup two scans can run before
+/// signals are watched, and nothing else would report it. Pure (I6).
 fn merge_scanned_sessions(
     tracked: &mut HashMap<String, SessionInfo>,
     scanned: HashMap<String, SessionInfo>,
@@ -240,12 +242,20 @@ fn merge_scanned_sessions(
             Entry::Vacant(slot) => {
                 slot.insert(found);
             }
-            Entry::Occupied(mut slot) if slot.get().config_path.is_empty() => {
+            Entry::Occupied(mut slot) => {
                 let session = slot.get_mut();
-                session.config_path = found.config_path;
-                session.config_name = found.config_name;
+                if session.config_path.is_empty() {
+                    session.config_path = found.config_path;
+                    session.config_name = found.config_name;
+                }
+                let status = &session.status;
+                let coming_up =
+                    !status.is_connected() && !status.is_paused() && !status.is_reconnectable();
+                if coming_up && found.status.is_connected() {
+                    apply_status_transition(session, found.status);
+                    session.connected_at = found.connected_at;
+                }
             }
-            Entry::Occupied(_) => {}
         }
     }
 }
@@ -532,6 +542,28 @@ mod tests {
         let s = &tracked["/s/1"];
         assert_eq!(s.config_path, "/c/work");
         assert!(s.status.is_connected() && s.kill_switch_active);
+    }
+
+    #[test]
+    fn rescan_learns_that_a_starting_tunnel_connected() {
+        // Two scans can run before status signals are watched. The kill-switch
+        // covers only sessions tracked as connected.
+        let mut tracked = map("/s/1", session("/c/work", 6));
+        let mut found = session("/c/work", 7);
+        found.connected_at = Some(std::time::Instant::now());
+        merge_scanned_sessions(&mut tracked, map("/s/1", found));
+        let s = &tracked["/s/1"];
+        assert!(s.status.is_connected());
+        assert!(s.connected_at.is_some());
+    }
+
+    #[test]
+    fn rescan_does_not_revive_a_paused_or_ended_session() {
+        for minor in [9, 10, 11, 14] {
+            let mut tracked = map("/s/1", session("/c/work", minor));
+            merge_scanned_sessions(&mut tracked, map("/s/1", session("/c/work", 7)));
+            assert!(!tracked["/s/1"].status.is_connected(), "minor {minor}");
+        }
     }
 
     #[test]

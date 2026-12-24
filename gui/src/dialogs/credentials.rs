@@ -182,11 +182,12 @@ where
 
     // Wipe every entry buffer. Called from both submit and cancel so the
     // secret never lingers in a live widget after the dialog dismisses, and on
-    // destroy for `close_credentials_dialog`, which is neither.
+    // unrealize for `close_credentials_dialog`, which is neither. Not on hide:
+    // raising the dialog again hides it for a moment.
     let clear_all = move || entry_clearers.iter().for_each(|clear| clear());
     {
         let clear_all = clear_all.clone();
-        window.connect_destroy(move |_| clear_all());
+        window.connect_unrealize(move |_| clear_all());
     }
 
     // Cancel once, whether by the button or by closing the window; otherwise
@@ -213,14 +214,17 @@ where
         "Cancel",
         "Connect",
         {
-            let window = window.clone();
+            // Weak: the window owns the button, so it would keep itself alive.
+            let window = window.downgrade();
             move || {
                 cancel();
-                window.close();
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
             }
         },
         {
-            let window = window.clone();
+            let window = window.downgrade();
             move || {
                 if handled.replace(true) {
                     return;
@@ -235,7 +239,9 @@ where
                 clear_all();
                 let remember = remember_check.is_active();
                 on_submit(values, remember);
-                window.close();
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
             }
         },
     ));

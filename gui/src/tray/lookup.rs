@@ -74,6 +74,13 @@ impl VpnTray {
         })
     }
 
+    /// True while the user still has to be asked about the lost VPN of
+    /// `config_path`. One that is only coming up doesn't settle it as long as the
+    /// kill-switch holds back all traffic: it may never get there.
+    pub(crate) fn drop_needs_answer(&self, config_path: &str) -> bool {
+        self.is_blocking() || !self.has_active_tunnel(config_path)
+    }
+
     /// True if any session for `config_path` is still open, including one
     /// waiting for credentials.
     pub(crate) fn has_open_session(&self, config_path: &str) -> bool {
@@ -188,6 +195,26 @@ mod tests {
         assert!(tray_with_status(3, 20).has_open_session("/c/work"));
         assert!(tray_with_status(2, 7).has_open_session("/c/work"));
         assert!(!tray_with_status(2, 9).has_open_session("/c/work"));
+    }
+
+    #[test]
+    fn a_blocked_user_is_asked_unless_the_vpn_is_back() {
+        // Connecting or paused is not back: traffic is still held.
+        for minor in [6, 12, 14] {
+            let mut tray = tray_with_status(2, minor);
+            tray.firewall_up = true;
+            assert!(tray.drop_needs_answer("/c/work"), "minor {minor}");
+        }
+        let mut tray = tray_with_status(2, 7);
+        tray.firewall_up = true;
+        assert!(!tray.drop_needs_answer("/c/work"));
+    }
+
+    #[test]
+    fn without_a_block_a_vpn_coming_up_answers_the_question() {
+        assert!(!tray_with_status(2, 6).drop_needs_answer("/c/work"));
+        assert!(tray_with_status(2, 9).drop_needs_answer("/c/work"));
+        assert!(empty_tray().drop_needs_answer("/c/work"));
     }
 
     fn named_session(path: &str, name: &str, cfg_path: &str) -> SessionInfo {

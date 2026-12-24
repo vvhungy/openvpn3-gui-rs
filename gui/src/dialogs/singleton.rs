@@ -58,6 +58,16 @@ pub(crate) fn dismiss_keyed(key: &str) {
     }
 }
 
+/// [`dismiss_keyed`] for every window whose key starts with `prefix`.
+pub(crate) fn dismiss_with_prefix(prefix: &str) {
+    let keys: Vec<String> = REGISTRY.with(|r| {
+        let registry = r.borrow();
+        let matching = registry.keys().filter(|k| k.starts_with(prefix));
+        matching.cloned().collect()
+    });
+    keys.iter().for_each(|key| dismiss_keyed(key));
+}
+
 fn present_inner<F: FnOnce() -> gtk4::Window>(key: String, build: F, funnel_modal: bool) {
     // For user-triggered calls: if any modal window is open, route the
     // present request to it. Prevents dead-lock where user opens a modal
@@ -173,6 +183,20 @@ mod tests {
         }
         assert!(upgrade(&key).is_none());
         cleanup(&key);
+    }
+
+    #[test]
+    fn dismiss_with_prefix_leaves_other_windows() {
+        let keys = [test_key("drop-a"), test_key("drop-b"), test_key("sign-in")];
+        REGISTRY.with(|r| {
+            for key in &keys {
+                r.borrow_mut().insert(key.clone(), glib::WeakRef::new());
+            }
+        });
+        dismiss_with_prefix(&test_key("drop-"));
+        let left = REGISTRY.with(|r| keys.clone().map(|k| r.borrow().contains_key(&k)));
+        assert_eq!(left, [false, false, true]);
+        cleanup(&keys[2]);
     }
 
     #[test]

@@ -118,11 +118,11 @@ fn handle_ask_after_drop(
     parent: &ApplicationWindow,
 ) {
     let state = tray.update(|t| {
-        let is_back = t.has_active_tunnel(config_path);
-        (!is_back).then(|| (t.is_blocking(), t.action_tx.clone()))
+        t.drop_needs_answer(config_path)
+            .then(|| (t.is_blocking(), t.action_tx.clone()))
     });
     let Some((blocked, action_tx)) = state.flatten() else {
-        info!("'{}' is connected again, nothing to ask", config_name);
+        info!("'{}' is back or on its way, nothing to ask", config_name);
         return;
     };
     let parent = Some(parent.upcast_ref());

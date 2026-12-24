@@ -178,6 +178,7 @@ async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
             }
         });
         if had_rules {
+            crate::dialogs::close_all_drop_prompts();
             crate::dialogs::show_killswitch_inactive_notification();
         }
     } else if had_rules {

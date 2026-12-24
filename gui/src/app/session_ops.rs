@@ -9,9 +9,9 @@ pub(crate) static USER_DISCONNECTED: std::sync::LazyLock<std::sync::Mutex<HashSe
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
 /// Session paths being replaced by a new tunnel for the same config: by the
-/// auth-retry loop (wrong password) or the tray's Reconnect. Like `USER_DISCONNECTED` these suppress
-/// the SessDestroyed reconnect prompt, but they are NOT a user request to drop
-/// protection: a replacement session is coming, so the kill-switch teardown
+/// auth-retry loop (wrong password) or the tray's Reconnect. Like
+/// `USER_DISCONNECTED` these suppress the SessDestroyed reconnect prompt, but
+/// they are NOT a user request to drop protection: a replacement session is coming, so the kill-switch teardown
 /// path must skip them. Keeping this separate from `USER_DISCONNECTED` is what
 /// stops an auth retry from stripping the firewall mid-swap (H3).
 pub(crate) static AUTH_RETRY_SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
@@ -308,25 +308,39 @@ pub(crate) async fn disconnect_by_user(
     dbus: &zbus::Connection,
     session_path: &str,
 ) -> anyhow::Result<()> {
-    // Poison-tolerant: worst case is a redundant reconnect prompt, never a panic
-    // that blocks the disconnect.
-    if let Ok(mut set) = USER_DISCONNECTED.lock() {
-        set.insert(session_path.to_string());
-    } else {
-        warn!("USER_DISCONNECTED lock poisoned — SessDestroyed may show reconnect prompt");
-    }
+    let marked = mark_user_disconnect(session_path);
     let result = session_action(dbus, session_path, "disconnect").await;
     if result.is_err() {
-        settle_failed_disconnect(session_path, session_is_alive(dbus, session_path).await);
+        let still_alive = session_is_alive(dbus, session_path).await;
+        settle_failed_disconnect(session_path, marked, still_alive);
     }
     result
+}
+
+/// Record that the user asked to end this session. Returns `false` if an earlier
+/// request had already done so. Poison-tolerant: worst case is a redundant
+/// reconnect prompt, never a panic that blocks the disconnect.
+fn mark_user_disconnect(session_path: &str) -> bool {
+    match USER_DISCONNECTED.lock() {
+        Ok(mut set) => set.insert(session_path.to_string()),
+        Err(_) => {
+            warn!("USER_DISCONNECTED lock poisoned — SessDestroyed may show reconnect prompt");
+            false
+        }
+    }
 }
 
 /// After a Disconnect call failed: a session that is still there keeps running,
 /// so forget the request — a later drop would be a real one, and must keep the
 /// firewall up. A session that is gone still has its SessDestroyed to come.
-fn settle_failed_disconnect(session_path: &str, still_alive: bool) {
-    if still_alive && let Ok(mut set) = USER_DISCONNECTED.lock() {
+///
+/// `marked`: this call recorded the request. If not, an earlier Disconnect did,
+/// and may be what this one collided with.
+fn settle_failed_disconnect(session_path: &str, marked: bool, still_alive: bool) {
+    if marked
+        && still_alive
+        && let Ok(mut set) = USER_DISCONNECTED.lock()
+    {
         set.remove(session_path);
     }
 }
@@ -430,8 +444,19 @@ mod tests {
         // is released.
         const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_failed";
         USER_DISCONNECTED.lock().unwrap().insert(PATH.to_string());
-        settle_failed_disconnect(PATH, true);
+        settle_failed_disconnect(PATH, true, true);
         assert!(!USER_DISCONNECTED.lock().unwrap().contains(PATH));
+    }
+
+    #[test]
+    fn a_failed_second_disconnect_keeps_the_first_request() {
+        // The first call is still ending the session; without its marker that
+        // would count as a drop and keep the firewall up.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_twice";
+        assert!(mark_user_disconnect(PATH));
+        assert!(!mark_user_disconnect(PATH));
+        settle_failed_disconnect(PATH, false, true);
+        assert!(USER_DISCONNECTED.lock().unwrap().remove(PATH));
     }
 
     #[test]
@@ -439,7 +464,7 @@ mod tests {
         // It went away by itself first; SessDestroyed is still on its way.
         const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_gone";
         USER_DISCONNECTED.lock().unwrap().insert(PATH.to_string());
-        settle_failed_disconnect(PATH, false);
+        settle_failed_disconnect(PATH, true, false);
         assert!(USER_DISCONNECTED.lock().unwrap().remove(PATH));
     }
 
