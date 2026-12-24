@@ -137,7 +137,9 @@ When `enable-kill-switch=true` and a session transitions to `ConnConnected`:
 2. Persistent critical notification fires with Reconnect and Dismiss actions.
 3. **Reconnect** — new tunnel establishes, `add_rules` re-fires on connect,
    helper replaces existing rules.
-4. **Dismiss** — calls `killswitch::remove_rules()`, internet restored.
+4. **Dismiss** — releases the rules, internet restored. Decided from the sessions
+   up at that moment (`dismiss_drop`): if another protected tunnel is connected,
+   the rules are rebound to it instead.
 
 ### On pause
 
