@@ -64,6 +64,23 @@ impl VpnTray {
     pub(crate) fn config_exists(&self, config_path: &str) -> bool {
         self.configs.iter().any(|c| c.path == config_path)
     }
+
+    /// True if a tunnel for `config_path` is up, paused, or coming up —
+    /// connecting again would start a second one.
+    pub(crate) fn has_active_tunnel(&self, config_path: &str) -> bool {
+        self.sessions.values().any(|s| {
+            s.config_path == config_path
+                && (s.status.is_connected() || s.status.is_paused() || s.status.is_connecting())
+        })
+    }
+
+    /// True if any session for `config_path` is still open, including one
+    /// waiting for credentials.
+    pub(crate) fn has_open_session(&self, config_path: &str) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.config_path == config_path && !s.status.is_reconnectable())
+    }
 }
 
 /// Display name of the session at `session_path`, or [`FALLBACK_NAME`] if the
@@ -123,6 +140,48 @@ mod tests {
     fn empty_tray() -> VpnTray {
         let (tx, _rx) = mpsc::unbounded::<TrayAction>();
         VpnTray::new(tx)
+    }
+
+    fn tray_with_status(major: u32, minor: u32) -> VpnTray {
+        let mut tray = empty_tray();
+        let mut session = named_session("/s/1", "Work", "/c/work");
+        session.status = SessionStatus::new(major, minor, String::new());
+        tray.sessions.insert("/s/1".to_string(), session);
+        tray
+    }
+
+    #[test]
+    fn active_tunnel_covers_connected_connecting_and_paused() {
+        for minor in [7, 6, 12, 14] {
+            assert!(
+                tray_with_status(2, minor).has_active_tunnel("/c/work"),
+                "minor {minor}"
+            );
+        }
+    }
+
+    #[test]
+    fn dead_or_waiting_session_does_not_block_a_new_connect() {
+        // Disconnected, failed, auth failed, waiting for credentials.
+        for (major, minor) in [(2, 9), (2, 10), (2, 11), (3, 20)] {
+            assert!(
+                !tray_with_status(major, minor).has_active_tunnel("/c/work"),
+                "{major}/{minor}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_tunnel_of_another_config_does_not_count() {
+        assert!(!tray_with_status(2, 7).has_active_tunnel("/c/home"));
+        assert!(!tray_with_status(2, 7).has_open_session("/c/home"));
+    }
+
+    #[test]
+    fn open_session_includes_one_waiting_for_credentials() {
+        assert!(tray_with_status(3, 20).has_open_session("/c/work"));
+        assert!(tray_with_status(2, 7).has_open_session("/c/work"));
+        assert!(!tray_with_status(2, 9).has_open_session("/c/work"));
     }
 
     fn named_session(path: &str, name: &str, cfg_path: &str) -> SessionInfo {

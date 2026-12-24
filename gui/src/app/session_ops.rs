@@ -135,13 +135,24 @@ async fn new_tunnel_with_retry(
     session_manager.NewTunnel(obj_path).await
 }
 
-/// Connect to a VPN configuration
+/// Connect to a VPN configuration. No-op if its tunnel is already up or coming
+/// up: a delayed auto-reconnect or an old Reconnect notification can fire after
+/// the user has reconnected, and a second tunnel would push the first out of
+/// the tray with no way to disconnect it.
 pub(crate) async fn connect_to_config(
     dbus: &zbus::Connection,
     config_path_str: &str,
     tray: &ksni::blocking::Handle<VpnTray>,
     settings: &Settings,
 ) -> anyhow::Result<()> {
+    if tray
+        .update(|t| t.has_active_tunnel(config_path_str))
+        .unwrap_or(false)
+    {
+        info!("Connect skipped: {} already has a tunnel", config_path_str);
+        return Ok(());
+    }
+
     // Get config name (canonical VpnTray lookup). Fallback is FALLBACK_NAME
     // ("VPN Connection"), NOT UNKNOWN_CONFIG_NAME: this name is persisted as
     // most-recent AND drives the pre-0.3.11 keyring-migration lookup, so the

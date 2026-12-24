@@ -49,6 +49,7 @@ pub(crate) fn handle_tray_action(
         TrayAction::ForgetCredentials(config_path) => {
             handle_forget_credentials(config_path, tray, parent)
         }
+        TrayAction::DismissDrop => super::signal_handlers::dismiss_drop(dbus, tray),
         TrayAction::ImportConfig => handle_import_config(dbus, tray, parent),
         TrayAction::Preferences => handle_preferences(parent, settings, tray, dbus),
         TrayAction::ViewLogs => handle_view_logs(parent, tray, dbus),

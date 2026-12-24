@@ -15,7 +15,6 @@ use tracing::warn;
 use zbus::message::Type as MessageType;
 
 use super::dedup::NOTIFICATION_IDS;
-use super::killswitch::show_killswitch_inactive_notification;
 use crate::settings::Settings;
 
 /// A notification-daemon signal relevant to the interactive notification that
@@ -127,14 +126,13 @@ async fn close_notification(conn: &zbus::Connection, notification_id: u32) {
 /// Handle one `ActionInvoked` key for the reconnect dialog.
 ///
 /// Returns `true` when the dialog should close (Reconnect/Dismiss); `false`
-/// for an unrecognised key so the loop keeps listening. Impure: on Reconnect it
-/// sends a tray action, on Dismiss it tears down the kill-switch and bypass
-/// routes before clearing tray state.
-async fn handle_reconnect_action(
+/// for an unrecognised key so the loop keeps listening. Both actions go through
+/// the tray-action channel, whose handlers see the current sessions — the toast
+/// is persistent, so other tunnels may have come up since it was shown.
+fn handle_reconnect_action(
     key: &str,
     config_path: &str,
     action_tx: &crate::tray::ActionSender,
-    tray: &ksni::blocking::Handle<crate::tray::VpnTray>,
 ) -> bool {
     match key {
         "reconnect" => {
@@ -145,19 +143,7 @@ async fn handle_reconnect_action(
             true
         }
         "dismiss" => {
-            // User gave up on reconnecting — tear down both KS and bypass.
-            // Bypass gateway capture is ephemeral, so leaving routes installed
-            // against a possibly-stale gateway is a footgun on the next manual
-            // connect.
-            crate::dbus::killswitch::remove_rules().await;
-            crate::dbus::killswitch::remove_bypass_routes().await;
-            tray.update(|t| {
-                for s in t.sessions.values_mut() {
-                    s.kill_switch_active = false;
-                }
-                t.bypass_state = crate::tray::BypassState::Off;
-            });
-            show_killswitch_inactive_notification();
+            let _ = action_tx.unbounded_send(crate::tray::TrayAction::DismissDrop);
             true
         }
         _ => false,
@@ -325,14 +311,13 @@ pub fn show_reconnect_notification(
     config_path: String,
     config_name: String,
     action_tx: crate::tray::ActionSender,
-    tray: ksni::blocking::Handle<crate::tray::VpnTray>,
 ) {
     if !Settings::new().warn_on_unexpected_disconnect() {
         return;
     }
     spawn_notif(
         "Reconnect notification",
-        do_reconnect_notification(config_path, config_name, action_tx, tray),
+        do_reconnect_notification(config_path, config_name, action_tx),
     );
 }
 
@@ -340,21 +325,13 @@ async fn do_reconnect_notification(
     config_path: String,
     config_name: String,
     action_tx: crate::tray::ActionSender,
-    tray: ksni::blocking::Handle<crate::tray::VpnTray>,
 ) -> anyhow::Result<()> {
     // Always create a fresh notification — the reconnect notification is a
     // persistent action-button dialog, not a status toast.  Reusing the ID
     // from a previous connection toast fails when the daemon already reaped it.
     run_action_notification(reconnect_spec(&config_name), |action_key: String| {
-        // `Handle`/`ActionSender` are cheap (Arc) clones; moving them into the
-        // future (not borrowing fn locals) keeps it `'static` and awaitable
-        // across the dispatch loop.
-        let config_path = config_path.clone();
-        let action_tx = action_tx.clone();
-        let tray = tray.clone();
-        Box::pin(async move {
-            handle_reconnect_action(&action_key, &config_path, &action_tx, &tray).await
-        })
+        let close = handle_reconnect_action(&action_key, &config_path, &action_tx);
+        Box::pin(std::future::ready(close))
     })
     .await
 }
@@ -434,6 +411,25 @@ mod tests {
         .expect("valid signal header")
         .build(body)
         .expect("valid body")
+    }
+
+    #[test]
+    fn dismiss_defers_teardown_to_the_tray_handler() {
+        // The toast may be hours old: only the handler knows which tunnels are
+        // up now, so tearing down from here could strip a live one.
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        assert!(handle_reconnect_action("dismiss", "/c/work", &tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::tray::TrayAction::DismissDrop)
+        ));
+    }
+
+    #[test]
+    fn unknown_action_keeps_the_toast_and_does_nothing() {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        assert!(!handle_reconnect_action("default", "/c/work", &tx));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

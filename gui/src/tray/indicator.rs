@@ -56,6 +56,9 @@ pub enum TrayAction {
     Statistics(String),        // session D-Bus path
     RemoveConfig(String),      // config D-Bus path
     ForgetCredentials(String), // config D-Bus path — forget saved creds, keep config
+    /// "Dismiss" on the unexpected-disconnect notification: release what the
+    /// dropped tunnel left behind, sparing tunnels that are still up.
+    DismissDrop,
     ImportConfig,
     About,
     Quit,

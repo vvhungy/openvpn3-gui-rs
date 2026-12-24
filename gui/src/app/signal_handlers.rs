@@ -11,7 +11,7 @@ use zbus::proxy::CacheProperties;
 
 use crate::dbus::{
     session::{SessionManagerProxy, SessionProxy},
-    types::{SessionManagerEventType, SessionStatus},
+    types::{SessionManagerEventType, SessionStatus, StatusMajor, StatusMinor},
 };
 use crate::tray::{SessionInfo, VpnTray};
 
@@ -273,22 +273,111 @@ fn classify_drop(
     }
 }
 
-/// Full kill-switch teardown: release rules + bypass routes, clear every
-/// session's `kill_switch_active` flag, reset bypass tray state, notify. The
-/// one path for "no protected survivor remains" — called both for the `Full`
-/// decision and as the fallback when a `RebindTo` can't actually keep a live
-/// rule bound to the survivor (apply_kill_switch returned Ok(false)/Err).
+/// Stop a destroyed session's tray entry, which lingers for a few seconds,
+/// from passing for a live tunnel. An error state is kept: it says more, and
+/// already reads as dead. Pure over `&mut SessionInfo`.
+fn mark_destroyed(session: &mut SessionInfo) {
+    if !session.status.is_reconnectable() {
+        let done = SessionStatus::new(
+            StatusMajor::Connection as u32,
+            StatusMinor::ConnDone as u32,
+            String::new(),
+        );
+        super::status_handler::apply_status_transition(session, done);
+    }
+}
+
+/// Full kill-switch teardown: release rules, clear every session's
+/// `kill_switch_active` flag, notify if rules were up. Bypass routes don't
+/// depend on the kill-switch (D4), so they go only once no tunnel uses them.
+/// The one path for "no protected survivor remains" — called both for the
+/// `Full` decision and as the fallback when a `RebindTo` can't actually keep a
+/// live rule bound to the survivor (apply_kill_switch returned Ok(false)/Err).
 /// Impure (D-Bus + tray + notification); no test surface.
 async fn full_killswitch_teardown(tray: &ksni::blocking::Handle<VpnTray>) {
+    let had_rules = crate::dbus::killswitch::rules_active();
     crate::dbus::killswitch::remove_rules().await;
-    crate::dbus::killswitch::remove_bypass_routes().await;
-    tray.update(|t| {
-        for s in t.sessions.values_mut() {
-            s.kill_switch_active = false;
+    let bypass_in_use = tray
+        .update(|t| {
+            for s in t.sessions.values_mut() {
+                s.kill_switch_active = false;
+            }
+            t.sessions.values().any(|s| s.status.is_connected())
+        })
+        .unwrap_or(false);
+    if !bypass_in_use {
+        crate::dbus::killswitch::remove_bypass_routes().await;
+        tray.update(|t| t.bypass_state = crate::tray::BypassState::Off);
+    }
+    if had_rules {
+        crate::dialogs::show_killswitch_inactive_notification();
+    }
+}
+
+/// Carry out a teardown decision for the session at `gone`.
+/// Impure (D-Bus + tray + notification); the decision itself is
+/// [`decide_kill_switch_teardown`].
+async fn run_teardown(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    gone: &str,
+    teardown: KillSwitchTeardown,
+) {
+    let session_path = match teardown {
+        KillSwitchTeardown::Skip => return,
+        KillSwitchTeardown::Full => return full_killswitch_teardown(tray).await,
+        KillSwitchTeardown::RebindTo { session_path } => session_path,
+    };
+    // Keep the firewall up; rebind the global table to the surviving protected
+    // tunnel's interface (the gone session's `oifname accept` is now stale).
+    // Bypass routes are global and independent — leave them in place.
+    let allow_lan = crate::settings::Settings::new().kill_switch_allow_lan();
+    // Ok(false) means the helper isn't installed. Either way a failed rebind
+    // would leave the survivor flagged active with the table bound to the dead
+    // interface (leak), so fall back to a full teardown.
+    match super::status_handler::apply_kill_switch(dbus, &session_path, allow_lan).await {
+        Ok(true) => {
+            tray.update(|t| {
+                if let Some(s) = t.sessions.get_mut(gone) {
+                    s.kill_switch_active = false;
+                }
+            });
         }
-        t.bypass_state = crate::tray::BypassState::Off;
+        Ok(false) => {
+            warn!(
+                "kill-switch: rebind to surviving session {} skipped (helper absent); falling back to full teardown",
+                session_path
+            );
+            full_killswitch_teardown(tray).await;
+        }
+        Err(e) => {
+            warn!(
+                "kill-switch: rebind to surviving session {} failed: {}; falling back to full teardown",
+                session_path, e
+            );
+            full_killswitch_teardown(tray).await;
+        }
+    }
+}
+
+/// Release what an unexpectedly dropped tunnel left behind, after the user
+/// chose Dismiss. The notification is persistent, so decide from the sessions
+/// that are up now: a tunnel connected since then keeps its protection.
+pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
+    let sessions = tray
+        .update(|t| {
+            t.sessions
+                .iter()
+                .map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // No path to exclude: a destroyed session no longer reads as connected.
+    let teardown = decide_kill_switch_teardown("", false, sessions);
+    let (dbus, tray) = (dbus.clone(), tray.clone());
+    glib::spawn_future_local(async move {
+        run_teardown(&dbus, &tray, "", teardown).await;
     });
-    crate::dialogs::show_killswitch_inactive_notification();
 }
 
 /// React to a destroyed session: schedule its tray removal, then either release
@@ -331,6 +420,9 @@ fn handle_session_destroyed(
                 .iter()
                 .map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active))
                 .collect::<Vec<_>>();
+            if let Some(s) = t.sessions.get_mut(&session_path) {
+                mark_destroyed(s);
+            }
             (info, survivors)
         })
         .map(|(info, survivors)| {
@@ -395,60 +487,7 @@ fn handle_session_destroyed(
         let dbus_rebind = dbus.clone();
         let destroyed = session_path.clone();
         glib::spawn_future_local(async move {
-            match teardown {
-                KillSwitchTeardown::Full => {
-                    full_killswitch_teardown(&tray_clear).await;
-                }
-                KillSwitchTeardown::RebindTo { session_path } => {
-                    // Keep the firewall up; rebind the global table to the
-                    // surviving protected tunnel's interface (the destroyed
-                    // session's `oifname accept` is now stale). Bypass routes
-                    // are global and independent — leave them in place.
-                    let settings = crate::settings::Settings::new();
-                    let allow_lan = settings.kill_switch_allow_lan();
-                    // apply_kill_switch returns Ok(false) (not Err) when the
-                    // helper isn't installed. A swallowed Ok(false) would leave
-                    // the survivor flagged active while the global table stays
-                    // bound to the dead interface (leak), so treat it as a
-                    // rebind failure and fall back to a full teardown.
-                    let rebind_ok = match super::status_handler::apply_kill_switch(
-                        &dbus_rebind,
-                        &session_path,
-                        allow_lan,
-                    )
-                    .await
-                    {
-                        Ok(true) => true,
-                        Ok(false) => {
-                            warn!(
-                                "kill-switch: rebind to surviving session {} skipped (helper absent); falling back to full teardown",
-                                session_path
-                            );
-                            false
-                        }
-                        Err(e) => {
-                            warn!(
-                                "kill-switch: rebind to surviving session {} failed: {}; falling back to full teardown",
-                                session_path, e
-                            );
-                            false
-                        }
-                    };
-                    if rebind_ok {
-                        // Rebind succeeded: keep rules up, clear only the
-                        // destroyed session's flag.
-                        let destroyed = destroyed.clone();
-                        tray_clear.update(move |t| {
-                            if let Some(s) = t.sessions.get_mut(&destroyed) {
-                                s.kill_switch_active = false;
-                            }
-                        });
-                    } else {
-                        full_killswitch_teardown(&tray_clear).await;
-                    }
-                }
-                KillSwitchTeardown::Skip => {}
-            }
+            run_teardown(&dbus_rebind, &tray_clear, &destroyed, teardown).await;
         });
     } else if let Some((config_path, config_name)) = session_info.as_ref()
         && !config_path.is_empty()
@@ -478,7 +517,6 @@ fn handle_session_destroyed(
                 config_path.clone(),
                 config_name.clone(),
                 action_tx.clone(),
-                tray.clone(),
             );
         }
     } else {
@@ -530,12 +568,7 @@ fn spawn_auto_reconnect(
                     "Auto-reconnect failed for '{}': {}; falling back to notification",
                     config_name, e
                 );
-                crate::dialogs::show_reconnect_notification(
-                    config_path,
-                    config_name,
-                    action_tx,
-                    tray,
-                );
+                crate::dialogs::show_reconnect_notification(config_path, config_name, action_tx);
             }
         }
     });
@@ -544,6 +577,39 @@ fn spawn_auto_reconnect(
 #[cfg(test)]
 mod tests {
     use super::{DropAction, KillSwitchTeardown, classify_drop, decide_kill_switch_teardown};
+
+    fn session_with_status(major: u32, minor: u32) -> crate::tray::SessionInfo {
+        crate::tray::SessionInfo {
+            session_path: A.to_string(),
+            config_path: "/c/work".to_string(),
+            config_name: "Work".to_string(),
+            status: crate::dbus::types::SessionStatus::new(major, minor, String::new()),
+            connected_at: None,
+            bytes_in: 0,
+            bytes_out: 0,
+            last_bytes_in: 0,
+            last_bytes_out: 0,
+            idle_started_at: None,
+            idle_since: None,
+            kill_switch_active: true,
+        }
+    }
+
+    #[test]
+    fn destroyed_session_no_longer_reads_as_connected() {
+        // SessDestroyed can arrive with no preceding Disconnected status.
+        let mut s = session_with_status(2, 7);
+        super::mark_destroyed(&mut s);
+        assert!(!s.status.is_connected());
+        assert!(s.status.is_disconnected());
+    }
+
+    #[test]
+    fn destroyed_session_keeps_its_error_status() {
+        let mut s = session_with_status(2, 10);
+        super::mark_destroyed(&mut s);
+        assert!(s.status.is_error());
+    }
 
     // classify_drop(user_initiated, auth_retry, failure, rules_active, protected_survivor)
 
