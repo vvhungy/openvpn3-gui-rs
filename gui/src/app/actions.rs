@@ -50,6 +50,9 @@ pub(crate) fn handle_tray_action(
             handle_forget_credentials(config_path, tray, parent)
         }
         TrayAction::DismissDrop => super::signal_handlers::dismiss_drop(dbus, tray),
+        TrayAction::AskAfterDrop(config_path, config_name) => {
+            handle_ask_after_drop(config_path, config_name, tray, parent)
+        }
         TrayAction::ImportConfig => handle_import_config(dbus, tray, parent),
         TrayAction::Preferences => handle_preferences(parent, settings, tray, dbus),
         TrayAction::ViewLogs => handle_view_logs(parent, tray, dbus),
@@ -72,7 +75,10 @@ fn spawn_session_action(
     glib::spawn_future_local(async move {
         if let Err(e) = fut.await {
             error!("Failed to {}: {}", verb, e);
-            crate::dialogs::show_error_notification(fail_title, &format!("{}: {}", fail_body, e));
+            crate::dialogs::show_connection_error_notification(
+                fail_title,
+                &format!("{}: {}", fail_body, e),
+            );
         }
     });
 }
@@ -96,10 +102,31 @@ async fn connect_or_prompt(
             .flatten();
         if let Some(action_tx) = action_tx {
             let name = crate::tray::resolve_config_name(tray, config_path);
-            crate::dialogs::show_reconnect_notification(config_path.to_string(), name, action_tx);
+            let path = config_path.to_string();
+            crate::dialogs::show_reconnect_notification(path, name, true, action_tx);
         }
     }
     result
+}
+
+/// The user clicked the notification about a lost VPN. It may be hours old, so
+/// what to ask depends on how things are now.
+fn handle_ask_after_drop(
+    config_path: &str,
+    config_name: &str,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    parent: &ApplicationWindow,
+) {
+    let state = tray.update(|t| {
+        let is_back = t.has_active_tunnel(config_path);
+        (!is_back).then(|| (t.is_blocking(), t.action_tx.clone()))
+    });
+    let Some((blocked, action_tx)) = state.flatten() else {
+        info!("'{}' is connected again, nothing to ask", config_name);
+        return;
+    };
+    let parent = Some(parent.upcast_ref());
+    crate::dialogs::show_drop_dialog(parent, config_path, config_name, blocked, action_tx);
 }
 
 fn handle_connect(

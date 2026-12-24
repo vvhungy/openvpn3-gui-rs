@@ -122,6 +122,12 @@ pub(crate) fn resolve_config_name_or(
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Whether the kill-switch is holding back all traffic (see
+/// [`VpnTray::is_blocking`]), or `false` if the tray handle itself is gone.
+pub(crate) fn is_blocking(tray: &Handle<VpnTray>) -> bool {
+    tray.update(|t| t.is_blocking()).unwrap_or(false)
+}
+
 /// Whether `config_path` is in the tray's loaded config list, or `false` if
 /// the tray handle itself is gone. Thin adapter over the blocking `Handle`;
 /// used by the startup-connect existence gate.

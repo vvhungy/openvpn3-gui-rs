@@ -84,7 +84,7 @@ pub(super) fn clear_credential_attempts_on_connect(
     if let Some(cp) = cp
         && !cp.is_empty()
     {
-        crate::dialogs::withdraw_reconnect_notification(&cp);
+        crate::dialogs::close_drop_prompts(&cp);
         if let Ok(mut attempts) = crate::app::credential_handler::CREDENTIAL_ATTEMPTS.lock() {
             attempts.remove(&cp);
         }
@@ -338,7 +338,13 @@ pub(super) fn handle_auth_failed(
                 tracing::error!("Auto-reconnect after auth failure failed: {}", e);
                 // The old session's firewall was kept for a replacement that
                 // isn't coming; without this the user has no way out.
-                crate::dialogs::show_reconnect_notification(config_path, config_name, action_tx);
+                let blocked = crate::tray::is_blocking(&tray_for_retry);
+                crate::dialogs::show_reconnect_notification(
+                    config_path,
+                    config_name,
+                    blocked,
+                    action_tx,
+                );
             }
         });
     } else {

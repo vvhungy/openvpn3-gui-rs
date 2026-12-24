@@ -105,16 +105,25 @@ async fn unsubscribe_notification_signals(conn: &zbus::Connection) {
 
 /// Handle one `ActionInvoked` key for the reconnect dialog.
 ///
-/// Returns `true` when the dialog should close (Reconnect/Dismiss); `false`
-/// for an unrecognised key so the loop keeps listening. Both actions go through
+/// Returns `true` when the toast should close (Reconnect, Dismiss, or a click on
+/// it, which opens the window that asks the same); `false` for an unrecognised
+/// key so the loop keeps listening. All go through
 /// the tray-action channel, whose handlers see the current sessions — the toast
 /// is persistent, so other tunnels may have come up since it was shown.
 fn handle_reconnect_action(
     key: &str,
     config_path: &str,
+    config_name: &str,
     action_tx: &crate::tray::ActionSender,
 ) -> bool {
     match key {
+        "default" => {
+            let _ = action_tx.unbounded_send(crate::tray::TrayAction::AskAfterDrop(
+                config_path.to_string(),
+                config_name.to_string(),
+            ));
+            true
+        }
         "reconnect" => {
             // Don't remove rules here — the new tunnel's connect path re-applies
             // them (helper has replace semantics).
@@ -258,12 +267,26 @@ where
 
 /// Build the reconnect notification spec. Pure — split out so the fields are
 /// testable without a D-Bus connection (I6 pure/impure split).
-fn reconnect_spec(config_path: &str, config_name: &str) -> NotifSpec<'static> {
+fn reconnect_spec(config_path: &str, config_name: &str, blocked: bool) -> NotifSpec<'static> {
+    // The buttons may be folded away, so the text has to say what to do.
+    let body = if blocked {
+        "Internet is blocked. Click here to reconnect or unblock.".to_string()
+    } else {
+        format!("'{config_name}' disconnected unexpectedly. Click here to reconnect.")
+    };
     NotifSpec {
         icon: "network-vpn",
         summary: "VPN Disconnected",
-        body: format!("'{}' disconnected unexpectedly.", config_name),
-        actions: &["reconnect", "Reconnect", "dismiss", "Dismiss"],
+        body,
+        // "default" is a click on the notification itself, not a button.
+        actions: &[
+            "default",
+            "Open",
+            "reconnect",
+            "Reconnect",
+            "dismiss",
+            "Dismiss",
+        ],
         urgency: 2,        // critical — unexpected disconnect
         expire_timeout: 0, // never auto-dismiss; user must acknowledge
         dedup_key: reconnect_key(config_path),
@@ -304,38 +327,40 @@ fn first_run_help_spec() -> NotifSpec<'static> {
 /// When the user clicks Reconnect, dispatches `TrayAction::Connect(config_path)`.
 /// Gated behind the `warn-on-unexpected-disconnect` setting, unless the firewall
 /// is still up: then it is how the user gets their connection back.
-/// Uses `replaces_id` to prevent stacking on rapid crash/restart cycles.
+/// `blocked`: no other VPN is up, so the firewall is holding back everything.
 pub fn show_reconnect_notification(
     config_path: String,
     config_name: String,
+    blocked: bool,
     action_tx: crate::tray::ActionSender,
 ) {
-    let blocking = crate::dbus::killswitch::rules_active();
-    if !blocking && !Settings::new().warn_on_unexpected_disconnect() {
+    let rules_up = crate::dbus::killswitch::rules_active();
+    if !rules_up && !Settings::new().warn_on_unexpected_disconnect() {
         return;
     }
-    if blocking {
+    if rules_up {
         // Persistent and critical as well, so they would stay in front.
         super::killswitch::withdraw_killswitch_notification();
         super::bypass::withdraw_bypass_notification();
     }
     spawn_notif(
         "Reconnect notification",
-        do_reconnect_notification(config_path, config_name, action_tx),
+        do_reconnect_notification(config_path, config_name, blocked, action_tx),
     );
 }
 
 async fn do_reconnect_notification(
     config_path: String,
     config_name: String,
+    blocked: bool,
     action_tx: crate::tray::ActionSender,
 ) -> anyhow::Result<()> {
     // Always create a fresh notification — the reconnect notification is a
     // persistent action-button dialog, not a status toast.  Reusing the ID
     // from a previous connection toast fails when the daemon already reaped it.
-    let spec = reconnect_spec(&config_path, &config_name);
+    let spec = reconnect_spec(&config_path, &config_name, blocked);
     run_action_notification(spec, |action_key: String| {
-        let close = handle_reconnect_action(&action_key, &config_path, &action_tx);
+        let close = handle_reconnect_action(&action_key, &config_path, &config_name, &action_tx);
         Box::pin(std::future::ready(close))
     })
     .await
@@ -401,7 +426,7 @@ mod tests {
         // The toast may be hours old: only the handler knows which tunnels are
         // up now, so tearing down from here could strip a live one.
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        assert!(handle_reconnect_action("dismiss", "/c/work", &tx));
+        assert!(handle_reconnect_action("dismiss", "/c/work", "Work", &tx));
         assert!(matches!(
             rx.try_recv(),
             Ok(crate::tray::TrayAction::DismissDrop)
@@ -411,8 +436,34 @@ mod tests {
     #[test]
     fn unknown_action_keeps_the_toast_and_does_nothing() {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        assert!(!handle_reconnect_action("default", "/c/work", &tx));
+        assert!(!handle_reconnect_action("other", "/c/work", "Work", &tx));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clicking_the_reconnect_toast_itself_opens_the_window() {
+        // Its buttons may be folded away, and without this GNOME would throw the
+        // toast out on such a click.
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        assert!(handle_reconnect_action("default", "/c/work", "Work", &tx));
+        match rx.try_recv() {
+            Ok(crate::tray::TrayAction::AskAfterDrop(path, name)) => {
+                assert_eq!((path.as_str(), name.as_str()), ("/c/work", "Work"));
+            }
+            other => panic!("expected AskAfterDrop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reconnect_toast_says_what_a_click_does() {
+        let blocked = reconnect_spec("/c/acme", "acme", true).body;
+        assert_eq!(
+            blocked,
+            "Internet is blocked. Click here to reconnect or unblock."
+        );
+        let open = reconnect_spec("/c/acme", "acme", false).body;
+        assert!(open.contains("'acme'") && open.contains("Click here"));
+        assert!(!open.contains("blocked"));
     }
 
     #[test]
@@ -455,7 +506,7 @@ mod tests {
 
     #[test]
     fn reconnect_spec_is_critical_and_persistent() {
-        let s = reconnect_spec("/c/acme", "acme");
+        let s = reconnect_spec("/c/acme", "acme", false);
         assert_eq!(s.icon, "network-vpn");
         assert_eq!(s.summary, "VPN Disconnected");
         assert!(
@@ -463,7 +514,17 @@ mod tests {
             "body names the config: {}",
             s.body
         );
-        assert_eq!(s.actions, &["reconnect", "Reconnect", "dismiss", "Dismiss"]);
+        assert_eq!(
+            s.actions,
+            &[
+                "default",
+                "Open",
+                "reconnect",
+                "Reconnect",
+                "dismiss",
+                "Dismiss"
+            ]
+        );
         assert_eq!(s.urgency, 2, "unexpected disconnect is critical");
         assert_eq!(s.expire_timeout, 0, "must not auto-dismiss");
         assert_ne!(s.dedup_key, "acme", "status toasts replace that one");

@@ -60,6 +60,8 @@ pub enum TrayAction {
     /// in the menu: release what the dropped tunnel left behind, sparing tunnels
     /// that are still up.
     DismissDrop,
+    /// (config_path, config_name): ask in a window what to do about a lost VPN.
+    AskAfterDrop(String, String),
     ImportConfig,
     About,
     Quit,

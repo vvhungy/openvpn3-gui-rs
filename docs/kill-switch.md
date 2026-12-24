@@ -155,6 +155,9 @@ ones replace them in one step.
    whatever `warn-on-unexpected-disconnect` says. GNOME shows one banner at a time
    and keeps a critical one until it is closed, so the "Active" and split-tunnel
    toasts are withdrawn first, and connection errors are not critical meanwhile.
+   In the notification list its buttons are folded away, so a click on the
+   notification itself opens a window (`dialogs/drop.rs`) with the same choice.
+   Closing that window decides nothing.
 3. **Reconnect** — new tunnel establishes, `add_rules` re-fires on connect,
    helper replaces existing rules.
 4. **Dismiss** — releases the rules, internet restored. Decided from the sessions

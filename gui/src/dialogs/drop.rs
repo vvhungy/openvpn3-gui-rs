@@ -1,0 +1,99 @@
+//! "VPN Disconnected" window: Reconnect, or lift the kill-switch block.
+//!
+//! Opened from the notification that asks the same. Desktops may fold its
+//! buttons away or drop it; this window depends on neither.
+//!
+//! No testable pure surface — GTK widget builder.
+
+use gtk4::prelude::*;
+use gtk4::{Box as GtkBox, Label, Orientation};
+
+use super::layout::{CONTENT_MARGIN, make_button_row};
+use crate::tray::{ActionSender, TrayAction};
+
+fn window_key(config_path: &str) -> String {
+    format!("drop-{config_path}")
+}
+
+/// Ask what to do about the lost VPN `config_name`. Closing the window decides
+/// nothing. `blocked`: the kill-switch is holding back all traffic.
+pub fn show_drop_dialog(
+    parent: Option<&gtk4::Window>,
+    config_path: &str,
+    config_name: &str,
+    blocked: bool,
+    action_tx: ActionSender,
+) {
+    let parent = parent.cloned();
+    let (path, name) = (config_path.to_string(), config_name.to_string());
+    super::singleton::present_keyed_system(&window_key(config_path), move || {
+        build_drop_window(parent.as_ref(), path, &name, blocked, action_tx)
+    });
+}
+
+/// Withdraw the question about `config_path`, notification and window: it is
+/// connected again, or the block has been lifted.
+pub fn close_drop_prompts(config_path: &str) {
+    super::notification::withdraw_reconnect_notification(config_path);
+    super::singleton::dismiss_keyed(&window_key(config_path));
+}
+
+fn build_drop_window(
+    parent: Option<&gtk4::Window>,
+    config_path: String,
+    config_name: &str,
+    blocked: bool,
+    action_tx: ActionSender,
+) -> gtk4::Window {
+    // Not modal: a modal window would capture the tray menu's other actions.
+    let window = gtk4::Window::builder()
+        .title("VPN Disconnected")
+        .default_width(400)
+        .resizable(false)
+        .build();
+    if let Some(p) = parent {
+        window.set_transient_for(Some(p));
+    }
+
+    let (text, release_label) = if blocked {
+        (
+            format!("'{config_name}' was lost. The kill-switch is blocking all traffic."),
+            "Unblock Internet",
+        )
+    } else {
+        (
+            format!("'{config_name}' disconnected unexpectedly."),
+            "Dismiss",
+        )
+    };
+
+    let vbox = GtkBox::new(Orientation::Vertical, 0);
+    let label = Label::builder()
+        .label(text)
+        .halign(gtk4::Align::Start)
+        .xalign(0.0)
+        .margin_top(CONTENT_MARGIN)
+        .margin_bottom(CONTENT_MARGIN)
+        .margin_start(CONTENT_MARGIN)
+        .margin_end(CONTENT_MARGIN)
+        .wrap(true)
+        .build();
+    vbox.append(&label);
+
+    let send_and_close = |action: TrayAction| {
+        let (window, action_tx) = (window.clone(), action_tx.clone());
+        move || {
+            let _ = action_tx.unbounded_send(action.clone());
+            window.close();
+        }
+    };
+    vbox.append(&make_button_row(
+        release_label,
+        "Reconnect",
+        send_and_close(TrayAction::DismissDrop),
+        send_and_close(TrayAction::Connect(config_path)),
+    ));
+
+    window.set_child(Some(&vbox));
+    window
+}

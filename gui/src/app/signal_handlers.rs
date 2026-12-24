@@ -359,9 +359,9 @@ async fn run_teardown(
 /// chose Dismiss, or Unblock Internet in the tray menu. The notification is persistent, so decide from the sessions
 /// that are up now: a tunnel connected since then keeps its protection.
 pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
-    // From the menu, the notification asking the same is still up.
+    // From the menu, the notification or window asking the same is still up.
     if let Some((config_path, _)) = LAST_LOST.lock().ok().and_then(|mut last| last.take()) {
-        crate::dialogs::withdraw_reconnect_notification(&config_path);
+        crate::dialogs::close_drop_prompts(&config_path);
     }
     let sessions = super::status_handler::protection_snapshot(tray);
     // No path to exclude: a destroyed session no longer reads as connected.
@@ -544,7 +544,8 @@ pub(super) fn reconnect_or_prompt(
         // Logged at the default level: if it doesn't show up, this tells whether
         // the app or the desktop is to blame.
         warn!("'{}' was lost, showing reconnect notification", name);
-        crate::dialogs::show_reconnect_notification(path, name, action_tx.clone());
+        let blocked = crate::tray::is_blocking(tray);
+        crate::dialogs::show_reconnect_notification(path, name, blocked, action_tx.clone());
     }
 }
 
@@ -576,7 +577,13 @@ fn spawn_auto_reconnect(
                     "Auto-reconnect failed for '{}': {}; falling back to notification",
                     config_name, e
                 );
-                crate::dialogs::show_reconnect_notification(config_path, config_name, action_tx);
+                let blocked = crate::tray::is_blocking(&tray);
+                crate::dialogs::show_reconnect_notification(
+                    config_path,
+                    config_name,
+                    blocked,
+                    action_tx,
+                );
             }
         }
     });
