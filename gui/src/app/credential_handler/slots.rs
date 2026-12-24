@@ -60,6 +60,50 @@ pub(super) fn build_labels_to_try(slots: &[(u32, u32, u32, String, bool)]) -> Ve
     labels
 }
 
+/// One field of the credentials dialog.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FieldSpec {
+    pub(super) label: String,
+    pub(super) masked: bool,
+    pub(super) category: &'static str,
+    /// The only slot in its category, so a value saved under another spelling
+    /// of the category can only be meant for it.
+    pub(super) sole: bool,
+}
+
+/// The dialog's fields for a set of queue slots: all three standard categories,
+/// for a consistent look, with one field per slot where a category has any.
+/// Submit needs a value for every slot, so each must have a field.
+pub(super) fn field_specs(slots: &[(u32, u32, u32, String, bool)]) -> Vec<FieldSpec> {
+    STANDARD_FIELDS
+        .iter()
+        .flat_map(|(category, default_mask)| {
+            let mut fields: Vec<FieldSpec> = slots
+                .iter()
+                .filter(|(_, _, _, label, _)| label_matches_category(label, category))
+                .map(|(_, _, _, label, masked)| FieldSpec {
+                    label: label.clone(),
+                    masked: *masked,
+                    category,
+                    sole: false,
+                })
+                .collect();
+            if fields.is_empty() {
+                fields.push(FieldSpec {
+                    label: category.to_string(),
+                    masked: *default_mask,
+                    category,
+                    sole: false,
+                });
+            }
+            if let [only] = fields.as_mut_slice() {
+                only.sole = true;
+            }
+            fields
+        })
+        .collect()
+}
+
 /// Look up a label's `masked` flag in the queue slots. `false` when the label
 /// isn't present (treated as unmasked — the dialog defaults to showing input).
 pub(super) fn slot_mask(label: &str, slots: &[(u32, u32, u32, String, bool)]) -> bool {
@@ -72,7 +116,51 @@ pub(super) fn slot_mask(label: &str, slots: &[(u32, u32, u32, String, bool)]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{build_labels_to_try, slot_mask};
+    use super::{build_labels_to_try, field_specs, slot_mask};
+
+    fn labels(slots: &[(u32, u32, u32, String, bool)]) -> Vec<String> {
+        field_specs(slots).into_iter().map(|f| f.label).collect()
+    }
+
+    #[test]
+    fn standard_fields_show_without_slots() {
+        assert_eq!(labels(&[]), ["Username", "Password", "One-Time Code"]);
+        assert!(field_specs(&[]).iter().all(|f| f.sole));
+    }
+
+    #[test]
+    fn slot_replaces_its_standard_field() {
+        let slots = [(1, 0, 0, "Enter Username".to_string(), false)];
+        assert_eq!(
+            labels(&slots),
+            ["Enter Username", "Password", "One-Time Code"]
+        );
+    }
+
+    #[test]
+    fn every_slot_of_a_category_gets_a_field() {
+        // Submit requires every slot, so one left out made the dialog reopen
+        // forever.
+        let slots = [
+            (1, 0, 0, "Password".to_string(), true),
+            (1, 0, 1, "HTTP proxy password".to_string(), true),
+            (1, 0, 2, "Private key passphrase".to_string(), true),
+            (1, 0, 3, "Response".to_string(), false),
+        ];
+        assert_eq!(
+            labels(&slots),
+            [
+                "Username",
+                "Password",
+                "HTTP proxy password",
+                "Private key passphrase",
+                "Response"
+            ]
+        );
+        let specs = field_specs(&slots);
+        assert!(specs[0].sole && !specs[1].sole && !specs[2].sole);
+        assert!(specs[3].masked && !specs[4].masked);
+    }
 
     #[test]
     fn build_labels_starts_with_slot_labels() {

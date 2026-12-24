@@ -167,6 +167,8 @@ where
 
     vbox.append(&grid);
 
+    let on_cancel = Rc::new(on_cancel);
+
     // Guard against double-fire
     let handled = Rc::new(Cell::new(false));
     let entry_getters = Rc::new(entry_getters);
@@ -176,30 +178,42 @@ where
     // secret never lingers in a live widget after the dialog dismisses.
     let clear_all = move || entry_clearers.iter().for_each(|clear| clear());
 
+    // Cancel once, whether by the button or by closing the window; otherwise
+    // the session is left waiting for credentials with no way to reopen this.
+    let cancel = {
+        let handled = handled.clone();
+        let clear_all = clear_all.clone();
+        move || {
+            if !handled.replace(true) {
+                clear_all();
+                on_cancel();
+            }
+        }
+    };
+    {
+        let cancel = cancel.clone();
+        window.connect_close_request(move |_| {
+            cancel();
+            glib::Propagation::Proceed
+        });
+    }
+
     vbox.append(&make_button_row(
         "Cancel",
         "Connect",
         {
             let window = window.clone();
-            let handled = handled.clone();
-            let clear_all = clear_all.clone();
             move || {
-                if handled.get() {
-                    return;
-                }
-                handled.set(true);
-                clear_all();
-                on_cancel();
+                cancel();
                 window.close();
             }
         },
         {
             let window = window.clone();
             move || {
-                if handled.get() {
+                if handled.replace(true) {
                     return;
                 }
-                handled.set(true);
                 let values: Vec<(String, String)> = entry_getters
                     .iter()
                     .map(|(label, getter)| (label.clone(), getter()))
