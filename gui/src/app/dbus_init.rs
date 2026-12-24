@@ -33,7 +33,13 @@ pub(crate) async fn init_dbus(
         .await?;
 
     // Detect manager version
-    log_manager_version_assessment(parse_manager_version(config_manager.version().await.ok()));
+    match config_manager.version().await {
+        Ok(text) => match parse_manager_version(&text) {
+            Some(version) => log_manager_version_assessment(version),
+            None => warn!("Unrecognised OpenVPN3 version: {:?}", text),
+        },
+        Err(e) => warn!("Could not read the OpenVPN3 version: {}", e),
+    }
 
     // Configs, sessions, and the kill-switch-helper version probe are three
     // independent bus reads. The probe is informational only (feeds a log line,
@@ -449,23 +455,20 @@ fn parse_semver(s: &str) -> (u32, u32, u32) {
 /// Parse the OpenVPN3 manager version string into a comparable number.
 ///
 /// - `"git:..."` → 9999 (dev build, assume latest)
-/// - `"vNN..."`  → leading digits parsed as u32
-/// - other/None  → 0
-fn parse_manager_version(version: Option<String>) -> u32 {
-    let Some(version_str) = version else { return 0 };
-    debug!("Manager version: {}", version_str);
-    if version_str.starts_with("git:") {
-        9999
-    } else if let Some(stripped) = version_str.strip_prefix('v') {
-        stripped
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u32>()
-            .unwrap_or(0)
-    } else {
-        0
+/// - `"v27..."` or `"27..."` → leading digits parsed as u32
+/// - anything else → `None`, which says nothing about how old it is
+fn parse_manager_version(version: &str) -> Option<u32> {
+    if version.starts_with("git:") {
+        return Some(9999);
     }
+    version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
@@ -473,33 +476,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_version_none() {
-        assert_eq!(parse_manager_version(None), 0);
+    fn manager_version_formats() {
+        for (text, want) in [
+            ("v18", Some(18)),
+            ("v18.2", Some(18)),
+            ("v27_beta", Some(27)),
+            ("27", Some(27)),
+            ("git:abc123", Some(9999)),
+        ] {
+            assert_eq!(parse_manager_version(text), want, "{text}");
+        }
     }
 
     #[test]
-    fn test_parse_version_v_prefix() {
-        assert_eq!(parse_manager_version(Some("v18".into())), 18);
-    }
-
-    #[test]
-    fn test_parse_version_v_prefix_with_suffix() {
-        assert_eq!(parse_manager_version(Some("v18.2".into())), 18);
-    }
-
-    #[test]
-    fn test_parse_version_git() {
-        assert_eq!(parse_manager_version(Some("git:abc123".into())), 9999);
-    }
-
-    #[test]
-    fn test_parse_version_bare_number() {
-        assert_eq!(parse_manager_version(Some("42".into())), 0);
-    }
-
-    #[test]
-    fn test_parse_version_empty_string() {
-        assert_eq!(parse_manager_version(Some(String::new())), 0);
+    fn unreadable_manager_version_is_not_an_old_one() {
+        assert_eq!(parse_manager_version(""), None);
+        assert_eq!(parse_manager_version("unknown"), None);
     }
 
     #[test]
