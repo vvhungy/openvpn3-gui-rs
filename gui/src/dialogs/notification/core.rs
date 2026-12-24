@@ -320,6 +320,22 @@ pub fn show_error_notification(title: &str, message: &str) {
     send_notification(title, message, 2);
 }
 
+/// Urgency of a failed-connection toast. Pure.
+///
+/// Desktops show one banner at a time and leave a critical one up until it is
+/// closed. While the firewall blocks traffic, the one the user must see is
+/// Reconnect/Dismiss, so nothing about how it came to that may stand in front.
+fn connection_error_urgency(blocking: bool) -> u8 {
+    if blocking { 1 } else { 2 }
+}
+
+/// Show why a connection attempt or a VPN ended (always shown, like
+/// [`show_error_notification`]).
+pub fn show_connection_error_notification(title: &str, message: &str) {
+    let blocking = crate::dbus::killswitch::rules_active();
+    send_notification(title, message, connection_error_urgency(blocking));
+}
+
 /// Show a connection status notification, replacing any previous toast for this
 /// config so rapid status transitions don't stack separate notifications.
 /// Suppressed when show_notifications is off.
@@ -375,6 +391,12 @@ mod tests {
         let err = SendError::Deserialize(anyhow::anyhow!("bad body"));
         assert_eq!(next_retry_id(&err, 99), None);
         assert_eq!(next_retry_id(&err, 0), None);
+    }
+
+    #[test]
+    fn connection_errors_step_back_while_traffic_is_blocked() {
+        assert_eq!(connection_error_urgency(false), 2);
+        assert_eq!(connection_error_urgency(true), 1);
     }
 
     // ---- T5: dedup routing (resolve_replaces_id) — hermetic, injected map ----

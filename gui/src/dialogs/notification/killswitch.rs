@@ -63,6 +63,12 @@ pub fn show_killswitch_active_notification() {
     });
 }
 
+/// Close the "Active" toast: Reconnect/Dismiss takes over, and most desktops
+/// would keep it waiting behind this one.
+pub(super) fn withdraw_killswitch_notification() {
+    super::core::withdraw(KILLSWITCH_STATE_KEY);
+}
+
 pub fn show_killswitch_inactive_notification() {
     if !Settings::new().show_notifications() {
         // The persistent "Active" toast may predate the setting, and is now wrong.

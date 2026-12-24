@@ -151,7 +151,10 @@ ones replace them in one step.
 ### On unexpected drop
 
 1. Rules stay applied — internet blocked.
-2. Persistent critical notification fires with Reconnect and Dismiss actions.
+2. Persistent critical notification fires with Reconnect and Dismiss actions,
+   whatever `warn-on-unexpected-disconnect` says. GNOME shows one banner at a time
+   and keeps a critical one until it is closed, so the "Active" and split-tunnel
+   toasts are withdrawn first, and connection errors are not critical meanwhile.
 3. **Reconnect** — new tunnel establishes, `add_rules` re-fires on connect,
    helper replaces existing rules.
 4. **Dismiss** — releases the rules, internet restored. Decided from the sessions

@@ -91,7 +91,7 @@ pub(super) async fn handle_submit_outcome(
                 .await;
             } else {
                 error!("Failed to submit credentials: {}", e);
-                crate::dialogs::show_error_notification(
+                crate::dialogs::show_connection_error_notification(
                     "Authentication Failed",
                     &format!("Server rejected credentials for '{}'.", ctx.config_name),
                 );

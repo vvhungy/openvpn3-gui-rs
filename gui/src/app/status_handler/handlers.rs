@@ -290,7 +290,7 @@ pub(super) fn handle_auth_failed(
             attempt,
             crate::app::credential_handler::MAX_CREDENTIAL_ATTEMPTS
         );
-        crate::dialogs::show_error_notification(
+        crate::dialogs::show_connection_error_notification(
             &format!("{}: Authentication Failed", config_name),
             &format!("Wrong credentials for '{}'. Retrying...", config_name),
         );

@@ -15,8 +15,8 @@ pub use bypass::{
     show_bypass_recovered_notification, withdraw_bypass_notification,
 };
 pub use core::{
-    close_all_notifications, show_connection_notification, show_error_notification,
-    show_info_notification,
+    close_all_notifications, show_connection_error_notification, show_connection_notification,
+    show_error_notification, show_info_notification,
 };
 pub use interactive::{
     show_first_run_help_notification, show_reconnect_notification,

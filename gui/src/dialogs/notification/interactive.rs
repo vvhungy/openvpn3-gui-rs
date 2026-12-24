@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use futures::StreamExt;
-use tracing::warn;
+use tracing::{info, warn};
 use zbus::message::Type as MessageType;
 
 use crate::settings::Settings;
@@ -223,7 +223,10 @@ async fn run_action_notification(
                     break;
                 }
             }
-            Some(NotifSignal::Closed) => break,
+            Some(NotifSignal::Closed) => {
+                info!("'{}' notification closed without an answer", spec.summary);
+                break;
+            }
             None => {}
         }
     }
@@ -299,15 +302,22 @@ fn first_run_help_spec() -> NotifSpec<'static> {
 
 /// Show a notification with a "Reconnect" action button for unexpected disconnects.
 /// When the user clicks Reconnect, dispatches `TrayAction::Connect(config_path)`.
-/// Gated behind `warn-on-unexpected-disconnect` setting.
+/// Gated behind the `warn-on-unexpected-disconnect` setting, unless the firewall
+/// is still up: then it is how the user gets their connection back.
 /// Uses `replaces_id` to prevent stacking on rapid crash/restart cycles.
 pub fn show_reconnect_notification(
     config_path: String,
     config_name: String,
     action_tx: crate::tray::ActionSender,
 ) {
-    if !Settings::new().warn_on_unexpected_disconnect() {
+    let blocking = crate::dbus::killswitch::rules_active();
+    if !blocking && !Settings::new().warn_on_unexpected_disconnect() {
         return;
+    }
+    if blocking {
+        // Persistent and critical as well, so they would stay in front.
+        super::killswitch::withdraw_killswitch_notification();
+        super::bypass::withdraw_bypass_notification();
     }
     spawn_notif(
         "Reconnect notification",

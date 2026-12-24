@@ -356,7 +356,7 @@ pub(crate) async fn cancel_sign_in(dbus: &zbus::Connection, session_path: &str, 
             take_session_failure(session_path);
         }
     }
-    crate::dialogs::show_error_notification("Connection Cancelled", message);
+    crate::dialogs::show_connection_error_notification("Connection Cancelled", message);
 }
 
 /// Disconnect a session and show an error notification, without classifying
@@ -370,7 +370,7 @@ pub(crate) async fn disconnect_and_notify(
     if let Err(e) = session_action(dbus, session_path, "disconnect").await {
         error!("Failed to disconnect session {}: {}", session_path, e);
     }
-    crate::dialogs::show_error_notification(title, message);
+    crate::dialogs::show_connection_error_notification(title, message);
 }
 
 #[cfg(test)]

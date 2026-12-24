@@ -541,7 +541,9 @@ pub(super) fn reconnect_or_prompt(
         let delay = settings.auto_reconnect_delay_seconds();
         spawn_auto_reconnect(dbus, tray, action_tx, path, name, delay);
     } else {
-        info!("'{}' was lost, showing reconnect notification", name);
+        // Logged at the default level: if it doesn't show up, this tells whether
+        // the app or the desktop is to blame.
+        warn!("'{}' was lost, showing reconnect notification", name);
         crate::dialogs::show_reconnect_notification(path, name, action_tx.clone());
     }
 }
