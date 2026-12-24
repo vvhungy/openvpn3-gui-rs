@@ -79,6 +79,13 @@ pub(crate) fn apply_bypass_outcome_to_tray(
     }
 }
 
+/// Whether this app may have routes in place for `state`. Removing them flushes
+/// routing table 100, which other tools may also use, so don't do it on spec.
+/// Pure (I6).
+fn may_have_routes(state: &BypassState) -> bool {
+    !matches!(state, BypassState::Off)
+}
+
 /// Push `cidrs` to the helper and install bypass routing, then reflect the
 /// outcome on the tray + fire the matching notification. Consolidates the
 /// set→apply→outcome sequence that was copy-pasted across the apply sites
@@ -94,7 +101,12 @@ pub(crate) async fn apply_bypass(
     context: &str,
 ) {
     if cidrs.is_empty() {
-        crate::dbus::killswitch::remove_bypass_routes().await;
+        if tray
+            .update(|t| may_have_routes(&t.bypass_state))
+            .unwrap_or(false)
+        {
+            crate::dbus::killswitch::remove_bypass_routes().await;
+        }
         crate::dbus::killswitch::clear_bypass_cidrs().await;
         tray.update(|t| t.bypass_state = BypassState::Off);
         return;
@@ -123,6 +135,23 @@ mod tests {
                 .map(|pair| (pair[0].to_string(), pair[1].to_string()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn routes_are_only_removed_if_this_app_may_have_installed_them() {
+        // Removal flushes table 100, which other tools may use too.
+        assert!(!may_have_routes(&BypassState::Off));
+        assert!(may_have_routes(&BypassState::Failed));
+        assert!(may_have_routes(&BypassState::Active {
+            applied: 1,
+            failed: 0
+        }));
+        assert!(may_have_routes(&BypassState::Drifted {
+            missing: 1,
+            extra: 0,
+            prev_applied: 1,
+            prev_failed: 0
+        }));
     }
 
     #[test]
