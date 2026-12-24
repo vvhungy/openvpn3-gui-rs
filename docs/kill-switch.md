@@ -55,7 +55,7 @@ isolates them from ufw/firewalld and means cleanup is a single
 
 The table is global and drops whatever it doesn't list, so the GUI always passes
 every connected VPN (`sync_kill_switch`), not just the one that changed. With a
-helper older than 0.4.7 it falls back to `AddRules`, which protects one at a
+helper older than 0.4.8 it falls back to `AddRules`, which protects one at a
 time.
 
 The script is an **atomic replace**: nft applies a whole `-f` input as one

@@ -59,7 +59,7 @@ pub trait KillSwitch {
         allow_lan: bool,
     ) -> zbus::Result<()>;
 
-    /// Multi-tunnel form of `AddRules`; helpers before 0.4.7 lack it.
+    /// Multi-tunnel form of `AddRules`; helpers before 0.4.8 lack it.
     fn ApplyRules(
         &self,
         interfaces: Vec<String>,
