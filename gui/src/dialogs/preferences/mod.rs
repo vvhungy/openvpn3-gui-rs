@@ -133,12 +133,6 @@ fn remember_specific_config(settings: &Settings, gw: &GeneralWidgets) {
         && let Some(id) = gw.config_combo.active_id()
     {
         settings.set_specific_config_path(&id);
-        let name = gw
-            .config_combo
-            .active_text()
-            .map(|t| t.to_string())
-            .unwrap_or_default();
-        settings.set_most_recent_config(&id, &name);
     }
 }
 

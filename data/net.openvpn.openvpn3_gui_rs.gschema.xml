@@ -14,11 +14,11 @@
     </key>
 
     <key name="startup-action" type="s">
-      <default>'nothing'</default>
+      <default>'none'</default>
       <summary>Startup action</summary>
       <description>
         What to do when the application starts.
-        Possible values: 'nothing', 'restore', 'connect-recent', 'connect-specific'.
+        Possible values: 'none', 'connect-recent', 'connect-specific'.
       </description>
     </key>
 
