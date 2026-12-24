@@ -18,7 +18,7 @@ use crate::settings::Settings;
 use crate::tray::{TrayAction, VpnTray};
 
 use super::config_ops::{import_config, refresh_configs, remove_config};
-use super::session_ops::{connect_to_config, session_action};
+use super::session_ops::{connect_to_config, disconnect_by_user, session_action};
 
 /// Handle an action dispatched from the tray menu.
 ///
@@ -138,10 +138,6 @@ fn handle_disconnect(
     tray: &ksni::blocking::Handle<VpnTray>,
 ) {
     info!("Tray action: Disconnect {}", session_path);
-    // Mark as user-initiated so the SessDestroyed handler skips the reconnect prompt
-    if let Ok(mut set) = super::session_ops::USER_DISCONNECTED.lock() {
-        set.insert(session_path.to_string());
-    }
     // Reset this config's auth-retry budget. A manual Disconnect is a
     // clean-slate signal: if the user reconnects and mistypes the
     // password again they should get the full 3 attempts, not be
@@ -167,7 +163,7 @@ fn handle_disconnect(
         "Could not disconnect VPN session",
         async move {
             // Session destruction will be handled by SessionManagerEvent signal
-            session_action(&dbus, &session_path, "disconnect").await
+            disconnect_by_user(&dbus, &session_path).await
         },
     );
 }

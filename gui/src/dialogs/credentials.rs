@@ -57,6 +57,12 @@ pub fn show_credentials_dialog<F, C>(
     });
 }
 
+/// Take down the dialog for the session at `key`, which has ended. Unlike closing
+/// it by hand this doesn't cancel: there is no session left to disconnect.
+pub fn close_credentials_dialog(key: &str) {
+    super::singleton::dismiss_keyed(key);
+}
+
 fn build_credentials_window<F, C>(
     parent: Option<&gtk4::Window>,
     config_name: &str,
@@ -175,8 +181,13 @@ where
     let entry_clearers = Rc::new(entry_clearers);
 
     // Wipe every entry buffer. Called from both submit and cancel so the
-    // secret never lingers in a live widget after the dialog dismisses.
+    // secret never lingers in a live widget after the dialog dismisses, and on
+    // destroy for `close_credentials_dialog`, which is neither.
     let clear_all = move || entry_clearers.iter().for_each(|clear| clear());
+    {
+        let clear_all = clear_all.clone();
+        window.connect_destroy(move |_| clear_all());
+    }
 
     // Cancel once, whether by the button or by closing the window; otherwise
     // the session is left waiting for credentials with no way to reopen this.

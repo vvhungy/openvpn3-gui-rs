@@ -16,7 +16,7 @@ use zbus::message::Type as MessageType;
 
 use crate::config::{OPENVPN3_SERVICE, OPENVPN3_SESSIONS_SERVICE};
 use crate::settings::Settings;
-use crate::tray::{BypassState, VpnTray};
+use crate::tray::VpnTray;
 
 use super::dbus_init::{handle_startup_connect, init_dbus};
 
@@ -168,7 +168,10 @@ async fn handle_config_service_appeared(
 /// kill-switch firewall + bypass routes, clears stale session state, and
 /// notifies the user if a session was actually active.
 async fn handle_sessions_service_lost(tray: &ksni::blocking::Handle<VpnTray>) {
-    let had_sessions = tray.update(|t| !t.sessions.is_empty()).unwrap_or(false);
+    let gone: Vec<String> = tray
+        .update(|t| t.sessions.keys().cloned().collect())
+        .unwrap_or_default();
+    let had_sessions = !gone.is_empty();
     info!(
         "OpenVPN3 sessions service disappeared, clearing {} stale session(s)",
         if had_sessions { "active" } else { "no" }
@@ -180,10 +183,11 @@ async fn handle_sessions_service_lost(tray: &ksni::blocking::Handle<VpnTray>) {
     super::status_handler::release_kill_switch(tray).await;
     crate::dbus::killswitch::remove_bypass_routes().await;
 
-    tray.update(|t| {
-        t.sessions.clear();
-        t.bypass_state = BypassState::Off;
-    });
+    tray.update(|t| t.sessions.clear());
+    super::bypass_apply::set_bypass_off(tray);
+    for path in &gone {
+        crate::dialogs::close_credentials_dialog(path);
+    }
 
     // The session manager is gone, so every cached "recently destroyed"
     // session is dead too — drain the map rather than let it accumulate one

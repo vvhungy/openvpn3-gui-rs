@@ -23,6 +23,9 @@ use super::dbus_init::{handle_startup_connect, init_dbus};
 use super::service_watcher::watch_service_restart;
 use super::signal_handlers::setup_signal_handlers;
 
+/// How long quitting may wait for the notification daemon.
+const QUIT_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Command-line arguments consumed by the application
 #[derive(Debug, Clone, Default)]
 pub struct AppArgs {
@@ -87,7 +90,9 @@ impl Application {
             // The blocking API runs the tray on its own thread.
             let tray_handle_clone = {
                 use ksni::blocking::TrayMethods;
-                let tray = VpnTray::new(action_tx.clone());
+                let mut tray = VpnTray::new(action_tx.clone());
+                // Set here, not once OpenVPN3 answers: it may only appear later.
+                tray.kill_switch_enabled = settings_clone.enable_kill_switch();
                 match tray.assume_sni_available(true).spawn() {
                     Ok(handle) => handle,
                     Err(e) => {
@@ -182,10 +187,6 @@ impl Application {
                     match init_dbus(&dbus, &settings, &tray).await {
                         Ok(_) => {
                             info!("D-Bus initialization complete");
-                            let ks = settings.enable_kill_switch();
-                            tray.update(move |t| {
-                                t.kill_switch_enabled = ks;
-                            });
                             initialized = true;
                             break;
                         }
@@ -308,6 +309,17 @@ impl Application {
         // exits with "Unknown option" on our own flags.
         let code = gtk_app.run_with_args(&args.gtk_argv);
         drop(hold.take());
+        // Persistent toasts would outlive the app: "Kill-Switch Active" after the
+        // helper has removed the rules, or a Reconnect button nobody answers.
+        // Bounded, so a stuck notification daemon can't keep the app (and with
+        // it the firewall) alive.
+        let _ = rt.block_on(async {
+            tokio::time::timeout(
+                QUIT_CLEANUP_TIMEOUT,
+                crate::dialogs::close_all_notifications(),
+            )
+            .await
+        });
         match startup_error.take() {
             Some(e) => Err(e),
             None => Ok(code),

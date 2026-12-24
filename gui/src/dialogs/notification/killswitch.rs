@@ -31,12 +31,10 @@ async fn send_killswitch_state(
     urgency: u8,
     expire_timeout: i32,
 ) -> anyhow::Result<u32> {
-    let conn = zbus::Connection::session().await?;
     // Shared state-toast sender: replaces the prior active/inactive toast via
     // KILLSWITCH_STATE_KEY, and on a stale (reaped) replaces_id retries once as
     // a fresh toast rather than dropping the state change (S47-T3).
     super::core::send_state_notification(
-        &conn,
         KILLSWITCH_STATE_KEY,
         "network-vpn",
         summary,
@@ -67,6 +65,8 @@ pub fn show_killswitch_active_notification() {
 
 pub fn show_killswitch_inactive_notification() {
     if !Settings::new().show_notifications() {
+        // The persistent "Active" toast may predate the setting, and is now wrong.
+        super::core::withdraw(KILLSWITCH_STATE_KEY);
         return;
     }
     glib::spawn_future_local(async move {

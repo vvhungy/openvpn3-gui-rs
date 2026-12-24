@@ -20,7 +20,10 @@ use handlers::{
 mod handlers;
 mod killswitch_glue;
 
-pub(crate) use killswitch_glue::{KillSwitchSync, release_kill_switch, sync_kill_switch};
+pub(crate) use killswitch_glue::{
+    KillSwitchSync, protection_snapshot, release_kill_switch, release_kill_switch_after,
+    sync_kill_switch,
+};
 
 /// Update a session's status and reset the stats/idle baseline when the
 /// transition crosses the Connected boundary. Pure over `&mut SessionInfo`
@@ -160,12 +163,14 @@ pub(super) async fn setup_status_handler(
                         .path()
                         .map(|p| p.as_str().to_string())
                         .unwrap_or_default();
+                    let status = SessionStatus::new(major, minor, message.to_string());
                     info!(
                         "StatusChange: path={}, major={}, minor={}, message={}",
-                        path, major, minor, message
+                        path,
+                        major,
+                        minor,
+                        super::auth_handlers::loggable_message(&status, message)
                     );
-
-                    let status = SessionStatus::new(major, minor, message.to_string());
 
                     // Dedup: skip a repeat (major, minor) for an already-seen
                     // path; auth challenges are exempt (a re-emitted credential

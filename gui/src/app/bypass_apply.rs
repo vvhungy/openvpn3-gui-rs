@@ -79,6 +79,13 @@ pub(crate) fn apply_bypass_outcome_to_tray(
     }
 }
 
+/// Show split tunneling as off: the tray row, and no toast left over from
+/// before. Every path that turns it off ends here.
+pub(crate) fn set_bypass_off(tray: &ksni::blocking::Handle<VpnTray>) {
+    tray.update(|t| t.bypass_state = BypassState::Off);
+    crate::dialogs::withdraw_bypass_notification();
+}
+
 /// Whether this app may have routes in place for `state`. Removing them flushes
 /// routing table 100, which other tools may also use, so don't do it on spec.
 /// Pure (I6).
@@ -108,7 +115,7 @@ pub(crate) async fn apply_bypass(
             crate::dbus::killswitch::remove_bypass_routes().await;
         }
         crate::dbus::killswitch::clear_bypass_cidrs().await;
-        tray.update(|t| t.bypass_state = BypassState::Off);
+        set_bypass_off(tray);
         return;
     }
     // Gate ApplyBypassRoutes on SetBypassCidrs success — if validation rejects

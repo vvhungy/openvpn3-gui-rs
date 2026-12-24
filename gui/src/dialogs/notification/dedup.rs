@@ -31,6 +31,19 @@ pub(super) fn record(key: &str, id: u32) {
     }
 }
 
+/// Remove and return the ID last recorded for `key`.
+pub(super) fn take(key: &str) -> Option<u32> {
+    NOTIFICATION_IDS.lock().ok()?.remove(key)
+}
+
+/// Remove and return every recorded ID.
+pub(super) fn take_all() -> Vec<u32> {
+    NOTIFICATION_IDS
+        .lock()
+        .map(|mut m| m.drain().map(|(_, id)| id).collect())
+        .unwrap_or_default()
+}
+
 /// Pure: would an insert into a map of this length trigger a pre-insert prune?
 /// Extracted from [`record`] so the cap threshold is unit-assertable without
 /// polluting the shared static map.
@@ -134,6 +147,14 @@ mod tests {
             "inserting once the cap is reached must prune first"
         );
         assert!(needs_prune(MAX_NOTIFICATION_IDS + 100));
+    }
+
+    #[test]
+    fn take_returns_the_id_once() {
+        let key = test_key("take");
+        record(&key, 42);
+        assert_eq!(take(&key), Some(42));
+        assert_eq!(take(&key), None, "the next toast must be a fresh one");
     }
 
     #[test]

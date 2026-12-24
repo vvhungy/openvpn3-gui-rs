@@ -15,10 +15,65 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock};
 
 use futures::lock::Mutex;
-use tracing::warn;
+use tokio::sync::OnceCell;
+use tracing::{debug, warn};
 
 use super::dedup::{self, NOTIFICATION_IDS};
 use crate::settings::Settings;
+
+/// Session-bus connection for every toast that needs no reply signals. Kept for
+/// the process lifetime: some notification daemons drop an app's toasts when the
+/// connection that sent them closes.
+static SESSION_BUS: OnceCell<zbus::Connection> = OnceCell::const_new();
+
+async fn session_bus() -> zbus::Result<&'static zbus::Connection> {
+    SESSION_BUS.get_or_try_init(zbus::Connection::session).await
+}
+
+/// Ask the notification daemon to close a toast. Best-effort: one the user has
+/// already dismissed is reported as an error.
+pub(super) async fn close_notification(conn: &zbus::Connection, notification_id: u32) {
+    if let Err(e) = conn
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &notification_id,
+        )
+        .await
+    {
+        debug!("Could not close notification {notification_id}: {e}");
+    }
+}
+
+/// Close the toast last sent under `key`, if any. Waits for a send in progress
+/// under the same key, so that toast can't appear afterwards and stay.
+pub(super) fn withdraw(key: &'static str) {
+    glib::spawn_future_local(async move {
+        with_key_serialized(key, || async {
+            let Some(id) = dedup::take(key) else { return };
+            match session_bus().await {
+                Ok(conn) => close_notification(conn, id).await,
+                Err(e) => warn!("Failed to withdraw notification: {}", e),
+            }
+        })
+        .await;
+    });
+}
+
+/// Close every toast this app still has on screen. For quitting.
+pub async fn close_all_notifications() {
+    let ids = dedup::take_all();
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(conn) = session_bus().await {
+        for id in ids {
+            close_notification(conn, id).await;
+        }
+    }
+}
 
 /// Per-key serialization locks for `Notify` sends (#13). A rapid same-key burst
 /// raced the synchronous `replaces_id` read against the async send+record, so
@@ -161,10 +216,10 @@ pub(super) async fn send_dbus_notification(
     urgency: u8,
     replaces_id: u32,
 ) -> anyhow::Result<u32> {
-    let conn = zbus::Connection::session().await?;
+    let conn = session_bus().await?;
     let mut rid = replaces_id;
     loop {
-        match send_notify(&conn, "network-vpn", summary, body, &[], urgency, rid, -1).await {
+        match send_notify(conn, "network-vpn", summary, body, &[], urgency, rid, -1).await {
             Ok(id) => return Ok(id),
             Err(e) => match next_retry_id(&e, rid) {
                 Some(new_rid) => {
@@ -185,10 +240,8 @@ pub(super) async fn send_dbus_notification(
 /// the notification — closing the `NOTIFICATION_IDS` TOCTOU where a reaped
 /// `replaces_id` made the send error and the state change went unsignalled
 /// (Finding C / S47-T3). On success the freshly assigned id is stored back
-/// under `dedup_key` for the next replace. `conn` is caller-owned so the
-/// kill-switch and bypass paths keep their own session connections.
+/// under `dedup_key` for the next replace.
 pub(super) async fn send_state_notification(
-    conn: &zbus::Connection,
     dedup_key: &str,
     icon: &str,
     summary: &str,
@@ -196,6 +249,7 @@ pub(super) async fn send_state_notification(
     urgency: u8,
     expire_timeout: i32,
 ) -> anyhow::Result<u32> {
+    let conn = session_bus().await?;
     // #13: serialize same-key sends. The read of `rid`, the Notify call(s), and
     // the record of `new_id` are one atomic span per key, so a concurrent
     // same-key caller waits for this one to record before reading its replaces_id.

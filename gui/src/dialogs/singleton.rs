@@ -45,6 +45,19 @@ pub(crate) fn present_keyed_system<F: FnOnce() -> gtk4::Window>(key: &str, build
     present_inner(key.to_string(), build, false);
 }
 
+/// Take down the window shown for `key`, if any, without running its
+/// close-request handler: this is not the user cancelling.
+pub(crate) fn dismiss_keyed(key: &str) {
+    // The registry borrow ends here: destroying the window runs the hide handler
+    // below, which takes it again.
+    let window = REGISTRY.with(|r| r.borrow_mut().remove(key));
+    if let Some(window) = window.and_then(|w| w.upgrade())
+        && !window.in_destruction()
+    {
+        window.destroy();
+    }
+}
+
 fn present_inner<F: FnOnce() -> gtk4::Window>(key: String, build: F, funnel_modal: bool) {
     // For user-triggered calls: if any modal window is open, route the
     // present request to it. Prevents dead-lock where user opens a modal

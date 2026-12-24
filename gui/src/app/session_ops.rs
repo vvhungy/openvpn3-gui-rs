@@ -302,6 +302,46 @@ pub(crate) async fn resume_session(
     Ok(())
 }
 
+/// Disconnect a session at the user's request, marked as such so SessDestroyed
+/// releases the firewall and shows no reconnect prompt.
+pub(crate) async fn disconnect_by_user(
+    dbus: &zbus::Connection,
+    session_path: &str,
+) -> anyhow::Result<()> {
+    // Poison-tolerant: worst case is a redundant reconnect prompt, never a panic
+    // that blocks the disconnect.
+    if let Ok(mut set) = USER_DISCONNECTED.lock() {
+        set.insert(session_path.to_string());
+    } else {
+        warn!("USER_DISCONNECTED lock poisoned — SessDestroyed may show reconnect prompt");
+    }
+    let result = session_action(dbus, session_path, "disconnect").await;
+    if result.is_err() {
+        settle_failed_disconnect(session_path, session_is_alive(dbus, session_path).await);
+    }
+    result
+}
+
+/// After a Disconnect call failed: a session that is still there keeps running,
+/// so forget the request — a later drop would be a real one, and must keep the
+/// firewall up. A session that is gone still has its SessDestroyed to come.
+fn settle_failed_disconnect(session_path: &str, still_alive: bool) {
+    if still_alive && let Ok(mut set) = USER_DISCONNECTED.lock() {
+        set.remove(session_path);
+    }
+}
+
+/// Whether the session still answers on D-Bus.
+async fn session_is_alive(dbus: &zbus::Connection, session_path: &str) -> bool {
+    let Ok(builder) = SessionProxy::builder(dbus).path(session_path) else {
+        return false;
+    };
+    match builder.cache_properties(CacheProperties::No).build().await {
+        Ok(session) => session.status().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Disconnect a session at the user's request (e.g. a cancelled credentials
 /// dialog) and show an error notification.
 /// Marks the session as user-initiated so SessDestroyed won't show a redundant reconnect prompt.
@@ -319,15 +359,10 @@ pub(crate) async fn disconnect_with_message(
     // no-op anyway once the map became path-keyed. The one caller that must
     // reset the budget (max-attempts lockout, status_handler) clears it
     // explicitly on the path; the happy path clears on ConnConnected.
-    // Mark as user-initiated to suppress the SessDestroyed reconnect notification.
-    // Poison-tolerant: matches the rest of session_ops; worst case is a redundant
-    // reconnect prompt, never a panic that blocks the disconnect.
-    if let Ok(mut set) = USER_DISCONNECTED.lock() {
-        set.insert(session_path.to_string());
-    } else {
-        warn!("USER_DISCONNECTED lock poisoned — SessDestroyed may show reconnect prompt");
+    if let Err(e) = disconnect_by_user(dbus, session_path).await {
+        error!("Failed to disconnect session {}: {}", session_path, e);
     }
-    disconnect_and_notify(dbus, session_path, title, message).await;
+    crate::dialogs::show_error_notification(title, message);
 }
 
 /// Disconnect a session and show an error notification, without classifying
@@ -393,6 +428,25 @@ mod tests {
     #[test]
     fn test_user_disconnected_lock_accessible() {
         let _guard = USER_DISCONNECTED.lock().unwrap();
+    }
+
+    #[test]
+    fn failed_disconnect_of_a_live_session_is_forgotten() {
+        // Otherwise a real drop hours later counts as wanted and the firewall
+        // is released.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_failed";
+        USER_DISCONNECTED.lock().unwrap().insert(PATH.to_string());
+        settle_failed_disconnect(PATH, true);
+        assert!(!USER_DISCONNECTED.lock().unwrap().contains(PATH));
+    }
+
+    #[test]
+    fn failed_disconnect_of_a_gone_session_still_counts_as_wanted() {
+        // It went away by itself first; SessDestroyed is still on its way.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_gone";
+        USER_DISCONNECTED.lock().unwrap().insert(PATH.to_string());
+        settle_failed_disconnect(PATH, false);
+        assert!(USER_DISCONNECTED.lock().unwrap().remove(PATH));
     }
 
     #[test]

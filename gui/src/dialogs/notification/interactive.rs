@@ -104,25 +104,6 @@ async fn unsubscribe_notification_signals(conn: &zbus::Connection) {
     }
 }
 
-/// Ask the notification daemon to close `notification_id` (#11). Best-effort:
-/// a persistent (never-expire) toast stays on screen after a terminal user
-/// action (Reconnect/Dismiss) unless we explicitly dismiss it — the action
-/// handler only tells *us* to stop listening, it does not close the toast.
-async fn close_notification(conn: &zbus::Connection, notification_id: u32) {
-    if let Err(e) = conn
-        .call_method(
-            Some("org.freedesktop.Notifications"),
-            "/org/freedesktop/Notifications",
-            Some("org.freedesktop.Notifications"),
-            "CloseNotification",
-            &notification_id,
-        )
-        .await
-    {
-        warn!("Failed to close notification {notification_id}: {e}");
-    }
-}
-
 /// Handle one `ActionInvoked` key for the reconnect dialog.
 ///
 /// Returns `true` when the dialog should close (Reconnect/Dismiss); `false`
@@ -193,6 +174,7 @@ async fn run_action_notification(
     spec: NotifSpec<'_>,
     on_action: impl Fn(String) -> Pin<Box<dyn Future<Output = bool>>>,
 ) -> anyhow::Result<()> {
+    // Not the shared connection: this one's signal stream lives as long as the toast.
     let conn = zbus::Connection::session().await?;
     subscribe_to_notification_signals(&conn).await?;
 
@@ -248,7 +230,7 @@ async fn run_action_notification(
     if terminal_action {
         // #11: a critical-urgency toast persists until explicitly closed; the
         // action handler only signals us, it does not dismiss the toast.
-        close_notification(&conn, notification_id).await;
+        super::core::close_notification(&conn, notification_id).await;
     }
     // #12: pair every AddMatch with a RemoveMatch so the bus match-rule count
     // stays flat across reconnect cycles.
@@ -368,29 +350,7 @@ async fn do_first_run_help_notification(
 /// Close the first-run help notification if it is currently displayed.
 /// Called from `watch_service_restart` when the OpenVPN3 service appears.
 pub fn withdraw_first_run_help_notification() {
-    let id = NOTIFICATION_IDS
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(FIRST_RUN_HELP_KEY))
-        .unwrap_or(0);
-
-    if id == 0 {
-        return;
-    }
-
-    glib::spawn_future_local(async move {
-        if let Ok(conn) = zbus::Connection::session().await {
-            let _ = conn
-                .call_method(
-                    Some("org.freedesktop.Notifications"),
-                    "/org/freedesktop/Notifications",
-                    Some("org.freedesktop.Notifications"),
-                    "CloseNotification",
-                    &id,
-                )
-                .await;
-        }
-    });
+    super::core::withdraw(FIRST_RUN_HELP_KEY);
 }
 
 #[cfg(test)]

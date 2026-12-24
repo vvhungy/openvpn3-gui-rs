@@ -9,7 +9,7 @@
 //! the exception and is extracted as [`should_teardown_on_pause`] so it is
 //! unit-testable in isolation. Whether a *survivor* keeps the firewall up on
 //! pause is not decided here — [`on_paused`] delegates to
-//! [`crate::app::signal_handlers::decide_kill_switch_teardown`], the same pure
+//! [`decide_kill_switch_teardown`], the same pure
 //! decision the destroy path uses, so both lifecycles hold one invariant.
 //! One-shot semantics are covered indirectly by the status_handler integration
 //! smoke test.
@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
+use crate::app::signal_handlers::{KillSwitchTeardown, decide_kill_switch_teardown};
 use crate::tray::VpnTray;
 
 /// One-shot flag — fire the "helper missing" notification at most once per
@@ -129,6 +130,44 @@ pub(crate) async fn sync_kill_switch(
 /// if rules were up, or that traffic may stay blocked if they can't be removed.
 pub(crate) async fn release_kill_switch(tray: &ksni::blocking::Handle<VpnTray>) {
     let _guard = RULES_LOCK.lock().await;
+    release_locked(tray).await;
+}
+
+/// Release the rules because the session at `gone` went away, unless another
+/// connected session is protected by them. Returns whether they were released.
+///
+/// The caller has already decided this, but from an earlier look: a VPN that was
+/// still loading its rules then may have finished while this waited for the lock,
+/// and releasing would strip it.
+pub(crate) async fn release_kill_switch_after(
+    tray: &ksni::blocking::Handle<VpnTray>,
+    gone: &str,
+) -> bool {
+    let _guard = RULES_LOCK.lock().await;
+    let now = decide_kill_switch_teardown(gone, false, protection_snapshot(tray));
+    if matches!(now, KillSwitchTeardown::RebindTo { .. }) {
+        return false;
+    }
+    release_locked(tray).await;
+    true
+}
+
+/// `(path, is_connected, kill_switch_active)` for every session, as
+/// [`decide_kill_switch_teardown`] takes them.
+pub(crate) fn protection_snapshot(
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> Vec<(String, bool, bool)> {
+    tray.update(|t| {
+        t.sessions
+            .iter()
+            .map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Body of [`release_kill_switch`]. The caller holds [`RULES_LOCK`].
+async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
     let had_rules = crate::dbus::killswitch::rules_active();
     if crate::dbus::killswitch::remove_rules().await {
         tray.update(|t| {
@@ -204,7 +243,7 @@ pub(super) fn on_connected(
 ///
 /// This gate answers "does pausing release the firewall at all?" — it does not
 /// answer "is anyone else still protected?". That second question is
-/// [`crate::app::signal_handlers::decide_kill_switch_teardown`], shared with the destroy path.
+/// [`decide_kill_switch_teardown`], shared with the destroy path.
 fn should_teardown_on_pause(enable_kill_switch: bool, block_during_pause: bool) -> bool {
     enable_kill_switch && !block_during_pause
 }
@@ -234,44 +273,29 @@ pub(super) fn on_paused(
     let conn = conn.clone();
     let paused = paused_path.to_string();
     glib::spawn_future_local(async move {
-        // Snapshot survivors *inside* the future: the pause decision must run
+        // Survivors are read inside, under the rules lock: the decision must run
         // against tray state as it is at teardown time, not as it was when the
         // StatusChange arrived (I7 — captured state has a TTL).
-        let survivors = tray
-            .update(|t| {
-                t.sessions
-                    .iter()
-                    .map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        match crate::app::signal_handlers::decide_kill_switch_teardown(&paused, false, survivors) {
-            crate::app::signal_handlers::KillSwitchTeardown::Full => {
+        if release_kill_switch_after(&tray, &paused).await {
+            return;
+        }
+        // Another tunnel is still connected and protected. Reload the table
+        // without the paused one. If that fails it would stay bound to the
+        // paused tunnel's interface, so release instead, exactly as the destroy
+        // path does.
+        match sync_kill_switch(&conn, &tray).await {
+            Ok(KillSwitchSync::Applied(_)) => {
+                tray.update(|t| {
+                    if let Some(s) = t.sessions.get_mut(&paused) {
+                        s.kill_switch_active = false;
+                    }
+                });
+            }
+            Ok(_) => release_kill_switch(&tray).await,
+            Err(e) => {
+                warn!("kill-switch: reload on pause failed: {}; releasing", e);
                 release_kill_switch(&tray).await;
             }
-            crate::app::signal_handlers::KillSwitchTeardown::RebindTo { .. } => {
-                // Another tunnel is still connected and protected. Reload the
-                // table without the paused one. If that fails it would stay
-                // bound to the paused tunnel's interface, so release instead,
-                // exactly as the destroy path does.
-                match sync_kill_switch(&conn, &tray).await {
-                    Ok(KillSwitchSync::Applied(_)) => {
-                        tray.update(|t| {
-                            if let Some(s) = t.sessions.get_mut(&paused) {
-                                s.kill_switch_active = false;
-                            }
-                        });
-                    }
-                    Ok(_) => release_kill_switch(&tray).await,
-                    Err(e) => {
-                        warn!("kill-switch: reload on pause failed: {}; releasing", e);
-                        release_kill_switch(&tray).await;
-                    }
-                }
-            }
-            // Unreachable for a pause (is_auth_retry is always false here), but
-            // matched explicitly so a future variant can't fall through silently.
-            crate::app::signal_handlers::KillSwitchTeardown::Skip => {}
         }
     });
 }

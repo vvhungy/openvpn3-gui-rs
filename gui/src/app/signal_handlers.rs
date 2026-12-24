@@ -43,6 +43,9 @@ async fn handle_session_created(
         .map(|p| p.as_str().to_string())
         .unwrap_or_default();
     let (major, minor, message) = session.status().await.unwrap_or((0, 0, String::new()));
+    let status = SessionStatus::new(major, minor, message);
+    // Its Connected signal may already be behind us.
+    let connected_at = status.is_connected().then(std::time::Instant::now);
 
     info!("SessCreated: '{}' at {}", config_name, session_path);
 
@@ -61,8 +64,8 @@ async fn handle_session_created(
                 session_path: sp.clone(),
                 config_path,
                 config_name,
-                status: SessionStatus::new(major, minor, message),
-                connected_at: None,
+                status,
+                connected_at,
                 bytes_in: 0,
                 bytes_out: 0,
                 last_bytes_in: 0,
@@ -289,18 +292,23 @@ fn mark_destroyed(session: &mut SessionInfo) {
     }
 }
 
-/// Full teardown: release the kill-switch, and the bypass routes once no tunnel
-/// uses them — they don't depend on the kill-switch (D4). The one path for "no
-/// protected survivor remains", also used when the rules can't be reloaded for
-/// a survivor. Impure (D-Bus + tray + notification); no test surface.
+/// Release the kill-switch and any unused bypass routes even though a survivor
+/// is protected, because the rules can't be reloaded for it.
+/// Impure (D-Bus + tray + notification); no test surface.
 async fn full_killswitch_teardown(tray: &ksni::blocking::Handle<VpnTray>) {
     super::status_handler::release_kill_switch(tray).await;
+    remove_unused_bypass(tray).await;
+}
+
+/// Remove the bypass routes once no tunnel uses them. They don't depend on the
+/// kill-switch (D4). Impure; no test surface.
+async fn remove_unused_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
     let bypass_in_use = tray
         .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
         .unwrap_or(false);
     if !bypass_in_use {
         crate::dbus::killswitch::remove_bypass_routes().await;
-        tray.update(|t| t.bypass_state = crate::tray::BypassState::Off);
+        super::bypass_apply::set_bypass_off(tray);
     }
 }
 
@@ -315,7 +323,12 @@ async fn run_teardown(
 ) {
     match teardown {
         KillSwitchTeardown::Skip => return,
-        KillSwitchTeardown::Full => return full_killswitch_teardown(tray).await,
+        KillSwitchTeardown::Full => {
+            if super::status_handler::release_kill_switch_after(tray, gone).await {
+                return remove_unused_bypass(tray).await;
+            }
+            // Another VPN became protected since the decision: rebind to it.
+        }
         KillSwitchTeardown::RebindTo { .. } => {}
     }
     // Keep the firewall up for the tunnels that remain, dropping the gone
@@ -346,14 +359,7 @@ async fn run_teardown(
 /// chose Dismiss. The notification is persistent, so decide from the sessions
 /// that are up now: a tunnel connected since then keeps its protection.
 pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
-    let sessions = tray
-        .update(|t| {
-            t.sessions
-                .iter()
-                .map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let sessions = super::status_handler::protection_snapshot(tray);
     // No path to exclude: a destroyed session no longer reads as connected.
     let teardown = decide_kill_switch_teardown("", false, sessions);
     let (dbus, tray) = (dbus.clone(), tray.clone());
@@ -378,6 +384,8 @@ fn handle_session_destroyed(
     // longer be current, so drop the generation entry rather than let
     // TIMEOUT_GEN leak one slot per dead session (#2, T4).
     super::timeout_watcher::remove_timeout_gen(&session_path);
+    // Nothing left to sign in to.
+    crate::dialogs::close_credentials_dialog(&session_path);
 
     // Capture config info + the survivor snapshot BEFORE removing from tray or
     // spawning async teardown (#6). Fall back to RECENT_DESTROYED_SESSIONS —
@@ -408,13 +416,12 @@ fn handle_session_destroyed(
             (info, survivors)
         })
         .map(|(info, survivors)| {
-            let info = info.or_else(|| {
-                super::session_ops::RECENT_DESTROYED_SESSIONS
-                    .lock()
-                    .ok()
-                    .and_then(|mut m| m.remove(&session_path))
-            });
-            (info, survivors)
+            // Drained even when unused, or the entry would stay for good.
+            let cached = super::session_ops::RECENT_DESTROYED_SESSIONS
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&session_path));
+            (info.or(cached), survivors)
         })
         .unwrap_or((None, Vec::new()));
 

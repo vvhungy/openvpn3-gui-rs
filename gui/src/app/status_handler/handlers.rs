@@ -51,12 +51,13 @@ pub(super) fn classify_error(status: &SessionStatus) -> ErrorAction {
 /// `SessCreated`. Extracted so the field list (and its zeroed baselines) lives
 /// in one tested place rather than an inline literal in the signal loop.
 pub(super) fn build_unseen_session(path: &str, status: SessionStatus) -> SessionInfo {
+    let connected_at = status.is_connected().then(std::time::Instant::now);
     SessionInfo {
         session_path: path.to_string(),
         config_path: String::new(),
         config_name: crate::tray::FALLBACK_NAME.to_string(),
         status,
-        connected_at: None,
+        connected_at,
         bytes_in: 0,
         bytes_out: 0,
         last_bytes_in: 0,
@@ -386,8 +387,7 @@ fn disconnect_failed_session(
     });
 }
 
-/// Whether this session's tunnel was ever up. `connected_at` can be missing
-/// when Connected was the first signal seen, so the kill-switch flag counts too.
+/// Whether this session's tunnel was ever up.
 fn had_connected(tray: &ksni::blocking::Handle<VpnTray>, path: &str) -> bool {
     tray.update(|t| {
         t.sessions
@@ -511,8 +511,7 @@ mod tests {
     #[test]
     fn build_unseen_session_has_zeroed_baselines_and_fallback_name() {
         // A path the tray has not yet seen gets a fallback entry with zeroed
-        // byte/idle baselines (so the first stats poll computes a real delta)
-        // and no connected_at timestamp.
+        // byte/idle baselines (so the first stats poll computes a real delta).
         let s = build_unseen_session("/x/y", connected());
         assert_eq!(s.session_path, "/x/y");
         assert_eq!(s.config_name, crate::tray::FALLBACK_NAME.to_string());
@@ -521,8 +520,23 @@ mod tests {
         assert_eq!(s.bytes_out, 0);
         assert_eq!(s.last_bytes_in, 0);
         assert_eq!(s.last_bytes_out, 0);
-        assert!(s.connected_at.is_none());
         assert!(s.idle_since.is_none());
         assert!(s.status.is_connected());
+    }
+
+    #[test]
+    fn unseen_session_is_stamped_only_if_already_connected() {
+        // No further Connected signal follows, so this is the only chance.
+        assert!(
+            build_unseen_session("/x/y", connected())
+                .connected_at
+                .is_some()
+        );
+        let connecting = status_of(StatusMajor::Connection, StatusMinor::ConnConnecting);
+        assert!(
+            build_unseen_session("/x/y", connecting)
+                .connected_at
+                .is_none()
+        );
     }
 }
