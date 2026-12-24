@@ -84,14 +84,18 @@ fn merge_config_names(active: &[String], buffered: &[String]) -> Vec<String> {
 /// (tray + global buffer); the *merge* is pure. Tray pairs are inserted first,
 /// then buffered overwrite on key collision — matching the pre-extraction
 /// order, where an active session's name was the first write but a buffered
-/// entry could replace it.
+/// entry could replace it. Placeholder names are left out so those sessions are
+/// looked up again once the tray knows them.
 fn build_path_map(
     tray_pairs: &[(String, String)],
     buffered_pairs: &[(String, String)],
 ) -> HashMap<String, String> {
-    let mut map: HashMap<String, String> = tray_pairs.iter().cloned().collect();
-    map.extend(buffered_pairs.iter().cloned());
-    map
+    tray_pairs
+        .iter()
+        .chain(buffered_pairs)
+        .filter(|(_, name)| name != crate::tray::FALLBACK_NAME)
+        .cloned()
+        .collect()
 }
 
 /// Per-tab mirror eviction decision. Once a tab exceeds `max` entries, return
@@ -104,6 +108,12 @@ fn drain_count_for(len: usize, max: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Whether the entry at `seq` is already in a tab: history and the live stream
+/// overlap. Entries are in arrival order, so comparing with the last is enough.
+fn already_shown(entries: &[log_buffer::LogEntry], seq: zbus::message::Sequence) -> bool {
+    entries.last().is_some_and(|last| last.seq >= seq)
 }
 
 /// Rebuild the visible TextBuffer from the unfiltered entries vec by
@@ -151,6 +161,9 @@ fn build_log_viewer(
         window.set_transient_for(Some(p));
     }
 
+    // Open the live stream before reading the history, so nothing logged in
+    // between is lost; `already_shown` drops what both deliver.
+    let log_stream = zbus::MessageStream::from(dbus);
     let (notebook, tabs, path_to_name, placeholder_page) = viewer::build_tabs(tray);
 
     // Main layout: notebook + close button
@@ -210,15 +223,21 @@ fn build_log_viewer(
 
     // Live-tail subscription: route `Log` signals to per-config tabs until the
     // window closes (cancel_rx) or the stream ends. See `viewer::run_live_tail`.
-    glib::spawn_future_local(viewer::run_live_tail(
-        dbus.clone(),
+    let subscribed = viewer::add_log_match(dbus);
+    let live_tail = viewer::run_live_tail(
+        log_stream,
         tray.clone(),
         notebook,
         tabs,
         path_to_name,
         placeholder_page,
         cancel_rx,
-    ));
+    );
+    let dbus = dbus.clone();
+    glib::spawn_future_local(async move {
+        live_tail.await;
+        viewer::remove_log_match(&dbus, subscribed).await;
+    });
 
     window
 }
@@ -237,11 +256,7 @@ fn create_tab_for_config(config_name: &str) -> TabState {
         .map(|(sp, _)| sp.as_str())
         .collect();
 
-    let mut all_entries: Vec<log_buffer::LogEntry> = Vec::new();
-    for path in &relevant_paths {
-        all_entries.extend(log_buffer::entries_for_session(path));
-    }
-    all_entries.sort_by_key(|e| e.timestamp);
+    let all_entries = log_buffer::entries_for_sessions(&relevant_paths);
 
     let entries = Rc::new(RefCell::new(all_entries));
     let search_text = Rc::new(RefCell::new(String::new()));
@@ -408,11 +423,13 @@ fn create_tab_for_config(config_name: &str) -> TabState {
 
 #[cfg(test)]
 mod tests {
+    use super::already_shown;
     use super::{build_path_map, drain_count_for, filtered_text, merge_config_names};
     use crate::app::log_buffer;
 
     fn entry(category: u32, message: &str) -> log_buffer::LogEntry {
         log_buffer::LogEntry {
+            seq: Default::default(),
             timestamp: chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             session_path: String::new(),
             config_name: String::new(),
@@ -460,6 +477,32 @@ mod tests {
         // Empty/default state (I5): no sessions + no buffered logs → no tabs,
         // which drives the "No Sessions" placeholder.
         assert!(merge_config_names(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn entry_from_history_is_not_shown_twice() {
+        let seq = zbus::message::Sequence::default();
+        assert!(!already_shown(&[], seq));
+        assert!(already_shown(&[entry(4, "same signal")], seq));
+    }
+
+    #[test]
+    fn path_map_leaves_out_placeholder_names() {
+        // A session that logged before the tray knew it is looked up again.
+        let buffered = [
+            ("/s/1".to_string(), crate::tray::FALLBACK_NAME.to_string()),
+            ("/s/2".to_string(), "Work".to_string()),
+        ];
+        let map = build_path_map(&[], &buffered);
+        assert_eq!(map.get("/s/1"), None);
+        assert_eq!(map.get("/s/2").map(String::as_str), Some("Work"));
+    }
+
+    #[test]
+    fn placeholder_name_does_not_replace_a_known_one() {
+        let tray = [("/s/1".to_string(), "Work".to_string())];
+        let buffered = [("/s/1".to_string(), crate::tray::FALLBACK_NAME.to_string())];
+        assert_eq!(build_path_map(&tray, &buffered)["/s/1"], "Work");
     }
 
     #[test]

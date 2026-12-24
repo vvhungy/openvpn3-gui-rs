@@ -21,8 +21,8 @@ use zbus::message::Type as MessageType;
 use super::filter::{LoweredQuery, passes_filter};
 use super::format::format_log_line;
 use super::{
-    MAX_TAB_ENTRIES, TabState, build_path_map, create_tab_for_config, drain_count_for,
-    merge_config_names, rebuild_buffer,
+    MAX_TAB_ENTRIES, TabState, already_shown, build_path_map, create_tab_for_config,
+    drain_count_for, merge_config_names, rebuild_buffer,
 };
 use crate::app::log_buffer;
 
@@ -108,13 +108,49 @@ pub(super) fn build_tabs(
     (notebook, tabs, path_to_name, placeholder_page)
 }
 
+const LOG_MATCH_RULE: &str = "type='signal',interface='net.openvpn.v3.backends',member='Log'";
+
+async fn call_bus(dbus: &zbus::Connection, method: &str) -> bool {
+    dbus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        method,
+        &LOG_MATCH_RULE,
+    )
+    .await
+    .is_ok()
+}
+
+/// Ask the bus for `Log` signals. Runs alongside the live tail, not before it:
+/// the connection stalls if an open stream isn't drained while a reply is
+/// awaited.
+pub(super) fn add_log_match(dbus: &zbus::Connection) -> glib::JoinHandle<bool> {
+    let dbus = dbus.clone();
+    glib::spawn_future_local(async move {
+        let subscribed = call_bus(&dbus, "AddMatch").await;
+        if !subscribed {
+            warn!("Log viewer: could not subscribe to Log signals");
+        }
+        subscribed
+    })
+}
+
+/// Undo [`add_log_match`], once the live tail's stream is gone. Only if it
+/// succeeded: the log buffer relies on an identical rule.
+pub(super) async fn remove_log_match(dbus: &zbus::Connection, subscribed: glib::JoinHandle<bool>) {
+    if subscribed.await.unwrap_or(false) {
+        call_bus(dbus, "RemoveMatch").await;
+    }
+}
+
 /// Live-tail `Log` signals from the OpenVPN3 backend, routing each line to the
 /// tab for its config name (creating one on first sighting, evicting the
-/// placeholder if present). Runs until `cancel_rx` fires or the stream ends,
-/// then removes the D-Bus match rule. Spawned on the GTK main loop by the
+/// placeholder if present). `stream` must have been opened before the history in
+/// `tabs` was read. Runs until `cancel_rx` fires or the stream ends. Spawned on the GTK main loop by the
 /// caller via `glib::spawn_future_local`.
 pub(super) async fn run_live_tail(
-    dbus: zbus::Connection,
+    stream: MessageStream,
     tray: ksni::blocking::Handle<crate::tray::VpnTray>,
     notebook_rc: gtk4::Notebook,
     tabs: Rc<RefCell<HashMap<String, TabState>>>,
@@ -122,24 +158,7 @@ pub(super) async fn run_live_tail(
     placeholder_page: Rc<RefCell<Option<u32>>>,
     cancel_rx: oneshot::Receiver<()>,
 ) {
-    let match_rule = "type='signal',interface='net.openvpn.v3.backends',member='Log'";
-    let subscribed = dbus
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "AddMatch",
-            &match_rule,
-        )
-        .await
-        .is_ok();
-
-    if !subscribed {
-        warn!("Log viewer: could not subscribe to Log signals");
-        return;
-    }
-
-    let mut stream = MessageStream::from(&dbus).fuse();
+    let mut stream = stream.fuse();
     let mut cancel = cancel_rx.fuse();
 
     loop {
@@ -179,26 +198,28 @@ pub(super) async fn run_live_tail(
                     let line = format_log_line(&timestamp, category, message);
 
                     // Resolve config_name from session_path
-                    let config_name = {
-                        // Check reverse lookup cache first
-                        if let Some(cn) = path_to_name.borrow().get(&session_path) {
-                            cn.clone()
-                        } else {
-                            // Look up from tray
-                            let cn = tray
-                                .update(|t| {
-                                    t.sessions
-                                        .get(&session_path)
-                                        .map(|s| s.config_name.clone())
-                                })
-                                .flatten()
-                                .unwrap_or_else(|| crate::tray::FALLBACK_NAME.to_string());
-                            path_to_name
-                                .borrow_mut()
-                                .insert(session_path.clone(), cn.clone());
-                            cn
+                    let known = path_to_name.borrow().get(&session_path).cloned();
+                    let config_name = known.unwrap_or_else(|| {
+                        let found = tray
+                            .update(|t| {
+                                t.sessions
+                                    .get(&session_path)
+                                    .map(|s| s.config_name.clone())
+                            })
+                            .flatten()
+                            .filter(|name| name != crate::tray::FALLBACK_NAME);
+                        match found {
+                            Some(name) => {
+                                path_to_name
+                                    .borrow_mut()
+                                    .insert(session_path.clone(), name.clone());
+                                name
+                            }
+                            // Not remembered: a new session can log before the
+                            // tray knows its name.
+                            None => crate::tray::FALLBACK_NAME.to_string(),
                         }
-                    };
+                    });
 
                     // Find or create tab by config_name
                     let mut tabs_map = tabs.borrow_mut();
@@ -214,8 +235,18 @@ pub(super) async fn run_live_tail(
                         tabs_map.insert(config_name.clone(), tab);
                     }
 
+                    let seq = msg.recv_position();
+                    // Its own statement, so the borrow ends before the
+                    // `borrow_mut` below.
+                    let shown = tabs_map
+                        .get(&config_name)
+                        .is_some_and(|tab| already_shown(&tab.entries.borrow(), seq));
+                    if shown {
+                        continue;
+                    }
                     if let Some(tab) = tabs_map.get(&config_name) {
                         let entry = log_buffer::LogEntry {
+                            seq,
                             timestamp,
                             session_path: session_path.clone(),
                             config_name: config_name.clone(),
@@ -263,15 +294,4 @@ pub(super) async fn run_live_tail(
             _ = cancel => break,
         }
     }
-
-    // Clean up match rule
-    let _ = dbus
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "RemoveMatch",
-            &match_rule,
-        )
-        .await;
 }

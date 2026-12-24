@@ -79,6 +79,7 @@ mod tests {
     /// Build a LogEntry with the given category and message (other fields defaulted).
     fn entry(category: u32, message: &str) -> LogEntry {
         LogEntry {
+            seq: Default::default(),
             timestamp: chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             session_path: String::new(),
             config_name: String::new(),
