@@ -19,7 +19,9 @@ use zbus::Connection;
 use zbus::fdo;
 use zbus::interface;
 
-use crate::validation::{collapse_contained, split_ips, validate_bypass_cidrs, validate_interface};
+use crate::validation::{
+    collapse_contained, split_ips, validate_bypass_cidrs, validate_interfaces,
+};
 use crate::{bypass, nft, watcher};
 
 // Absolute path — a root system service must not trust ambient `PATH`.
@@ -31,6 +33,8 @@ const NFT_BIN: &str = "/usr/sbin/nft";
 struct State {
     sender: Option<String>,
     watcher: Option<JoinHandle<()>>,
+    /// True while the kill-switch table is loaded.
+    rules_applied: bool,
     /// Canonicalized bypass CIDR list (replace-all semantics per T4 D3).
     /// Populated by `SetBypassCidrs`, cleared by `ClearBypassCidrs`.
     bypass_cidrs: Vec<String>,
@@ -76,31 +80,21 @@ impl KillSwitch {
         }
         Self { state }
     }
-}
 
-#[interface(name = "net.openvpn.v3.killswitch")]
-impl KillSwitch {
-    /// Helper crate version, exposed as the `Version` D-Bus property.
-    /// GUI reads this on cold-start to log a compat warning if the
-    /// installed helper predates the GUI's minimum supported version.
-    #[zbus(property)]
-    async fn version(&self) -> &'static str {
-        env!("CARGO_PKG_VERSION")
-    }
-
-    /// Apply kill-switch nftables rules. Replace semantics — any existing
-    /// rules from a previous client are torn down first.
-    async fn add_rules(
+    /// Load the kill-switch table for a set of tunnels. Replace semantics.
+    async fn load_rules(
         &self,
-        #[zbus(header)] hdr: zbus::message::Header<'_>,
-        #[zbus(connection)] conn: &Connection,
-        interface: &str,
-        vpn_server_ips: Vec<String>,
+        hdr: &zbus::message::Header<'_>,
+        conn: &Connection,
+        interfaces: &[String],
+        vpn_server_ips: &[String],
         allow_lan: bool,
     ) -> fdo::Result<()> {
-        validate_interface(interface).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        validate_interfaces(interfaces).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         let (v4, v6) =
-            split_ips(&vpn_server_ips).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+            split_ips(vpn_server_ips).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let sender = caller(hdr)?;
+        let interface_refs: Vec<&str> = interfaces.iter().map(String::as_str).collect();
         let v4_refs: Vec<&str> = v4.iter().map(String::as_str).collect();
         let v6_refs: Vec<&str> = v6.iter().map(String::as_str).collect();
 
@@ -117,7 +111,7 @@ impl KillSwitch {
         let bypass_v6_refs: Vec<&str> = bypass_v6.iter().map(String::as_str).collect();
 
         let script = nft::add_rules_script(
-            interface,
+            &interface_refs,
             &v4_refs,
             &v6_refs,
             allow_lan,
@@ -132,31 +126,14 @@ impl KillSwitch {
             .await
             .map_err(|e| fdo::Error::Failed(format!("nft add: {e}")))?;
 
-        let sender = hdr
-            .sender()
-            .ok_or_else(|| fdo::Error::Failed("missing sender on AddRules".into()))?
-            .to_string();
-
-        let prev_watcher = {
-            let mut state = self.state.lock().expect("state mutex poisoned");
-            let prev = state.watcher.take();
-            state.sender = Some(sender.clone());
-            prev
-        };
-        if let Some(h) = prev_watcher {
-            h.abort();
-        }
-
-        let handle = tokio::spawn(watch_and_cleanup(
-            conn.clone(),
-            sender.clone(),
-            Arc::clone(&self.state),
-        ));
-
-        self.state.lock().expect("state mutex poisoned").watcher = Some(handle);
+        self.state
+            .lock()
+            .expect("state mutex poisoned")
+            .rules_applied = true;
+        self.watch_client(conn, sender);
 
         info!(
-            interface = %interface,
+            ?interfaces,
             ipv4_count = v4.len(),
             ipv6_count = v6.len(),
             allow_lan,
@@ -165,19 +142,89 @@ impl KillSwitch {
         Ok(())
     }
 
-    /// Remove kill-switch nftables rules. Idempotent.
-    async fn remove_rules(&self) -> fdo::Result<()> {
-        let prev_watcher = {
-            let mut state = self.state.lock().expect("state mutex poisoned");
-            state.sender = None;
-            state.watcher.take()
-        };
-        if let Some(h) = prev_watcher {
+    /// Remove everything installed for `sender` if it leaves the bus. Replaces
+    /// any watcher already running.
+    fn watch_client(&self, conn: &Connection, sender: String) {
+        let handle = tokio::spawn(watch_and_cleanup(
+            conn.clone(),
+            sender.clone(),
+            Arc::clone(&self.state),
+        ));
+        let mut state = self.state.lock().expect("state mutex poisoned");
+        state.sender = Some(sender);
+        if let Some(prev) = state.watcher.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    /// Stop watching the client once nothing it installed is left.
+    fn stop_watching_if_idle(&self) {
+        let mut state = self.state.lock().expect("state mutex poisoned");
+        if needs_watcher(state.rules_applied, state.bypass_routes_applied) {
+            return;
+        }
+        state.sender = None;
+        if let Some(h) = state.watcher.take() {
             h.abort();
         }
-        if let Err(e) = run_nft(nft::remove_rules_script()).await {
-            warn!(err = ?e, "remove_rules nft (often expected if no table)");
-        }
+    }
+}
+
+#[interface(name = "net.openvpn.v3.killswitch")]
+impl KillSwitch {
+    /// Helper crate version, exposed as the `Version` D-Bus property.
+    /// GUI reads this on cold-start to log a compat warning if the
+    /// installed helper predates the GUI's minimum supported version.
+    #[zbus(property)]
+    async fn version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    /// Apply kill-switch rules for one tunnel. Kept for GUIs that predate
+    /// `ApplyRules`; replace semantics, so it covers that tunnel only.
+    async fn add_rules(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        interface: &str,
+        vpn_server_ips: Vec<String>,
+        allow_lan: bool,
+    ) -> fdo::Result<()> {
+        self.load_rules(
+            &hdr,
+            conn,
+            &[interface.to_string()],
+            &vpn_server_ips,
+            allow_lan,
+        )
+        .await
+    }
+
+    /// Apply kill-switch rules covering every given tunnel. Replace semantics —
+    /// any existing rules are torn down in the same transaction.
+    async fn apply_rules(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        interfaces: Vec<String>,
+        vpn_server_ips: Vec<String>,
+        allow_lan: bool,
+    ) -> fdo::Result<()> {
+        self.load_rules(&hdr, conn, &interfaces, &vpn_server_ips, allow_lan)
+            .await
+    }
+
+    /// Remove kill-switch nftables rules. Idempotent; an error means they may
+    /// still be up, in which case the client stays watched.
+    async fn remove_rules(&self) -> fdo::Result<()> {
+        run_nft(nft::remove_rules_script())
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("nft remove: {e}")))?;
+        self.state
+            .lock()
+            .expect("state mutex poisoned")
+            .rules_applied = false;
+        self.stop_watching_if_idle();
         info!("kill-switch rules removed");
         Ok(())
     }
@@ -281,7 +328,15 @@ impl KillSwitch {
     /// `ip rule add` succeeded and `failed` carries `(cidr, reason)` for ones
     /// that did not. System-wide steps (gateway capture, rp_filter, table)
     /// still fail fast — only per-CIDR failures are collected (S28 T3).
-    async fn apply_bypass_routes(&self) -> fdo::Result<(Vec<String>, Vec<(String, String)>)> {
+    ///
+    /// The caller is watched from here on, so the routes go when it does even
+    /// if the kill-switch was never on.
+    async fn apply_bypass_routes(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<(Vec<String>, Vec<(String, String)>)> {
+        let sender = caller(&hdr)?;
         let cidrs = {
             let state = self.state.lock().expect("state mutex poisoned");
             state.bypass_cidrs.clone()
@@ -344,6 +399,7 @@ impl KillSwitch {
                 .entry(net.iface.clone())
                 .or_insert(original_rpf);
         }
+        self.watch_client(conn, sender);
         info!(
             applied = applied.len(),
             failed = failed.len(),
@@ -367,6 +423,7 @@ impl KillSwitch {
         bypass::teardown_bypass_state(rpf)
             .await
             .map_err(|e| fdo::Error::Failed(format!("bypass teardown: {e}")))?;
+        self.stop_watching_if_idle();
         info!("bypass routes removed");
         Ok(())
     }
@@ -394,7 +451,7 @@ pub async fn cleanup_rules() {
         None => Vec::new(),
     };
     if let Err(e) = run_nft(nft::remove_rules_script()).await {
-        warn!(err = ?e, "shutdown cleanup nft failed (often expected)");
+        warn!(err = ?e, "shutdown cleanup nft failed");
     }
     // Restore rp_filter then tear down routing via the shared sequence (D6).
     // Empty when no bypass routing was ever applied (both steps no-op).
@@ -403,10 +460,9 @@ pub async fn cleanup_rules() {
     }
 }
 
-/// Spawned per active client from `add_rules`: block until the client's D-Bus
+/// Spawned per active client by `watch_client`: block until the client's D-Bus
 /// name disappears, then tear down firewall + routing state so a GUI crash
-/// never leaves the user locked out. Extracted from `add_rules` to keep that
-/// method under the complexity gate — pure structural move, no behaviour change.
+/// never leaves the user locked out.
 async fn watch_and_cleanup(conn: Connection, sender: String, state_arc: Arc<Mutex<State>>) {
     match watcher::wait_for_disappearance(&conn, &sender).await {
         Ok(()) => {
@@ -471,6 +527,7 @@ async fn teardown_bypass_on_vanish(state_arc: &Arc<Mutex<State>>) {
         // cleared unconditionally — on the !applied path any residual entries
         // are tamper/partial-state that should not survive (not a match of the
         // pre-extract mutations, which drained only when applied).
+        state.rules_applied = false;
         state.bypass_routes_applied = false;
         state.sender = None;
         state.watcher = None;
@@ -480,6 +537,20 @@ async fn teardown_bypass_on_vanish(state_arc: &Arc<Mutex<State>>) {
     if let Err(e) = bypass::teardown_bypass_state(rpf).await {
         error!(err = ?e, "auto-cleanup bypass routing failed");
     }
+}
+
+/// Whether the client watcher must keep running: something this service
+/// installed is still up, and only the watcher removes it if the GUI dies.
+/// Pure (I6).
+fn needs_watcher(rules_applied: bool, bypass_routes_applied: bool) -> bool {
+    rules_applied || bypass_routes_applied
+}
+
+/// Unique bus name of the caller, which the watcher tracks.
+fn caller(hdr: &zbus::message::Header<'_>) -> fdo::Result<String> {
+    hdr.sender()
+        .map(ToString::to_string)
+        .ok_or_else(|| fdo::Error::Failed("missing sender".into()))
 }
 
 async fn run_nft(script: &str) -> Result<()> {
@@ -550,6 +621,14 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn watcher_runs_while_either_layer_is_up() {
+        assert!(needs_watcher(true, false));
+        assert!(needs_watcher(false, true), "bypass-only leaked on GUI exit");
+        assert!(needs_watcher(true, true));
+        assert!(!needs_watcher(false, false));
     }
 
     #[test]

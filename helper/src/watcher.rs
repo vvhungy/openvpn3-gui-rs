@@ -22,6 +22,11 @@ use zbus::fdo::DBusProxy;
 pub async fn wait_for_disappearance(conn: &Connection, bus_name: &str) -> Result<()> {
     let dbus = DBusProxy::new(conn).await?;
     let mut stream = dbus.receive_name_owner_changed().await?;
+    // The client may have died before the subscription existed; its signal
+    // would never arrive.
+    if !dbus.name_has_owner(bus_name.try_into()?).await? {
+        return Ok(());
+    }
 
     while let Some(signal) = stream.next().await {
         let args = signal.args()?;

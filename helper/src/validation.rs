@@ -39,6 +39,23 @@ pub(crate) fn validate_interface(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Ceiling on the tunnel interfaces accepted by `ApplyRules` — one nft rule
+/// each. Far above any real number of simultaneous VPNs.
+pub const MAX_INTERFACES: usize = 16;
+
+pub(crate) fn validate_interfaces(names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        bail!("no tunnel interface given");
+    }
+    if names.len() > MAX_INTERFACES {
+        bail!(
+            "too many tunnel interfaces: {} (max {MAX_INTERFACES})",
+            names.len()
+        );
+    }
+    names.iter().try_for_each(|n| validate_interface(n))
+}
+
 pub(crate) fn split_ips(ips: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     if ips.len() > MAX_SERVER_IPS {
         bail!(
@@ -158,6 +175,18 @@ fn canonicalize_cidr(s: &str) -> Result<String> {
         .parse()
         .with_context(|| format!("invalid prefix length '{prefix_str}'"))?;
 
+    let canonical = check_and_mask(addr, prefix)?;
+    // Masking can land on an address that isn't allowed (1.2.3.4/1 becomes
+    // 0.0.0.0/1). Check the result too, or it is accepted now and refused when
+    // the stored form comes back at connect.
+    let network = canonical
+        .split_once('/')
+        .and_then(|(net, _)| net.parse().ok())
+        .context("unreadable canonical form")?;
+    check_and_mask(network, prefix)
+}
+
+fn check_and_mask(addr: IpAddr, prefix: u8) -> Result<String> {
     reject_special_address(&addr, prefix)?;
     match addr {
         IpAddr::V4(v4) => normalize_v4(v4, prefix),
@@ -250,6 +279,20 @@ mod tests {
         assert!(validate_interface("tun0; rm -rf /").is_err());
         assert!(validate_interface("tun0\"; nft drop").is_err());
         assert!(validate_interface("tun 0").is_err()); // space
+    }
+
+    #[test]
+    fn interface_list_must_be_non_empty_and_bounded() {
+        let list = |n: usize| (0..n).map(|i| format!("tun{i}")).collect::<Vec<_>>();
+        // No interface would block every tunnel.
+        assert!(validate_interfaces(&[]).is_err());
+        assert!(validate_interfaces(&list(MAX_INTERFACES)).is_ok());
+        assert!(validate_interfaces(&list(MAX_INTERFACES + 1)).is_err());
+    }
+
+    #[test]
+    fn interface_list_rejects_any_invalid_name() {
+        assert!(validate_interfaces(&["tun0".into(), "x\" accept".into()]).is_err());
     }
 
     #[test]
@@ -493,6 +536,22 @@ mod tests {
             canonicalize_cidr("2001:db8::1/128").unwrap(),
             "2001:db8::1/128"
         );
+    }
+
+    #[test]
+    fn canonicalize_rejects_what_masking_turns_into_a_special_address() {
+        // Accepted on Add but refused on connect, failing the whole list.
+        assert!(canonicalize_cidr("1.2.3.4/1").is_err()); // 0.0.0.0/1
+        assert!(canonicalize_cidr("::5/64").is_err()); // ::/64
+        assert!(canonicalize_cidr("169.255.0.1/15").is_err()); // 169.254.0.0/15
+    }
+
+    #[test]
+    fn canonical_output_is_accepted_again_unchanged() {
+        for cidr in ["10.1.2.3/8", "168.0.0.1/7", "2001:db8::1/32", "9.9.9.9/32"] {
+            let once = canonicalize_cidr(cidr).unwrap();
+            assert_eq!(canonicalize_cidr(&once).unwrap(), once);
+        }
     }
 
     #[test]
