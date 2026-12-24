@@ -247,10 +247,9 @@ fn show_credentials_with_slots(
         let sp = cancel_sp.clone();
         let cn = cancel_cn.clone();
         glib::spawn_future_local(async move {
-            super::session_ops::disconnect_with_message(
+            super::session_ops::cancel_sign_in(
                 &dbus,
                 &sp,
-                "Connection Cancelled",
                 &format!(
                     "Authentication cancelled for '{}'. Session disconnected.",
                     cn

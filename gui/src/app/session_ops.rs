@@ -8,8 +8,8 @@ use tracing::{error, info, warn};
 pub(crate) static USER_DISCONNECTED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-/// Session paths torn down by the auth-retry loop (wrong-password → recreate a
-/// fresh tunnel for the same config). Like `USER_DISCONNECTED` these suppress
+/// Session paths being replaced by a new tunnel for the same config: by the
+/// auth-retry loop (wrong password) or the tray's Reconnect. Like `USER_DISCONNECTED` these suppress
 /// the SessDestroyed reconnect prompt, but they are NOT a user request to drop
 /// protection: a replacement session is coming, so the kill-switch teardown
 /// path must skip them. Keeping this separate from `USER_DISCONNECTED` is what
@@ -342,27 +342,21 @@ async fn session_is_alive(dbus: &zbus::Connection, session_path: &str) -> bool {
     }
 }
 
-/// Disconnect a session at the user's request (e.g. a cancelled credentials
-/// dialog) and show an error notification.
-/// Marks the session as user-initiated so SessDestroyed won't show a redundant reconnect prompt.
-/// For backend errors use [`record_session_failure`] + [`disconnect_and_notify`]:
-/// the user-initiated marker also releases the kill-switch.
-pub(crate) async fn disconnect_with_message(
-    dbus: &zbus::Connection,
-    session_path: &str,
-    title: &str,
-    message: &str,
-) {
-    // NOTE: the auth-retry counter is NOT cleared here. It is keyed on the
-    // config *path* (see credential_handler::retry), which this generic
-    // disconnect/notify helper does not receive. Clearing it was a pre-T1
-    // no-op anyway once the map became path-keyed. The one caller that must
-    // reset the budget (max-attempts lockout, status_handler) clears it
-    // explicitly on the path; the happy path clears on ConnConnected.
-    if let Err(e) = disconnect_by_user(dbus, session_path).await {
+/// End a session whose sign-in the user cancelled, and say so.
+///
+/// Recorded as an attempt that never came up, not as a disconnect by the user:
+/// auto-reconnect may have opened that window after a drop, and closing it is no
+/// request to take down the firewall the drop left standing.
+pub(crate) async fn cancel_sign_in(dbus: &zbus::Connection, session_path: &str, message: &str) {
+    record_session_failure(session_path, false);
+    if let Err(e) = session_action(dbus, session_path, "disconnect").await {
         error!("Failed to disconnect session {}: {}", session_path, e);
+        // Still there, so it may yet connect; a later drop is a new event.
+        if session_is_alive(dbus, session_path).await {
+            take_session_failure(session_path);
+        }
     }
-    crate::dialogs::show_error_notification(title, message);
+    crate::dialogs::show_error_notification("Connection Cancelled", message);
 }
 
 /// Disconnect a session and show an error notification, without classifying

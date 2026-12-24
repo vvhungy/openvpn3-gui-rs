@@ -483,31 +483,8 @@ fn handle_session_destroyed(
     {
         // Unexpected drop — keep rules in place; the notification's
         // Reconnect/Dismiss handlers manage their lifecycle from here.
-        let settings = crate::settings::Settings::new();
-        if action == DropAction::Unexpected && settings.auto_reconnect() {
-            // Pass only the resolved delay: the spawned future rebuilds
-            // Settings::new() itself, so capturing a whole Settings here would
-            // hold a live GSettings client for the reconnect window for nothing.
-            let delay = settings.auto_reconnect_delay_seconds();
-            spawn_auto_reconnect(
-                dbus,
-                tray,
-                action_tx,
-                config_path.clone(),
-                config_name.clone(),
-                delay,
-            );
-        } else {
-            info!(
-                "Unexpected session drop for '{}', showing reconnect notification",
-                config_name
-            );
-            crate::dialogs::show_reconnect_notification(
-                config_path.clone(),
-                config_name.clone(),
-                action_tx.clone(),
-            );
-        }
+        let may_retry = action == DropAction::Unexpected;
+        reconnect_or_prompt(dbus, tray, action_tx, config_path, config_name, may_retry);
     } else {
         // Deliberate no-op, logged so it isn't silent (H4): either we have no
         // captured identity for this path, or its config_path is empty — the
@@ -526,6 +503,30 @@ fn handle_session_destroyed(
             }
             _ => {}
         }
+    }
+}
+
+/// Follow up on a lost VPN: reconnect by itself if that is enabled and
+/// `may_retry`, otherwise ask with Reconnect/Dismiss. Impure; no test surface.
+pub(super) fn reconnect_or_prompt(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    action_tx: &crate::tray::ActionSender,
+    config_path: &str,
+    config_name: &str,
+    may_retry: bool,
+) {
+    let (path, name) = (config_path.to_string(), config_name.to_string());
+    let settings = crate::settings::Settings::new();
+    if may_retry && settings.auto_reconnect() {
+        // Pass only the resolved delay: the spawned future rebuilds
+        // Settings::new() itself, so capturing a whole Settings here would hold
+        // a live GSettings client for the reconnect window for nothing.
+        let delay = settings.auto_reconnect_delay_seconds();
+        spawn_auto_reconnect(dbus, tray, action_tx, path, name, delay);
+    } else {
+        info!("'{}' was lost, showing reconnect notification", name);
+        crate::dialogs::show_reconnect_notification(path, name, action_tx.clone());
     }
 }
 

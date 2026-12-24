@@ -135,6 +135,13 @@ When `enable-kill-switch=true` and a session transitions to `ConnConnected`:
    `killswitch::add_rules(device_names, server_ips, allow_lan)`.
 3. Helper has replace semantics — re-firing on Reconnect is safe.
 
+The rules are therefore loaded *after* the VPN is up, because they need the
+tunnel's interface and server address. Bypass routes go first, since loading the
+rules writes the bypass list into them. Until then traffic is not blocked: the
+kill-switch guards against losing a VPN, not against going online without one.
+Reconnecting after a drop has no such gap, as the old rules stand until the new
+ones replace them in one step.
+
 ### On expected disconnect (user clicks Disconnect)
 
 1. Session path added to `USER_DISCONNECTED` set before `Disconnect()` D-Bus call.
@@ -150,6 +157,11 @@ When `enable-kill-switch=true` and a session transitions to `ConnConnected`:
 4. **Dismiss** — releases the rules, internet restored. Decided from the sessions
    up at that moment (`dismiss_drop`): if another protected tunnel is connected,
    the rules are rebound to it instead.
+
+Until then nothing but turning the kill-switch off or quitting lifts the block.
+Closing the sign-in window of a reconnect only ends that attempt, and asks again
+with Reconnect/Dismiss. So does a reconnect that fails to start. The OpenVPN3
+sessions service exits by itself after a few idle minutes; that changes nothing.
 
 ### On pause
 
@@ -199,7 +211,7 @@ firewall enforcement.
 |------|---------|-----------|
 | `openvpn3-service` crashed | `SessDestroyed` signal, no prior `StatusChange` | `SessDestroyed` handler |
 | Backend process killed (OOM, signal) | `StatusChange` → `ProcStopped`/`ProcKilled` then `SessDestroyed` | `status_handler/handlers.rs` error path → `disconnect_failed_session()` |
-| D-Bus service restart | Name owner changed on bus, all sessions destroyed | `watch_service_restart()` in `app/service_watcher.rs` |
+| Sessions service gone | Name owner lost on bus, all sessions with it (or none: idle exit) | `watch_service_restart()` in `app/service_watcher.rs` |
 | Network interface removed | `StatusChange` → `ConnDisconnected` with error message | `status_handler/mod.rs` disconnected path |
 | User clicks Disconnect | `SessDestroyed` after explicit `Disconnect()` D-Bus call | `USER_DISCONNECTED` flag |
 
@@ -212,15 +224,14 @@ The `USER_DISCONNECTED` global `HashSet<String>` in `session_ops.rs`
 classifies disconnects:
 
 **Set (user-initiated) before:**
-- Tray "Disconnect" click → `actions.rs`
-- Tray "Reconnect" click → `actions.rs`
-- `disconnect_with_message()` (cancelled credentials dialog) → `session_ops.rs`
+- Tray "Disconnect" click → `disconnect_by_user()` in `session_ops.rs`
 
 Two other markers cover sessions the app itself ends:
-- `AUTH_RETRY_SESSIONS` — wrong-password swap; the firewall is left alone.
+- `AUTH_RETRY_SESSIONS` — replaced by a new tunnel (wrong password, or the tray's
+  Reconnect); the firewall is left alone.
 - `FAILED_SESSIONS` — the backend reported an error (connection failed, process
-  killed/stopped, config error, too many auth failures). Never treated as a
-  user disconnect.
+  killed/stopped, config error, too many auth failures), or the user closed the
+  sign-in window (`cancel_sign_in()`). Never treated as a user disconnect.
 
 **Consumed (checked + removed) in:**
 - `SessDestroyed` handler → `signal_handlers.rs` (`classify_drop`)

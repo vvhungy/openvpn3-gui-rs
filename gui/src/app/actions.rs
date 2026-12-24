@@ -77,6 +77,31 @@ fn spawn_session_action(
     });
 }
 
+/// Connect, and if that fails while the firewall from an earlier drop still
+/// blocks everything, offer Reconnect/Dismiss again: the notification that led
+/// here is gone, and with it the way to lift the block.
+async fn connect_or_prompt(
+    dbus: &zbus::Connection,
+    config_path: &str,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    settings: &Settings,
+) -> anyhow::Result<()> {
+    let result = connect_to_config(dbus, config_path, tray, settings).await;
+    if result.is_err() && crate::dbus::killswitch::rules_active() {
+        let action_tx = tray
+            .update(|t| {
+                let in_use = t.sessions.values().any(|s| s.status.is_connected());
+                (!in_use).then(|| t.action_tx.clone())
+            })
+            .flatten();
+        if let Some(action_tx) = action_tx {
+            let name = crate::tray::resolve_config_name(tray, config_path);
+            crate::dialogs::show_reconnect_notification(config_path.to_string(), name, action_tx);
+        }
+    }
+    result
+}
+
 fn handle_connect(
     config_path: &str,
     dbus: &zbus::Connection,
@@ -92,7 +117,7 @@ fn handle_connect(
         "connect",
         "Connection Failed",
         "Could not connect to VPN",
-        async move { connect_to_config(&dbus, &config_path, &tray, &settings).await },
+        async move { connect_or_prompt(&dbus, &config_path, &tray, &settings).await },
     );
 }
 
@@ -107,7 +132,9 @@ fn handle_reconnect(
         "Tray action: Reconnect {} via {}",
         session_path, config_path
     );
-    if let Ok(mut set) = super::session_ops::USER_DISCONNECTED.lock() {
+    // A replacement is coming, so the old session's end must leave the firewall
+    // alone — it is not a request to disconnect.
+    if let Ok(mut set) = super::session_ops::AUTH_RETRY_SESSIONS.lock() {
         set.insert(session_path.to_string());
     }
     let dbus = dbus.clone();
@@ -118,7 +145,7 @@ fn handle_reconnect(
         "reconnect",
         "Reconnect Failed",
         "Could not reconnect to VPN",
-        async move { connect_to_config(&dbus, &config_path, &tray, &settings).await },
+        async move { connect_or_prompt(&dbus, &config_path, &tray, &settings).await },
     );
 }
 

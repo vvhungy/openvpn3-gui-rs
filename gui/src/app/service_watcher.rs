@@ -2,10 +2,10 @@
 //!
 //! Subscribes to `NameOwnerChanged` for two services:
 //!   - `net.openvpn.v3.configuration`: appearance triggers full re-init.
-//!   - `net.openvpn.v3.sessions`: disappearance clears stale `tray.sessions`,
-//!     tears down kill-switch firewall rules and bypass routes, and resets
-//!     `bypass_state`. Without this, killing the sessionmgr leaves dead
-//!     SessionInfo entries that silently fail every Disconnect/Pause/Resume.
+//!   - `net.openvpn.v3.sessions`: disappearance clears stale `tray.sessions`.
+//!     Without this, killing the sessionmgr leaves dead SessionInfo entries that
+//!     silently fail every Disconnect/Pause/Resume. A standing kill-switch
+//!     firewall is kept, as after any other unexpected drop.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,7 +16,7 @@ use zbus::message::Type as MessageType;
 
 use crate::config::{OPENVPN3_SERVICE, OPENVPN3_SESSIONS_SERVICE};
 use crate::settings::Settings;
-use crate::tray::VpnTray;
+use crate::tray::{ActionSender, VpnTray};
 
 use super::dbus_init::{handle_startup_connect, init_dbus};
 
@@ -34,6 +34,7 @@ pub(crate) async fn watch_service_restart(
     dbus: &zbus::Connection,
     settings: &Settings,
     tray: &ksni::blocking::Handle<VpnTray>,
+    action_tx: &ActionSender,
 ) {
     if let Err(e) = subscribe_to_owner_changes(dbus).await {
         warn!("Failed to subscribe to NameOwnerChanged: {}", e);
@@ -66,9 +67,9 @@ pub(crate) async fn watch_service_restart(
                 handle_config_service_appeared(&dbus, &settings, &tray).await;
             });
         } else if is_service_lost(&name, OPENVPN3_SESSIONS_SERVICE, &old_owner, &new_owner) {
-            let tray = tray.clone();
+            let (dbus, tray, action_tx) = (dbus.clone(), tray.clone(), action_tx.clone());
             glib::spawn_future_local(async move {
-                handle_sessions_service_lost(&tray).await;
+                handle_sessions_service_lost(&dbus, &tray, &action_tx).await;
             });
         }
     }
@@ -88,8 +89,8 @@ enum StreamItem {
 /// The point of this fn is the *absence* of a "stop watching" outcome. The loop
 /// used to be written `while let Some(Ok(msg)) = stream.next().await`, which
 /// treats the first `Err` as end-of-stream and silently kills the watcher for
-/// the rest of the process lifetime — after that, a sessionmgr crash never tears
-/// the kill-switch down and the firewall outlives the tunnel. Extracted so the
+/// the rest of the process lifetime — after that, a sessionmgr crash leaves dead
+/// sessions in the tray and never offers to reconnect. Extracted so the
 /// no-terminal-error property is unit-assertable rather than only reviewable.
 fn classify_stream_item(item: Result<zbus::Message, zbus::Error>) -> StreamItem {
     match item {
@@ -164,28 +165,85 @@ async fn handle_config_service_appeared(
     }
 }
 
-/// Teardown path for when the sessions service disappears: tears down the
-/// kill-switch firewall + bypass routes, clears stale session state, and
-/// notifies the user if a session was actually active.
-async fn handle_sessions_service_lost(tray: &ksni::blocking::Handle<VpnTray>) {
-    let gone: Vec<String> = tray
-        .update(|t| t.sessions.keys().cloned().collect())
+/// A session that was still listed when the sessions service went away.
+struct LostSession {
+    config_path: String,
+    config_name: String,
+    connected: bool,
+    protected: bool,
+    /// Its end was already announced or is a leftover entry: nothing to follow up.
+    ended: bool,
+    /// The user asked to disconnect it and SessDestroyed hadn't arrived yet.
+    user_ended: bool,
+}
+
+/// Whether the firewall outlives the sessions service. Pure (I6).
+///
+/// The service exits by itself once it has been idle for a few minutes, so its
+/// absence is no reason to unblock traffic: after a drop with nobody at the
+/// keyboard that would undo the kill-switch. Only a disconnect the user had
+/// already asked for releases it, and not if another protected VPN was lost.
+fn firewall_stays(rules_active: bool, lost: &[LostSession]) -> bool {
+    let user_ended = lost.iter().any(|s| s.user_ended);
+    let lost_protected = lost
+        .iter()
+        .any(|s| s.connected && s.protected && !s.user_ended);
+    rules_active && (!user_ended || lost_protected)
+}
+
+/// Take stock of the sessions that went with the service.
+fn collect_lost_sessions(tray: &ksni::blocking::Handle<VpnTray>) -> Vec<(String, LostSession)> {
+    let mut lost: Vec<(String, LostSession)> = tray
+        .update(|t| {
+            t.sessions
+                .iter()
+                .map(|(path, s)| {
+                    let session = LostSession {
+                        config_path: s.config_path.clone(),
+                        config_name: s.config_name.clone(),
+                        connected: s.status.is_connected(),
+                        protected: s.kill_switch_active,
+                        ended: s.status.is_disconnected(),
+                        user_ended: false,
+                    };
+                    (path.clone(), session)
+                })
+                .collect()
+        })
         .unwrap_or_default();
-    let had_sessions = !gone.is_empty();
+    if let Ok(mut set) = crate::app::session_ops::USER_DISCONNECTED.lock() {
+        for (path, s) in &mut lost {
+            s.user_ended = set.remove(path);
+        }
+    }
+    lost
+}
+
+/// The sessions service is gone, and every session with it: clear their state.
+/// A standing firewall is kept (see [`firewall_stays`]) and the lost VPNs are
+/// followed up like any other unexpected drop.
+async fn handle_sessions_service_lost(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    action_tx: &ActionSender,
+) {
+    let (paths, lost): (Vec<_>, Vec<_>) = collect_lost_sessions(tray).into_iter().unzip();
+    let keep = firewall_stays(crate::dbus::killswitch::rules_active(), &lost);
     info!(
-        "OpenVPN3 sessions service disappeared, clearing {} stale session(s)",
-        if had_sessions { "active" } else { "no" }
+        "OpenVPN3 sessions service disappeared, clearing {} stale session(s); firewall {}",
+        lost.len(),
+        if keep { "kept" } else { "released" }
     );
 
-    // Tear down kill-switch firewall + bypass routes before clearing state;
-    // the rules outlive the sessionmgr and would otherwise block all non-VPN
-    // traffic with no live session to remove them.
-    super::status_handler::release_kill_switch(tray).await;
-    crate::dbus::killswitch::remove_bypass_routes().await;
+    if !keep {
+        super::status_handler::release_kill_switch(tray).await;
+        crate::dbus::killswitch::remove_bypass_routes().await;
+        super::bypass_apply::set_bypass_off(tray);
+    }
 
-    tray.update(|t| t.sessions.clear());
-    super::bypass_apply::set_bypass_off(tray);
-    for path in &gone {
+    // Only the ones seen above: a VPN may have connected during the calls.
+    tray.update(|t| t.sessions.retain(|path, _| !paths.contains(path)));
+    for path in &paths {
         crate::dialogs::close_credentials_dialog(path);
     }
 
@@ -196,7 +254,20 @@ async fn handle_sessions_service_lost(tray: &ksni::blocking::Handle<VpnTray>) {
         map.clear();
     }
 
-    if had_sessions {
+    if keep {
+        for s in lost.iter().filter(|s| !s.ended && !s.user_ended) {
+            if !s.config_path.is_empty() {
+                super::signal_handlers::reconnect_or_prompt(
+                    dbus,
+                    tray,
+                    action_tx,
+                    &s.config_path,
+                    &s.config_name,
+                    s.connected,
+                );
+            }
+        }
+    } else if !lost.is_empty() {
         crate::dialogs::show_info_notification(
             "OpenVPN3 Sessions Service Stopped",
             "Active connections were cleared. Reconnect after the service restarts.",
@@ -215,6 +286,48 @@ fn is_service_lost(name: &str, expected: &str, old_owner: &str, new_owner: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lost(connected: bool, protected: bool, user_ended: bool) -> LostSession {
+        LostSession {
+            config_path: "/c/work".into(),
+            config_name: "Work".into(),
+            connected,
+            protected,
+            ended: false,
+            user_ended,
+        }
+    }
+
+    #[test]
+    fn idle_exit_after_a_drop_keeps_the_firewall() {
+        // The leak: the service exits a few minutes after the last session, with
+        // the block from the drop still up and nobody there to reconnect.
+        assert!(firewall_stays(true, &[]));
+    }
+
+    #[test]
+    fn losing_the_service_under_a_live_vpn_keeps_the_firewall() {
+        assert!(firewall_stays(true, &[lost(true, true, false)]));
+        // Auto-reconnect was still under way.
+        assert!(firewall_stays(true, &[lost(false, false, false)]));
+    }
+
+    #[test]
+    fn a_disconnect_the_user_asked_for_still_releases() {
+        assert!(!firewall_stays(true, &[lost(true, true, true)]));
+    }
+
+    #[test]
+    fn another_protected_vpn_outweighs_a_user_disconnect() {
+        let sessions = [lost(true, true, true), lost(true, true, false)];
+        assert!(firewall_stays(true, &sessions));
+    }
+
+    #[test]
+    fn without_rules_there_is_nothing_to_keep() {
+        assert!(!firewall_stays(false, &[]));
+        assert!(!firewall_stays(false, &[lost(true, false, false)]));
+    }
 
     #[test]
     fn test_service_appeared_valid() {

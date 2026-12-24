@@ -83,6 +83,7 @@ impl Application {
 
         gtk_app.connect_startup(move |gtk_app| {
             info!("Application startup");
+            let action_tx_for_watcher = action_tx.clone();
 
             // Keep running without a visible window.
             *hold_slot.borrow_mut() = Some(gtk_app.hold());
@@ -238,7 +239,7 @@ impl Application {
             let settings = settings_clone.clone();
             let tray = tray_handle_clone.clone();
             glib::spawn_future_local(async move {
-                watch_service_restart(&dbus, &settings, &tray).await;
+                watch_service_restart(&dbus, &settings, &tray, &action_tx_for_watcher).await;
             });
         });
 
