@@ -49,10 +49,11 @@ pub(super) async fn close_notification(conn: &zbus::Connection, notification_id:
 
 /// Close the toast last sent under `key`, if any. Waits for a send in progress
 /// under the same key, so that toast can't appear afterwards and stay.
-pub(super) fn withdraw(key: &'static str) {
+pub(super) fn withdraw(key: &str) {
+    let key = key.to_string();
     glib::spawn_future_local(async move {
-        with_key_serialized(key, || async {
-            let Some(id) = dedup::take(key) else { return };
+        with_key_serialized(&key, || async {
+            let Some(id) = dedup::take(&key) else { return };
             match session_bus().await {
                 Ok(conn) => close_notification(conn, id).await,
                 Err(e) => warn!("Failed to withdraw notification: {}", e),

@@ -135,8 +135,9 @@ fn parse_name_owner_changed(msg: &zbus::Message) -> Option<(String, String, Stri
     msg.body().deserialize::<(String, String, String)>().ok()
 }
 
-/// Full re-init path for when the configuration service (re)appears: clears
-/// cached sessions/configs and re-runs `init_dbus` with a bounded retry.
+/// Re-init path for when the configuration service (re)appears: reloads the
+/// profiles with a bounded retry. It also idles out and comes back in normal use,
+/// right as a connect needs it, so the sessions — another service's — are kept.
 async fn handle_config_service_appeared(
     dbus: &zbus::Connection,
     settings: &Settings,
@@ -144,10 +145,7 @@ async fn handle_config_service_appeared(
 ) {
     info!("OpenVPN3 configuration service appeared, re-initializing");
     crate::dialogs::withdraw_first_run_help_notification();
-    tray.update(|t| {
-        t.sessions.clear();
-        t.configs.clear();
-    });
+    tray.update(|t| t.configs.clear());
     for attempt in 1..=5u32 {
         match init_dbus(dbus, settings, tray).await {
             Ok(_) => {

@@ -14,7 +14,6 @@ use futures::StreamExt;
 use tracing::warn;
 use zbus::message::Type as MessageType;
 
-use super::dedup::NOTIFICATION_IDS;
 use crate::settings::Settings;
 
 /// A notification-daemon signal relevant to the interactive notification that
@@ -144,7 +143,7 @@ fn handle_first_run_action(key: &str, action_tx: &crate::tray::ActionSender) {
 }
 
 /// Payload for an action-button notification: the `Notify` D-Bus call
-/// arguments plus the dedup key recorded in [`NOTIFICATION_IDS`]. Reconnect
+/// arguments plus the dedup key its id is recorded under. Reconnect
 /// and first-run help differ only in these fields, so both route through one
 /// runner.
 struct NotifSpec<'a> {
@@ -192,9 +191,11 @@ async fn run_action_notification(
         spec.expire_timeout,
     )
     .await?;
-    if let Ok(mut map) = NOTIFICATION_IDS.lock() {
-        map.insert(spec.dedup_key, notification_id);
+    // One toast per key: an older one asks the same thing.
+    if let Some(older) = super::dedup::take(&spec.dedup_key) {
+        super::core::close_notification(&conn, older).await;
     }
+    super::dedup::record(&spec.dedup_key, notification_id);
 
     let mut stream = zbus::MessageStream::from(&conn);
     // `terminal_action` distinguishes "we broke because the user picked
@@ -254,7 +255,7 @@ where
 
 /// Build the reconnect notification spec. Pure — split out so the fields are
 /// testable without a D-Bus connection (I6 pure/impure split).
-fn reconnect_spec(config_name: &str) -> NotifSpec<'static> {
+fn reconnect_spec(config_path: &str, config_name: &str) -> NotifSpec<'static> {
     NotifSpec {
         icon: "network-vpn",
         summary: "VPN Disconnected",
@@ -262,8 +263,19 @@ fn reconnect_spec(config_name: &str) -> NotifSpec<'static> {
         actions: &["reconnect", "Reconnect", "dismiss", "Dismiss"],
         urgency: 2,        // critical — unexpected disconnect
         expire_timeout: 0, // never auto-dismiss; user must acknowledge
-        dedup_key: config_name.to_string(),
+        dedup_key: reconnect_key(config_path),
     }
+}
+
+/// Not the config name, which the status toasts use: a "Disconnected" arriving
+/// late would replace this toast with one that has no buttons.
+fn reconnect_key(config_path: &str) -> String {
+    format!("__reconnect__{config_path}")
+}
+
+/// Close the Reconnect/Dismiss toast of a config that is connected again.
+pub fn withdraw_reconnect_notification(config_path: &str) {
+    super::core::withdraw(&reconnect_key(config_path));
 }
 
 /// Build the first-run help notification spec. Pure — see [`reconnect_spec`].
@@ -311,14 +323,15 @@ async fn do_reconnect_notification(
     // Always create a fresh notification — the reconnect notification is a
     // persistent action-button dialog, not a status toast.  Reusing the ID
     // from a previous connection toast fails when the daemon already reaped it.
-    run_action_notification(reconnect_spec(&config_name), |action_key: String| {
+    let spec = reconnect_spec(&config_path, &config_name);
+    run_action_notification(spec, |action_key: String| {
         let close = handle_reconnect_action(&action_key, &config_path, &action_tx);
         Box::pin(std::future::ready(close))
     })
     .await
 }
 
-/// Sentinel key in `NOTIFICATION_IDS` for the first-run help notification.
+/// Dedup key for the first-run help notification.
 const FIRST_RUN_HELP_KEY: &str = "__first_run_help__";
 
 /// Show a one-shot help notification when the OpenVPN3 service is persistently
@@ -432,7 +445,7 @@ mod tests {
 
     #[test]
     fn reconnect_spec_is_critical_and_persistent() {
-        let s = reconnect_spec("acme");
+        let s = reconnect_spec("/c/acme", "acme");
         assert_eq!(s.icon, "network-vpn");
         assert_eq!(s.summary, "VPN Disconnected");
         assert!(
@@ -443,7 +456,7 @@ mod tests {
         assert_eq!(s.actions, &["reconnect", "Reconnect", "dismiss", "Dismiss"]);
         assert_eq!(s.urgency, 2, "unexpected disconnect is critical");
         assert_eq!(s.expire_timeout, 0, "must not auto-dismiss");
-        assert_eq!(s.dedup_key, "acme");
+        assert_ne!(s.dedup_key, "acme", "status toasts replace that one");
     }
 
     #[test]

@@ -68,7 +68,8 @@ pub(super) fn build_unseen_session(path: &str, status: SessionStatus) -> Session
     }
 }
 
-/// Clear this session's credential-retry budget once it connects.
+/// Clear this session's credential-retry budget once it connects, and the offer
+/// to reconnect it.
 ///
 /// Keyed on the config PATH (same scheme as `next_attempt`) — a dup-named
 /// sibling must not share/clear the other's budget. Impure tray + global-lock
@@ -82,9 +83,11 @@ pub(super) fn clear_credential_attempts_on_connect(
         .flatten();
     if let Some(cp) = cp
         && !cp.is_empty()
-        && let Ok(mut attempts) = crate::app::credential_handler::CREDENTIAL_ATTEMPTS.lock()
     {
-        attempts.remove(&cp);
+        crate::dialogs::withdraw_reconnect_notification(&cp);
+        if let Ok(mut attempts) = crate::app::credential_handler::CREDENTIAL_ATTEMPTS.lock() {
+            attempts.remove(&cp);
+        }
     }
 }
 

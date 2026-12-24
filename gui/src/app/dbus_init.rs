@@ -1,6 +1,7 @@
 //! D-Bus initialization — fetch configs/sessions and populate the tray on startup
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use tracing::{debug, error, info, warn};
 
@@ -66,7 +67,7 @@ pub(crate) async fn init_dbus(
     let config_count = configs.len();
     tray.update(move |t| {
         t.configs = configs;
-        t.sessions = sessions;
+        merge_scanned_sessions(&mut t.sessions, sessions);
     });
     info!(
         "Tray updated with {} configs, initial state set",
@@ -223,6 +224,30 @@ async fn scan_initial_sessions(
         connected_paths,
         pending_auth,
     })
+}
+
+/// Add the scanned sessions to the ones already tracked.
+///
+/// This also runs while the app is in use, when the configuration service comes
+/// back. Tracked entries are kept current by signals and may be newer than the
+/// scan, so it only fills in what they lack. Pure (I6).
+fn merge_scanned_sessions(
+    tracked: &mut HashMap<String, SessionInfo>,
+    scanned: HashMap<String, SessionInfo>,
+) {
+    for (path, found) in scanned {
+        match tracked.entry(path) {
+            Entry::Vacant(slot) => {
+                slot.insert(found);
+            }
+            Entry::Occupied(mut slot) if slot.get().config_path.is_empty() => {
+                let session = slot.get_mut();
+                session.config_path = found.config_path;
+                session.config_name = found.config_name;
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
 }
 
 /// One session's cold-start scan result: the tray entry plus whether the
@@ -474,6 +499,58 @@ fn parse_manager_version(version: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(config_path: &str, minor: u32) -> SessionInfo {
+        SessionInfo {
+            session_path: "/s/1".into(),
+            config_path: config_path.into(),
+            config_name: format!("name of {config_path}"),
+            status: SessionStatus::new(2, minor, String::new()),
+            connected_at: None,
+            bytes_in: 0,
+            bytes_out: 0,
+            last_bytes_in: 0,
+            last_bytes_out: 0,
+            idle_started_at: None,
+            idle_since: None,
+            kill_switch_active: false,
+        }
+    }
+
+    fn map(path: &str, s: SessionInfo) -> HashMap<String, SessionInfo> {
+        HashMap::from([(path.to_string(), s)])
+    }
+
+    #[test]
+    fn rescan_does_not_overwrite_a_tracked_session() {
+        // The scan caught a tunnel that was just starting: no profile yet, and
+        // it has connected since.
+        let mut live = session("/c/work", 7);
+        live.kill_switch_active = true;
+        let mut tracked = map("/s/1", live);
+        merge_scanned_sessions(&mut tracked, map("/s/1", session("", 6)));
+        let s = &tracked["/s/1"];
+        assert_eq!(s.config_path, "/c/work");
+        assert!(s.status.is_connected() && s.kill_switch_active);
+    }
+
+    #[test]
+    fn rescan_keeps_a_session_it_missed() {
+        let mut tracked = map("/s/new", session("/c/work", 6));
+        merge_scanned_sessions(&mut tracked, HashMap::new());
+        assert!(tracked.contains_key("/s/new"));
+    }
+
+    #[test]
+    fn rescan_adds_sessions_and_fills_in_profiles() {
+        let mut tracked = map("/s/1", session("", 7));
+        let mut scanned = map("/s/1", session("/c/work", 7));
+        scanned.insert("/s/2".into(), session("/c/home", 7));
+        merge_scanned_sessions(&mut tracked, scanned);
+        assert_eq!(tracked["/s/1"].config_path, "/c/work");
+        assert_eq!(tracked["/s/1"].config_name, "name of /c/work");
+        assert_eq!(tracked["/s/2"].config_path, "/c/home");
+    }
 
     #[test]
     fn manager_version_formats() {

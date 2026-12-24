@@ -24,7 +24,7 @@ pub use notification::{
     show_first_run_help_notification, show_helper_missing_notification, show_info_notification,
     show_killswitch_active_notification, show_killswitch_inactive_notification,
     show_reconnect_notification, withdraw_bypass_notification,
-    withdraw_first_run_help_notification,
+    withdraw_first_run_help_notification, withdraw_reconnect_notification,
 };
 pub use preferences::show_preferences_dialog;
 pub use stats::show_stats_dialog;

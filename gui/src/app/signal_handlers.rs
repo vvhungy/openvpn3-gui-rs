@@ -485,6 +485,10 @@ fn handle_session_destroyed(
         // Reconnect/Dismiss handlers manage their lifecycle from here.
         let may_retry = action == DropAction::Unexpected;
         reconnect_or_prompt(dbus, tray, action_tx, config_path, config_name, may_retry);
+    } else if action == DropAction::PromptOnly
+        && let Some((path, name)) = LAST_LOST.lock().ok().and_then(|last| last.clone())
+    {
+        reconnect_or_prompt(dbus, tray, action_tx, &path, &name, false);
     } else {
         // Deliberate no-op, logged so it isn't silent (H4): either we have no
         // captured identity for this path, or its config_path is empty — the
@@ -506,6 +510,11 @@ fn handle_session_destroyed(
     }
 }
 
+/// `(config_path, config_name)` of the VPN last lost, for a follow-up attempt
+/// that ends before its own profile is known. While the firewall blocks
+/// everything the user must be asked, even then.
+static LAST_LOST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
 /// Follow up on a lost VPN: reconnect by itself if that is enabled and
 /// `may_retry`, otherwise ask with Reconnect/Dismiss. Impure; no test surface.
 pub(super) fn reconnect_or_prompt(
@@ -517,6 +526,9 @@ pub(super) fn reconnect_or_prompt(
     may_retry: bool,
 ) {
     let (path, name) = (config_path.to_string(), config_name.to_string());
+    if let Ok(mut last) = LAST_LOST.lock() {
+        *last = Some((path.clone(), name.clone()));
+    }
     let settings = crate::settings::Settings::new();
     if may_retry && settings.auto_reconnect() {
         // Pass only the resolved delay: the spawned future rebuilds
