@@ -85,14 +85,18 @@ pub(crate) fn apply_bypass_outcome_to_tray(
 /// (cold-start re-apply, preferences toggle, session-connect glue) — D1.
 ///
 /// `context` labels the failure log/notification so the source call site is
-/// identifiable. No-op when `cidrs` is empty: a toggle-OFF (preferences) does
-/// its own remove+clear and must not route through here.
+/// identifiable. An empty `cidrs` clears the helper's routes and stored list:
+/// the helper outlives the session, and the next `AddRules` would otherwise
+/// re-allow networks the user removed while disconnected.
 pub(crate) async fn apply_bypass(
     tray: &ksni::blocking::Handle<VpnTray>,
     cidrs: Vec<String>,
     context: &str,
 ) {
     if cidrs.is_empty() {
+        crate::dbus::killswitch::remove_bypass_routes().await;
+        crate::dbus::killswitch::clear_bypass_cidrs().await;
+        tray.update(|t| t.bypass_state = BypassState::Off);
         return;
     }
     // Gate ApplyBypassRoutes on SetBypassCidrs success — if validation rejects

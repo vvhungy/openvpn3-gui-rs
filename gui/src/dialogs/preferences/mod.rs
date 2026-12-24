@@ -188,7 +188,13 @@ async fn apply_kill_switch_to_sessions(
                 crate::dialogs::show_killswitch_active_notification();
             }
             Ok(false) => {}
-            Err(e) => tracing::warn!("kill-switch mid-session apply failed: {}", e),
+            Err(e) => {
+                tracing::warn!("kill-switch mid-session apply failed: {}", e);
+                crate::dialogs::show_error_notification(
+                    "Kill-Switch Failed",
+                    &format!("Firewall rules could not be applied: {}", e),
+                );
+            }
         }
     }
 }
@@ -239,21 +245,6 @@ fn apply_kill_switch_transition(
     }
 }
 
-/// Push the new bypass CIDR set to the helper for currently-connected sessions
-/// so a Routing-tab change takes effect immediately.
-async fn apply_bypass_live(
-    tray: ksni::blocking::Handle<crate::tray::VpnTray>,
-    enabled: Vec<String>,
-) {
-    if enabled.is_empty() {
-        crate::dbus::killswitch::remove_bypass_routes().await;
-        crate::dbus::killswitch::clear_bypass_cidrs().await;
-        tray.update(|t| t.bypass_state = crate::tray::BypassState::Off);
-    } else {
-        crate::app::bypass_apply::apply_bypass(&tray, enabled, "preferences save").await;
-    }
-}
-
 /// Persist the Routing tab's bypass CIDR list when it changed, and push the
 /// enabled subset to the helper live if any session is connected (cold-start
 /// re-apply in dbus_init covers the no-session case on next connect;
@@ -281,7 +272,10 @@ fn apply_bypass_changes(
             .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
             .unwrap_or(false);
         if any_connected {
-            glib::spawn_future_local(apply_bypass_live(tray.clone(), enabled));
+            let tray = tray.clone();
+            glib::spawn_future_local(async move {
+                crate::app::bypass_apply::apply_bypass(&tray, enabled, "preferences save").await;
+            });
         }
     }
 }
