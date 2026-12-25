@@ -19,12 +19,14 @@ const RFC1918: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16";
 /// Build the nft script that creates the kill-switch table.
 ///
 /// Writes to a String never fails, so the `writeln!` results are discarded.
-/// Caller is expected to validate `interface` and IP literals before calling
+/// `interfaces` are all the tunnels to let traffic through — the table is global,
+/// so a connected tunnel left out is cut off.
+/// Caller is expected to validate the interfaces and IP literals before calling
 /// — this function performs no sanitisation. Bypass CIDRs MUST be canonical
-/// (host bits masked) per `service::canonicalize_cidr` — they are inlined
+/// (host bits masked) per `validation::canonicalize_cidr` — they are inlined
 /// into named-set element lists verbatim.
 pub fn add_rules_script(
-    interface: &str,
+    interfaces: &[&str],
     ipv4_servers: &[&str],
     ipv6_servers: &[&str],
     allow_lan: bool,
@@ -65,7 +67,9 @@ pub fn add_rules_script(
     s.push_str("    chain output {\n");
     s.push_str("        type filter hook output priority 0; policy drop;\n");
     s.push_str("        oifname \"lo\" accept\n");
-    s.push_str("        ct state established,related accept\n");
+    // No `ct state established accept`: it has no interface limit, so a
+    // connection opened before the VPN would carry on in the clear once the
+    // tunnel is gone. The tunnel's own traffic has the server rules below.
 
     // MSS clamping (defence-in-depth per docs/split-tunneling.md). Harmless
     // on tunnel TCP — rt mtu equals the tun MTU; for bypass TCP, it sizes
@@ -102,17 +106,20 @@ pub fn add_rules_script(
     if !bypass_cidrs_v6.is_empty() {
         s.push_str("        ip6 daddr @bypass_set_v6 accept\n");
     }
-    let _ = writeln!(s, "        oifname \"{interface}\" accept");
+    for interface in interfaces {
+        let _ = writeln!(s, "        oifname \"{interface}\" accept");
+    }
 
     s.push_str("    }\n");
     s.push_str("}\n");
     s
 }
 
-/// nft script that removes the kill-switch table. Idempotent at the helper
-/// layer (helper swallows "no such table" errors from `nft`).
+/// nft script that removes the kill-switch table. Succeeds when there is no
+/// table (`add table` is an idempotent ensure-exists), so an error always means
+/// the rules may still be up.
 pub const fn remove_rules_script() -> &'static str {
-    "delete table inet openvpn3_killswitch\n"
+    "add table inet openvpn3_killswitch\ndelete table inet openvpn3_killswitch\n"
 }
 
 /// Drift report: the difference between the *desired* bypass CIDR list (what
@@ -298,11 +305,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remove_script_is_table_delete() {
+    fn remove_script_succeeds_without_a_table() {
+        // Ensure-exists first, so any nft error means the rules are still up.
         assert_eq!(
             remove_rules_script(),
-            "delete table inet openvpn3_killswitch\n"
+            "add table inet openvpn3_killswitch\ndelete table inet openvpn3_killswitch\n"
         );
+    }
+
+    #[test]
+    fn add_script_accepts_every_tunnel_interface() {
+        let s = add_rules_script(&["tun0", "tun1"], &[], &[], false, &[], &[]);
+        assert!(s.contains("oifname \"tun0\" accept"));
+        assert!(s.contains("oifname \"tun1\" accept"));
     }
 
     #[test]
@@ -311,7 +326,7 @@ mod tests {
         // nft transaction — no dependency on a prior remove_rules call, so
         // re-apply has no no-enforcement window. Ensure-exists `add table`
         // precedes the `delete table` so first-apply (no prior table) works.
-        let s = add_rules_script("tun0", &["1.2.3.4"], &[], false, &[], &[]);
+        let s = add_rules_script(&["tun0"], &["1.2.3.4"], &[], false, &[], &[]);
         let add_pos = s.find("add table inet openvpn3_killswitch").unwrap();
         let del_pos = s.find("delete table inet openvpn3_killswitch").unwrap();
         let build_pos = s.find("table inet openvpn3_killswitch {").unwrap();
@@ -321,17 +336,37 @@ mod tests {
 
     #[test]
     fn add_script_includes_base_rules() {
-        let s = add_rules_script("tun0", &[], &[], false, &[], &[]);
+        let s = add_rules_script(&["tun0"], &[], &[], false, &[], &[]);
         assert!(s.contains("table inet openvpn3_killswitch"));
         assert!(s.contains("type filter hook output priority 0; policy drop;"));
         assert!(s.contains("oifname \"lo\" accept"));
-        assert!(s.contains("ct state established,related accept"));
         assert!(s.contains("oifname \"tun0\" accept"));
     }
 
     #[test]
+    fn add_script_grants_nothing_to_already_open_connections() {
+        // Seen on a real device: a download started before the VPN stalled
+        // while it was up, then carried on over Wi-Fi once the tunnel was lost.
+        let s = add_rules_script(
+            &["tun0"],
+            &["1.2.3.4"],
+            &["2001:db8::1"],
+            true,
+            &["10.10.10.0/24"],
+            &["2001:db8:1::/48"],
+        );
+        assert!(!s.contains("ct "), "no accept by connection state: {s}");
+        // Every accept names an interface or a destination.
+        for line in s.lines().filter(|l| l.trim_end().ends_with("accept")) {
+            let named = ["oifname ", "ip daddr ", "ip6 daddr "];
+            let rule = line.trim_start();
+            assert!(named.iter().any(|n| rule.starts_with(n)), "{rule}");
+        }
+    }
+
+    #[test]
     fn add_script_omits_ipv4_section_when_empty() {
-        let s = add_rules_script("tun0", &[], &[], false, &[], &[]);
+        let s = add_rules_script(&["tun0"], &[], &[], false, &[], &[]);
         // No server ipv4 `daddr` AND no bypass set declaration.
         assert!(!s.contains("ip daddr"));
         assert!(!s.contains("bypass_set"));
@@ -339,20 +374,20 @@ mod tests {
 
     #[test]
     fn add_script_includes_ipv4_servers_comma_separated() {
-        let s = add_rules_script("tun0", &["1.2.3.4", "5.6.7.8"], &[], false, &[], &[]);
+        let s = add_rules_script(&["tun0"], &["1.2.3.4", "5.6.7.8"], &[], false, &[], &[]);
         assert!(s.contains("ip daddr { 1.2.3.4, 5.6.7.8 } accept"));
     }
 
     #[test]
     fn add_script_omits_ipv6_section_when_empty() {
-        let s = add_rules_script("tun0", &["1.2.3.4"], &[], false, &[], &[]);
+        let s = add_rules_script(&["tun0"], &["1.2.3.4"], &[], false, &[], &[]);
         assert!(!s.contains("ip6 daddr"));
     }
 
     #[test]
     fn add_script_includes_ipv6_servers() {
         let s = add_rules_script(
-            "tun0",
+            &["tun0"],
             &[],
             &["2001:db8::1", "2001:db8::2"],
             false,
@@ -364,19 +399,19 @@ mod tests {
 
     #[test]
     fn add_script_includes_lan_ranges_when_allowed() {
-        let s = add_rules_script("tun0", &[], &[], true, &[], &[]);
+        let s = add_rules_script(&["tun0"], &[], &[], true, &[], &[]);
         assert!(s.contains("ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept"));
     }
 
     #[test]
     fn add_script_omits_lan_ranges_when_disallowed() {
-        let s = add_rules_script("tun0", &[], &[], false, &[], &[]);
+        let s = add_rules_script(&["tun0"], &[], &[], false, &[], &[]);
         assert!(!s.contains("10.0.0.0/8"));
     }
 
     #[test]
     fn add_script_uses_provided_interface_name() {
-        let s = add_rules_script("vpn-corp", &[], &[], false, &[], &[]);
+        let s = add_rules_script(&["vpn-corp"], &[], &[], false, &[], &[]);
         assert!(s.contains("oifname \"vpn-corp\" accept"));
         assert!(!s.contains("oifname \"tun0\""));
     }
@@ -385,14 +420,14 @@ mod tests {
 
     #[test]
     fn add_script_emits_mss_clamp_unconditionally() {
-        let s = add_rules_script("tun0", &[], &[], false, &[], &[]);
+        let s = add_rules_script(&["tun0"], &[], &[], false, &[], &[]);
         assert!(s.contains("tcp flags syn tcp option maxseg size set rt mtu"));
     }
 
     #[test]
     fn add_script_emits_bypass_set_v4_when_non_empty() {
         let s = add_rules_script(
-            "tun0",
+            &["tun0"],
             &[],
             &[],
             false,
@@ -408,7 +443,7 @@ mod tests {
 
     #[test]
     fn add_script_emits_bypass_set_v6_when_non_empty() {
-        let s = add_rules_script("tun0", &[], &[], false, &[], &["2001:db8::/32"]);
+        let s = add_rules_script(&["tun0"], &[], &[], false, &[], &["2001:db8::/32"]);
         assert!(s.contains("set bypass_set_v6 {"));
         assert!(s.contains("type ipv6_addr"));
         assert!(s.contains("elements = { 2001:db8::/32 }"));
@@ -417,7 +452,14 @@ mod tests {
 
     #[test]
     fn add_script_emits_both_bypass_sets_independently() {
-        let s = add_rules_script("tun0", &[], &[], false, &["10.0.0.0/8"], &["2001:db8::/32"]);
+        let s = add_rules_script(
+            &["tun0"],
+            &[],
+            &[],
+            false,
+            &["10.0.0.0/8"],
+            &["2001:db8::/32"],
+        );
         assert!(s.contains("set bypass_set {"));
         assert!(s.contains("set bypass_set_v6 {"));
         assert!(s.contains("ip daddr @bypass_set accept"));
@@ -427,7 +469,7 @@ mod tests {
     #[test]
     fn add_script_omits_bypass_set_when_only_other_family() {
         // v4-only bypass list must NOT emit the v6 set or v6 accept rule.
-        let s = add_rules_script("tun0", &[], &[], false, &["10.0.0.0/8"], &[]);
+        let s = add_rules_script(&["tun0"], &[], &[], false, &["10.0.0.0/8"], &[]);
         assert!(!s.contains("bypass_set_v6"));
         assert!(!s.contains("ip6 daddr @"));
     }
@@ -438,7 +480,7 @@ mod tests {
         // accept so it isn't shadowed (oifname tun* wouldn't match a
         // bypass packet anyway, but the ordering prevents future-rule
         // surprises like adding policy refinements above the tunnel line).
-        let s = add_rules_script("tun0", &[], &[], false, &["10.0.0.0/8"], &[]);
+        let s = add_rules_script(&["tun0"], &[], &[], false, &["10.0.0.0/8"], &[]);
         let bypass_pos = s.find("ip daddr @bypass_set accept").unwrap();
         let tunnel_pos = s.find("oifname \"tun0\" accept").unwrap();
         assert!(bypass_pos < tunnel_pos);

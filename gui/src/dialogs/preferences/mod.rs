@@ -13,6 +13,7 @@ use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Label, Notebook, Orientation};
 
 use super::layout::make_button_row;
+use crate::app::KillSwitchSync;
 use crate::settings::Settings;
 use crate::tray::ConfigInfo;
 
@@ -85,14 +86,21 @@ fn build_preferences_window(
         {
             let window = window.clone();
             move || {
+                let lan_changed =
+                    settings_clone.kill_switch_allow_lan() != sw.allow_lan_check.is_active();
                 persist_preferences(&settings_clone, &gw, &sw, &tray_for_save);
-                apply_kill_switch_transition(
-                    &sw,
+                let bypass = persist_bypass_changes(&settings_clone, &rw);
+                let firewall = firewall_change(
                     was_killswitch_on,
-                    &tray_for_save,
-                    &dbus_for_save,
+                    sw.enable_killswitch_check.is_active(),
+                    lan_changed || bypass.is_some(),
                 );
-                apply_bypass_changes(&settings_clone, &rw, &tray_for_save);
+                glib::spawn_future_local(apply_live_changes(
+                    dbus_for_save.clone(),
+                    tray_for_save.clone(),
+                    bypass,
+                    firewall,
+                ));
                 window.close();
             }
         },
@@ -125,12 +133,6 @@ fn remember_specific_config(settings: &Settings, gw: &GeneralWidgets) {
         && let Some(id) = gw.config_combo.active_id()
     {
         settings.set_specific_config_path(&id);
-        let name = gw
-            .config_combo
-            .active_text()
-            .map(|t| t.to_string())
-            .unwrap_or_default();
-        settings.set_most_recent_config(&id, &name);
     }
 }
 
@@ -168,127 +170,112 @@ fn persist_preferences(
     });
 }
 
-/// Apply the kill switch to already-connected sessions mid-session when the
-/// user just toggled it on. One `apply` per connected path.
-async fn apply_kill_switch_to_sessions(
+/// What a Preferences save means for the live firewall.
+#[derive(Debug, PartialEq, Eq)]
+enum FirewallChange {
+    TurnOn,
+    TurnOff,
+    /// Still on, but the loaded rules are out of date.
+    Refresh,
+    Keep,
+}
+
+/// Pure (I6). `inputs_changed`: Allow LAN or the bypass list, both of which are
+/// written into the rules when they are loaded.
+fn firewall_change(was_on: bool, now_on: bool, inputs_changed: bool) -> FirewallChange {
+    match (was_on, now_on) {
+        (false, true) => FirewallChange::TurnOn,
+        (true, false) => FirewallChange::TurnOff,
+        (true, true) if inputs_changed => FirewallChange::Refresh,
+        _ => FirewallChange::Keep,
+    }
+}
+
+/// Bring the live routes and firewall in line with the saved preferences.
+///
+/// One ordered future: the helper writes its stored bypass list into the rules
+/// as it loads them, so the list has to arrive first.
+async fn apply_live_changes(
     dbus: zbus::Connection,
-    paths: Vec<String>,
-    allow_lan: bool,
     tray: ksni::blocking::Handle<crate::tray::VpnTray>,
+    bypass: Option<Vec<String>>,
+    firewall: FirewallChange,
 ) {
-    for path in paths {
-        match crate::app::apply_kill_switch(&dbus, &path, allow_lan).await {
-            Ok(true) => {
-                let p = path.clone();
-                tray.update(move |t| {
-                    if let Some(s) = t.sessions.get_mut(&p) {
-                        s.kill_switch_active = true;
-                    }
-                });
-                crate::dialogs::show_killswitch_active_notification();
-            }
-            Ok(false) => {}
-            Err(e) => tracing::warn!("kill-switch mid-session apply failed: {}", e),
-        }
-    }
-}
-
-/// Strip kill-switch rules tray-wide when the user just toggled it off.
-async fn clear_kill_switch_rules(tray: ksni::blocking::Handle<crate::tray::VpnTray>) {
-    crate::dbus::killswitch::remove_rules().await;
-    tray.update(|t| {
-        for s in t.sessions.values_mut() {
-            s.kill_switch_active = false;
-        }
-    });
-    crate::dialogs::show_killswitch_inactive_notification();
-}
-
-/// React to a kill-switch toggle made in the dialog: apply mid-session rules on
-/// enable, clear them on disable. No-op when the setting didn't change.
-fn apply_kill_switch_transition(
-    sw: &SecurityWidgets,
-    was_killswitch_on: bool,
-    tray: &ksni::blocking::Handle<crate::tray::VpnTray>,
-    dbus: &zbus::Connection,
-) {
-    let now_on = !was_killswitch_on && sw.enable_killswitch_check.is_active();
-    let now_off = was_killswitch_on && !sw.enable_killswitch_check.is_active();
-    if now_on {
-        let allow_lan = sw.allow_lan_check.is_active();
-        let dbus = dbus.clone();
-        let paths: Vec<String> = tray
-            .update(|t| {
-                t.sessions
-                    .iter()
-                    .filter(|(_, s)| s.status.is_connected())
-                    .map(|(p, _)| p.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !paths.is_empty() {
-            glib::spawn_future_local(apply_kill_switch_to_sessions(
-                dbus,
-                paths,
-                allow_lan,
-                tray.clone(),
-            ));
-        }
-    } else if now_off {
-        glib::spawn_future_local(clear_kill_switch_rules(tray.clone()));
-    }
-}
-
-/// Push the new bypass CIDR set to the helper for currently-connected sessions
-/// so a Routing-tab change takes effect immediately.
-async fn apply_bypass_live(
-    tray: ksni::blocking::Handle<crate::tray::VpnTray>,
-    enabled: Vec<String>,
-) {
-    if enabled.is_empty() {
-        crate::dbus::killswitch::remove_bypass_routes().await;
-        crate::dbus::killswitch::clear_bypass_cidrs().await;
-        tray.update(|t| t.bypass_state = crate::tray::BypassState::Off);
-    } else {
+    let any_connected = tray
+        .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
+        .unwrap_or(false);
+    if any_connected && let Some(enabled) = bypass {
         crate::app::bypass_apply::apply_bypass(&tray, enabled, "preferences save").await;
     }
+    match firewall {
+        FirewallChange::Keep => return,
+        FirewallChange::TurnOff => return crate::app::release_kill_switch(&tray).await,
+        FirewallChange::TurnOn | FirewallChange::Refresh => {}
+    }
+    match crate::app::sync_kill_switch(&dbus, &tray).await {
+        Ok(KillSwitchSync::Applied(_)) if firewall == FirewallChange::TurnOn => {
+            crate::dialogs::show_killswitch_active_notification();
+        }
+        Ok(KillSwitchSync::HelperMissing) if firewall == FirewallChange::TurnOn => {
+            crate::dialogs::show_helper_missing_notification();
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!("kill-switch: apply from preferences failed: {}", e);
+            crate::dialogs::show_error_notification(
+                "Kill-Switch Failed",
+                &format!("Firewall rules could not be applied: {}", e),
+            );
+        }
+    }
 }
 
-/// Persist the Routing tab's bypass CIDR list when it changed, and push the
-/// enabled subset to the helper live if any session is connected (cold-start
-/// re-apply in dbus_init covers the no-session case on next connect;
-/// independent of kill-switch state per D4).
-fn apply_bypass_changes(
-    settings: &Settings,
-    rw: &RoutingWidgets,
-    tray: &ksni::blocking::Handle<crate::tray::VpnTray>,
-) {
+/// Persist the Routing tab's bypass CIDR list if it changed, returning the
+/// enabled entries then. Disabled entries are GUI-side state and never reach
+/// the helper. With no VPN connected, the next connect pushes the list.
+fn persist_bypass_changes(settings: &Settings, rw: &RoutingWidgets) -> Option<Vec<String>> {
     let new_cidrs = rw.entries.borrow().clone();
     let new_disabled = rw.disabled.borrow().clone();
     let cidrs_changed = new_cidrs != rw.initial;
     let disabled_changed = new_disabled != rw.initial_disabled;
-    if cidrs_changed || disabled_changed {
-        if cidrs_changed {
-            settings.set_bypass_cidrs(&new_cidrs);
-        }
-        if disabled_changed {
-            settings.set_bypass_cidrs_disabled(&new_disabled);
-        }
-        // Helper push uses the enabled-only subset — disabled entries are
-        // GUI-side state and never reach the helper.
-        let enabled = crate::settings::enabled_cidrs(&new_cidrs, &new_disabled);
-        let any_connected = tray
-            .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
-            .unwrap_or(false);
-        if any_connected {
-            glib::spawn_future_local(apply_bypass_live(tray.clone(), enabled));
-        }
+    if cidrs_changed {
+        settings.set_bypass_cidrs(&new_cidrs);
     }
+    if disabled_changed {
+        settings.set_bypass_cidrs_disabled(&new_disabled);
+    }
+    (cidrs_changed || disabled_changed)
+        .then(|| crate::settings::enabled_cidrs(&new_cidrs, &new_disabled))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_startup_action;
+    use super::{FirewallChange, firewall_change, resolve_startup_action};
+
+    #[test]
+    fn toggling_the_kill_switch_wins_over_other_changes() {
+        for inputs_changed in [true, false] {
+            assert_eq!(
+                firewall_change(false, true, inputs_changed),
+                FirewallChange::TurnOn
+            );
+            assert_eq!(
+                firewall_change(true, false, inputs_changed),
+                FirewallChange::TurnOff
+            );
+        }
+    }
+
+    #[test]
+    fn changed_inputs_reload_active_rules() {
+        assert_eq!(firewall_change(true, true, true), FirewallChange::Refresh);
+        assert_eq!(firewall_change(true, true, false), FirewallChange::Keep);
+    }
+
+    #[test]
+    fn nothing_to_do_while_the_kill_switch_stays_off() {
+        assert_eq!(firewall_change(false, false, true), FirewallChange::Keep);
+    }
 
     #[test]
     fn specific_radio_yields_connect_specific() {

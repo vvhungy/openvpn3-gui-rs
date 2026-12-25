@@ -25,12 +25,14 @@ Two-layer system for protecting user traffic when a VPN tunnel drops:
 
 A system D-Bus service running as root, activated on first call.
 
-- **`service.rs`** — D-Bus interface with `AddRules` and `RemoveRules`
-  methods. Validates all inputs before generating nft rules.
+- **`service.rs`** — D-Bus interface with `ApplyRules` and `RemoveRules`
+  methods (plus `AddRules`, the single-tunnel form older GUIs call).
+  Validates all inputs before generating nft rules.
 - **`nft.rs`** — Pure nft rule generator. Produces nft scripts for a
   dedicated `inet openvpn3_killswitch` table.
 - **`watcher.rs`** — Monitors the GUI's D-Bus bus name. Auto-removes rules
-  if the GUI disappears (crash, force-kill).
+  and bypass routes if the GUI disappears (quit, crash, force-kill), whichever
+  of the two is active.
 
 ### GUI proxy (`gui/src/dbus/killswitch.rs`)
 
@@ -39,7 +41,9 @@ connection via `OnceCell` (ephemeral connections would trigger the helper's
 name-watcher cleanup).
 
 Graceful degradation: if the helper is not installed, proxy calls log a
-single `warn!` and return `Ok(())` — no user-facing error.
+single `warn!` and report "not installed" — a one-time notification on connect,
+no error. If the helper is installed but the rules can't be applied, `add_rules`
+returns an error and the GUI shows "Kill-Switch Failed", never "Active".
 
 ## Firewall rules
 
@@ -47,10 +51,15 @@ A dedicated `inet` table — `openvpn3_killswitch` — holds all rules. This
 isolates them from ufw/firewalld and means cleanup is a single
 `nft delete table` command.
 
-**`AddRules(interface, vpn_server_ips, allow_lan)` emits:**
+**`ApplyRules(interfaces, vpn_server_ips, allow_lan)` emits:**
+
+The table is global and drops whatever it doesn't list, so the GUI always passes
+every connected VPN (`sync_kill_switch`), not just the one that changed. With a
+helper older than 0.4.8 it falls back to `AddRules`, which protects one at a
+time.
 
 The script is an **atomic replace**: nft applies a whole `-f` input as one
-transaction, so `AddRules` prepends an ensure-exists + teardown of any prior
+transaction, so the script prepends an ensure-exists + teardown of any prior
 table before rebuilding. This eliminates the no-enforcement window a separate
 remove-then-add pair would leave on every re-apply (reconnect, mid-session
 toggle, auto-reconnect). On first apply the teardown is a no-op.
@@ -62,11 +71,10 @@ table inet openvpn3_killswitch {
     chain output {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept
-        ct state established,related accept
         ip  daddr { <ipv4 server ips> } accept
         ip6 daddr { <ipv6 server ips> } accept    # only if list non-empty
         ip  daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept    # if allow-lan
-        oifname "<interface>" accept
+        oifname "<interface>" accept              # one line per tunnel
     }
 }
 ```
@@ -74,26 +82,34 @@ table inet openvpn3_killswitch {
 **`RemoveRules()` emits:**
 
 ```nft
+add table inet openvpn3_killswitch
 delete table inet openvpn3_killswitch
 ```
 
-(idempotent — helper swallows "no such table" errors)
+(idempotent — the first line makes the delete succeed without a table, so any
+error is real. It is reported, and the GUI warns that traffic may stay blocked)
 
 ### Why each base rule
 
 | Rule | Reason |
 |------|--------|
 | `oifname lo accept` | Local resolver stubs, dbus, X11 — break without this |
-| `ct state established,related accept` | Keeps the existing tunnel flow alive across rule apply; otherwise we kill the connection we're protecting |
-| `ip daddr { server_ips }` | Lets reconnect attempts reach the gateway after a drop |
+| `ip daddr { server_ips }` | Carries the tunnel itself, and lets reconnect attempts reach the gateway after a drop |
 | `oifname "<interface>"` | The actual tunneled traffic |
+
+There is deliberately no `ct state established,related accept`. It applies to any
+interface, so a connection opened before the VPN, which stalls while the tunnel is
+up, carried on over the physical network once the tunnel was lost. The cost is that
+replies to connections coming in from outside the LAN are blocked too, and those
+from the LAN with "Allow LAN" off. "Allow LAN" covers the private IPv4 ranges only,
+so replies over IPv6 are blocked either way.
 
 ## Settings
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `enable-kill-switch` | bool | `false` | Master toggle. When true, firewall rules are applied on connect. |
-| `kill-switch-allow-lan` | bool | `true` | Allow RFC1918 LAN traffic through the firewall. |
+| `kill-switch-allow-lan` | bool | `true` | Allow RFC1918 (IPv4) LAN traffic through the firewall. |
 | `kill-switch-block-during-pause` | bool | `false` | Keep rules applied during Pause. `false` = remove on pause, re-apply on resume. |
 | `warn-on-unexpected-disconnect` | bool | `true` | Show persistent notification on unexpected tunnel drop. |
 
@@ -120,8 +136,16 @@ Security
 When `enable-kill-switch=true` and a session transitions to `ConnConnected`:
 
 1. Query `Session.device_name` and `Session.connected_to` via D-Bus.
-2. Call `killswitch::add_rules(device_name, [server_ip], allow_lan)`.
+2. Do so for every connected session, then call
+   `killswitch::add_rules(device_names, server_ips, allow_lan)`.
 3. Helper has replace semantics — re-firing on Reconnect is safe.
+
+The rules are therefore loaded *after* the VPN is up, because they need the
+tunnel's interface and server address. Bypass routes go first, since loading the
+rules writes the bypass list into them. Until then traffic is not blocked: the
+kill-switch guards against losing a VPN, not against going online without one.
+Reconnecting after a drop has no such gap, as the old rules stand until the new
+ones replace them in one step.
 
 ### On expected disconnect (user clicks Disconnect)
 
@@ -132,10 +156,26 @@ When `enable-kill-switch=true` and a session transitions to `ConnConnected`:
 ### On unexpected drop
 
 1. Rules stay applied — internet blocked.
-2. Persistent critical notification fires with Reconnect and Dismiss actions.
+2. Persistent critical notification fires with Reconnect and Dismiss actions,
+   whatever `warn-on-unexpected-disconnect` says. GNOME shows one banner at a time
+   and keeps a critical one until it is closed, so the "Active" and split-tunnel
+   toasts are withdrawn first, and connection errors are not critical meanwhile.
+   In the notification list its buttons are folded away, so a click on the
+   notification itself opens a window (`dialogs/drop.rs`) with the same choice.
+   Closing that window decides nothing.
 3. **Reconnect** — new tunnel establishes, `add_rules` re-fires on connect,
    helper replaces existing rules.
-4. **Dismiss** — calls `killswitch::remove_rules()`, internet restored.
+4. **Dismiss** — releases the rules, internet restored. Decided from the sessions
+   up at that moment (`dismiss_drop`): if another protected tunnel is connected,
+   the rules are rebound to it instead.
+5. The tray menu shows "Kill-switch: Blocking all traffic" with **Unblock
+   Internet**, which does the same as Dismiss, for as long as the rules are up and
+   no VPN is connected. A notification can be closed or dropped by the desktop.
+
+Until then nothing but turning the kill-switch off or quitting lifts the block.
+Closing the sign-in window of a reconnect only ends that attempt, and asks again
+with Reconnect/Dismiss. So does a reconnect that fails to start. The OpenVPN3
+sessions service exits by itself after a few idle minutes; that changes nothing.
 
 ### On pause
 
@@ -161,6 +201,8 @@ Flipping the kill-switch checkbox in Preferences takes immediate effect:
 
 - **ON** → rules applied for all currently-connected sessions.
 - **OFF** → rules removed immediately.
+- **Allow LAN or the bypass list changed while ON** → rules reloaded. Bypass
+  routes and list go first, since loading the rules writes that list into them.
 
 ### Cold start
 
@@ -182,8 +224,8 @@ firewall enforcement.
 | Mode | Symptom | Detection |
 |------|---------|-----------|
 | `openvpn3-service` crashed | `SessDestroyed` signal, no prior `StatusChange` | `SessDestroyed` handler |
-| Backend process killed (OOM, signal) | `StatusChange` → `ProcStopped`/`ProcKilled` then `SessDestroyed` | `status_handler/mod.rs` error path → `disconnect_with_message()` |
-| D-Bus service restart | Name owner changed on bus, all sessions destroyed | `watch_service_restart()` in `app/service_watcher.rs` |
+| Backend process killed (OOM, signal) | `StatusChange` → `ProcStopped`/`ProcKilled` then `SessDestroyed` | `status_handler/handlers.rs` error path → `disconnect_failed_session()` |
+| Sessions service gone | Name owner lost on bus, all sessions with it (or none: idle exit) | `watch_service_restart()` in `app/service_watcher.rs` |
 | Network interface removed | `StatusChange` → `ConnDisconnected` with error message | `status_handler/mod.rs` disconnected path |
 | User clicks Disconnect | `SessDestroyed` after explicit `Disconnect()` D-Bus call | `USER_DISCONNECTED` flag |
 
@@ -196,15 +238,24 @@ The `USER_DISCONNECTED` global `HashSet<String>` in `session_ops.rs`
 classifies disconnects:
 
 **Set (user-initiated) before:**
-- Tray "Disconnect" click → `actions.rs`
-- Tray "Reconnect" click → `actions.rs`
-- `disconnect_with_message()` (auth failure, connection error) → `session_ops.rs`
-- Auth-retry session cleanup → `status_handler/mod.rs`
+- Tray "Disconnect" click → `disconnect_by_user()` in `session_ops.rs`
+
+Two other markers cover sessions the app itself ends:
+- `AUTH_RETRY_SESSIONS` — replaced by a new tunnel (wrong password, or the tray's
+  Reconnect); the firewall is left alone.
+- `FAILED_SESSIONS` — the backend reported an error (connection failed, process
+  killed/stopped, config error, too many auth failures), or the user closed the
+  sign-in window (`cancel_sign_in()`). Never treated as a user disconnect.
 
 **Consumed (checked + removed) in:**
-- `SessDestroyed` handler → `signal_handlers.rs`
+- `SessDestroyed` handler → `signal_handlers.rs` (`classify_drop`)
 
-**If not in the set at `SessDestroyed` time → unexpected drop.**
+| At `SessDestroyed` | Firewall | Follow-up |
+|--------------------|----------|-----------|
+| User disconnect | Released (or rebound to another protected session) | — |
+| No marker, or failure of a tunnel that had been up | Kept | Auto-reconnect or Reconnect/Dismiss prompt |
+| Failure before connecting, rules from an earlier drop still up | Kept | Reconnect/Dismiss prompt, no auto-reconnect |
+| Failure before connecting, no rules up | Nothing to keep | Error notification only |
 
 ## Packaging
 
@@ -212,7 +263,7 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
 
 - DEB + RPM packaging metadata.
 - D-Bus system bus service file for activation.
-- Access policy: users in `netdev` or `sudo` group may invoke the helper.
+- Access policy: users in the `netdev`, `sudo` or `wheel` group may invoke the helper.
   No polkit — uses D-Bus system policy instead (trusted-group model).
 - GUI package `Recommends:` the helper — installs together but not required.
 
@@ -222,9 +273,9 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
   the user is locked out of the internet. Mitigation: the helper watches
   the GUI's D-Bus name and auto-removes rules if the name disappears.
 - **Race condition on reconnect:** Old tunnel down, new tunnel not yet up.
-  Rules from old tunnel may block the new connection attempt. Mitigation:
-  the helper allows traffic to all VPN server IPs from the config, not
-  just the currently connected one.
+  Rules from old tunnel may block the new connection attempt. Partial
+  mitigation: the address of the server that was connected stays allowed. Other
+  servers in the profile are not.
 - **Split-tunnel coexistence (implemented):** kill-switch and split-tunnel
   share the `inet openvpn3_killswitch` table. The helper installs
   `bypass_set` / `bypass_set_v6` nft sets accepted before the catch-all
@@ -236,7 +287,7 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
 
 **Trusted-group over polkit:** polkit requires interactive authentication
 (prompts for password), which doesn't work for a background tray app.
-D-Bus system bus policy grants access to `netdev`/`sudo` group members
+D-Bus system bus policy grants access to `netdev`/`sudo`/`wheel` group members
 without interactive auth — same security model as NetworkManager.
 
 **LAN access (configurable):** GSettings `kill-switch-allow-lan` (default
@@ -248,10 +299,11 @@ still receive metadata.
 For IPv4-only tunnels, `policy drop` on the `inet` output chain naturally
 catches IPv6 leaks. No blanket "drop all IPv6" rule needed.
 
-**DNS during reconnect window:** helper takes pre-resolved IPs. The GUI
-resolves the config's `<remote>` hostname before calling `AddRules`.
-Resolution happens *before* rules are applied, so no DNS allowance is
-needed in the ruleset.
+**DNS during reconnect window:** the rules hold only the addresses of the
+connected servers, and make no exception for DNS, which would leak lookups. A
+profile that names its server by hostname can therefore reconnect only if the
+name still resolves: from cache, or through a LAN resolver with "Allow LAN" on.
+Otherwise the reconnect fails and the user has to Dismiss first.
 
 ## Distro constraints
 

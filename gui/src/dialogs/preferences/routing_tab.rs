@@ -248,11 +248,8 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
                         }
                         // If user was editing the deleted row, reset to
                         // "adding fresh" mode.
-                        if let Some(editing_idx) = *editing.borrow()
-                            && editing_idx == idx
-                        {
+                        if stop_editing_deleted_row(&editing, idx) {
                             entry.set_text("");
-                            editing.replace(None);
                             add_btn.set_label("Add");
                             cancel_edit_btn.set_visible(false);
                             validation_label.set_visible(false);
@@ -369,6 +366,7 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
         let entry = entry.clone();
         let entries = entries.clone();
         let editing = editing.clone();
+        let disabled = disabled.clone();
         let add_btn_for_click = add_btn.clone();
         let cancel_edit_btn = cancel_edit_btn.clone();
         let validation_label = validation_label.clone();
@@ -395,12 +393,19 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
             let entry = entry.clone();
             let entries = entries.clone();
             let editing = editing.clone();
+            let disabled = disabled.clone();
             let cancel_edit_btn = cancel_edit_btn.clone();
             let validation_label = validation_label.clone();
             let render_slot = render_slot.clone();
             glib::spawn_future_local(async move {
                 match crate::dbus::killswitch::validate_bypass_cidrs(prospective).await {
                     Ok(canonical) => {
+                        if let Some(i) = editing_idx
+                            && let (Some(old), Some(new)) =
+                                (entries.borrow().get(i), canonical.get(i))
+                        {
+                            rename_disabled(&mut disabled.borrow_mut(), old, new);
+                        }
                         *entries.borrow_mut() = canonical;
                         entry.set_text("");
                         editing.replace(None);
@@ -452,8 +457,36 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
     (routing, widgets)
 }
 
+/// Follow the deletion of row `idx`: leave edit mode if it was the row being
+/// edited, or keep pointing at the same entry if it moved up. Returns whether
+/// edit mode ended.
+fn stop_editing_deleted_row(editing: &RefCell<Option<usize>>, idx: usize) -> bool {
+    // Copy the value out first: a borrow taken in an `if let` condition lives
+    // through the body, where `replace` would panic.
+    let current = *editing.borrow();
+    match current {
+        Some(edited) if edited == idx => {
+            editing.replace(None);
+            true
+        }
+        Some(edited) if edited > idx => {
+            editing.replace(Some(edited - 1));
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Keep an edited entry disabled if it was: the disabled list is keyed by CIDR
+/// text, so a changed CIDR would otherwise come back enabled.
+fn rename_disabled(disabled: &mut [String], old: &str, new: &str) {
+    for entry in disabled.iter_mut().filter(|entry| *entry == old) {
+        *entry = new.to_string();
+    }
+}
+
 /// Cheap in-process syntax check for the entry field. Mirrors the
-/// *parse* portion of `helper/src/service.rs::canonicalize_cidr` —
+/// *parse* portion of `helper/src/validation.rs::canonicalize_cidr` —
 /// rejects unparseable inputs, prefix-zero, and out-of-range prefixes.
 /// Does NOT replicate semantic rejections (loopback / multicast / etc.)
 /// — those run helper-side on Add/Update click via `ValidateBypassCidrs`.
@@ -497,6 +530,36 @@ fn check_syntax(input: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_the_edited_row_leaves_edit_mode() {
+        // Used to panic with BorrowMutError inside a GTK callback → abort.
+        let editing = RefCell::new(Some(1));
+        assert!(stop_editing_deleted_row(&editing, 1));
+        assert_eq!(*editing.borrow(), None);
+    }
+
+    #[test]
+    fn deleting_a_row_below_keeps_the_edited_row() {
+        let editing = RefCell::new(Some(1));
+        assert!(!stop_editing_deleted_row(&editing, 2));
+        assert_eq!(*editing.borrow(), Some(1));
+    }
+
+    #[test]
+    fn deleting_a_row_above_follows_the_edited_row() {
+        // [A, B, C], editing B, delete A: Update must still replace B, not C.
+        let editing = RefCell::new(Some(1));
+        assert!(!stop_editing_deleted_row(&editing, 0));
+        assert_eq!(*editing.borrow(), Some(0));
+    }
+
+    #[test]
+    fn edited_entry_stays_disabled() {
+        let mut disabled = vec!["10.0.0.0/8".to_string(), "9.9.9.9/32".to_string()];
+        rename_disabled(&mut disabled, "10.0.0.0/8", "10.0.0.0/9");
+        assert_eq!(disabled, ["10.0.0.0/9", "9.9.9.9/32"]);
+    }
 
     #[test]
     fn syntax_accepts_ipv4() {

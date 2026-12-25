@@ -16,12 +16,10 @@ async fn send_bypass_state(
     urgency: u8,
     expire_timeout: i32,
 ) -> anyhow::Result<u32> {
-    let conn = zbus::Connection::session().await?;
     // Shared state-toast sender: replaces the prior bypass toast via
     // BYPASS_STATE_KEY, and on a stale (reaped) replaces_id retries once as a
     // fresh toast rather than dropping the state change (S47-T3).
     super::core::send_state_notification(
-        &conn,
         BYPASS_STATE_KEY,
         "network-vpn",
         summary,
@@ -105,6 +103,13 @@ pub fn show_bypass_failed_notification() {
     });
 }
 
+/// Close the split-tunneling toast. For when split tunneling goes off: the
+/// failure and drift toasts are persistent and would describe a state that is
+/// gone.
+pub fn withdraw_bypass_notification() {
+    super::core::withdraw(BYPASS_STATE_KEY);
+}
+
 /// Fired when drift detection (S38 T2) finds the live nft sets have come back
 /// into sync with the desired list — the external actor that removed CIDRs has
 /// been undone (reconnect, manual `nft add element`, firewall-manager reload).
@@ -113,6 +118,8 @@ pub fn show_bypass_failed_notification() {
 /// than leaving a stale "missing" warning on screen after recovery.
 pub fn show_bypass_recovered_notification() {
     if !Settings::new().show_notifications() {
+        // The warning may predate the setting; don't leave it standing.
+        withdraw_bypass_notification();
         return;
     }
     glib::spawn_future_local(async move {

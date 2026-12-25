@@ -51,12 +51,13 @@ pub(super) fn classify_error(status: &SessionStatus) -> ErrorAction {
 /// `SessCreated`. Extracted so the field list (and its zeroed baselines) lives
 /// in one tested place rather than an inline literal in the signal loop.
 pub(super) fn build_unseen_session(path: &str, status: SessionStatus) -> SessionInfo {
+    let connected_at = status.is_connected().then(std::time::Instant::now);
     SessionInfo {
         session_path: path.to_string(),
         config_path: String::new(),
         config_name: crate::tray::FALLBACK_NAME.to_string(),
         status,
-        connected_at: None,
+        connected_at,
         bytes_in: 0,
         bytes_out: 0,
         last_bytes_in: 0,
@@ -67,7 +68,8 @@ pub(super) fn build_unseen_session(path: &str, status: SessionStatus) -> Session
     }
 }
 
-/// Clear this session's credential-retry budget once it connects.
+/// Clear this session's credential-retry budget once it connects, and the offer
+/// to reconnect it.
 ///
 /// Keyed on the config PATH (same scheme as `next_attempt`) — a dup-named
 /// sibling must not share/clear the other's budget. Impure tray + global-lock
@@ -81,9 +83,11 @@ pub(super) fn clear_credential_attempts_on_connect(
         .flatten();
     if let Some(cp) = cp
         && !cp.is_empty()
-        && let Ok(mut attempts) = crate::app::credential_handler::CREDENTIAL_ATTEMPTS.lock()
     {
-        attempts.remove(&cp);
+        crate::dialogs::close_drop_prompts(&cp);
+        if let Ok(mut attempts) = crate::app::credential_handler::CREDENTIAL_ATTEMPTS.lock() {
+            attempts.remove(&cp);
+        }
     }
 }
 
@@ -269,6 +273,7 @@ pub(super) fn record_auth_attempt(config_path: &str) -> u32 {
 pub(super) fn handle_auth_failed(
     conn: &zbus::Connection,
     tray_for_status: &ksni::blocking::Handle<VpnTray>,
+    action_tx: &crate::tray::ActionSender,
     path: &str,
 ) {
     let session_path = path.to_string();
@@ -285,7 +290,7 @@ pub(super) fn handle_auth_failed(
             attempt,
             crate::app::credential_handler::MAX_CREDENTIAL_ATTEMPTS
         );
-        crate::dialogs::show_error_notification(
+        crate::dialogs::show_connection_error_notification(
             &format!("{}: Authentication Failed", config_name),
             &format!("Wrong credentials for '{}'. Retrying...", config_name),
         );
@@ -309,6 +314,7 @@ pub(super) fn handle_auth_failed(
         let settings = crate::settings::Settings::new();
         let sp_for_disconnect = session_path;
         let dbus_for_disconnect = dbus_conn.clone();
+        let action_tx = action_tx.clone();
         glib::spawn_future_local(async move {
             // Disconnect the failed session on D-Bus to prevent orphan
             // sessions from accumulating.
@@ -330,6 +336,15 @@ pub(super) fn handle_auth_failed(
             .await
             {
                 tracing::error!("Auto-reconnect after auth failure failed: {}", e);
+                // The old session's firewall was kept for a replacement that
+                // isn't coming; without this the user has no way out.
+                let blocked = crate::tray::is_blocking(&tray_for_retry);
+                crate::dialogs::show_reconnect_notification(
+                    config_path,
+                    config_name,
+                    blocked,
+                    action_tx,
+                );
             }
         });
     } else {
@@ -340,45 +355,55 @@ pub(super) fn handle_auth_failed(
         // Reset this config's retry budget so the user can reconnect within
         // the 5-min window (otherwise the path-keyed counter stays at/near MAX
         // and the next wrong password instantly disconnects again).
-        // disconnect_with_message no longer clears the counter (it doesn't
-        // receive the path); clear it here instead.
         if let Ok(mut attempts) = crate::app::credential_handler::CREDENTIAL_ATTEMPTS.lock() {
             attempts.remove(&config_path);
         }
-        glib::spawn_future_local(async move {
-            crate::app::session_ops::disconnect_with_message(
-                &dbus_conn,
-                &session_path,
-                "Authentication Failed",
-                &format!(
-                    "Too many failed attempts for '{}'. Session disconnected.",
-                    config_name
-                ),
-            )
-            .await;
-        });
+        // Never "was connected": auto-reconnecting with credentials the server
+        // just refused would only prompt again.
+        disconnect_failed_session(
+            &dbus_conn,
+            &session_path,
+            false,
+            "Authentication Failed",
+            format!(
+                "Too many failed attempts for '{}'. Session disconnected.",
+                config_name
+            ),
+        );
     }
 }
 
-/// Disconnect `path` asynchronously and surface `title`/`body` to the user.
+/// Disconnect a session the backend reported as failed and surface
+/// `title`/`body` to the user.
 ///
-/// Owns the clone-and-spawn pattern shared by the failure/error handlers below:
-/// every session-level disconnect-with-notification now routes through one
-/// place, so a future fix (e.g. clearing kill-switch state on failure) lands
-/// once instead of drifting between two copies.
-pub(super) fn disconnect_with_notification(
+/// Every failure/error disconnect goes through here so it is marked as a
+/// failure, not as user-initiated — SessDestroyed then keeps the kill-switch
+/// up instead of releasing it.
+fn disconnect_failed_session(
     conn: &zbus::Connection,
     path: &str,
+    was_connected: bool,
     title: &str,
     body: String,
 ) {
+    crate::app::session_ops::record_session_failure(path, was_connected);
     let session_path = path.to_string();
     let dbus_conn = conn.clone();
     let title = title.to_string();
     glib::spawn_future_local(async move {
-        crate::app::session_ops::disconnect_with_message(&dbus_conn, &session_path, &title, &body)
+        crate::app::session_ops::disconnect_and_notify(&dbus_conn, &session_path, &title, &body)
             .await;
     });
+}
+
+/// Whether this session's tunnel was ever up.
+fn had_connected(tray: &ksni::blocking::Handle<VpnTray>, path: &str) -> bool {
+    tray.update(|t| {
+        t.sessions
+            .get(path)
+            .is_some_and(|s| s.connected_at.is_some() || s.kill_switch_active)
+    })
+    .unwrap_or(false)
 }
 
 /// Connection failure on `path`: disconnect the session with a user-facing message.
@@ -389,9 +414,10 @@ pub(super) fn handle_conn_failed(
 ) {
     warn!("Connection failed for session {}", path);
     let config_name = crate::tray::session_config_name(tray_for_status, path);
-    disconnect_with_notification(
+    disconnect_failed_session(
         conn,
         path,
+        had_connected(tray_for_status, path),
         "Connection Failed",
         format!("Connection failed for '{}'. Please try again.", config_name),
     );
@@ -417,7 +443,13 @@ pub(super) fn handle_session_error(
     } else {
         format!("VPN error for '{}': {}", config_name, message)
     };
-    disconnect_with_notification(conn, path, "VPN Error", body);
+    disconnect_failed_session(
+        conn,
+        path,
+        had_connected(tray_for_status, path),
+        "VPN Error",
+        body,
+    );
 }
 
 #[cfg(test)]
@@ -488,8 +520,7 @@ mod tests {
     #[test]
     fn build_unseen_session_has_zeroed_baselines_and_fallback_name() {
         // A path the tray has not yet seen gets a fallback entry with zeroed
-        // byte/idle baselines (so the first stats poll computes a real delta)
-        // and no connected_at timestamp.
+        // byte/idle baselines (so the first stats poll computes a real delta).
         let s = build_unseen_session("/x/y", connected());
         assert_eq!(s.session_path, "/x/y");
         assert_eq!(s.config_name, crate::tray::FALLBACK_NAME.to_string());
@@ -498,8 +529,23 @@ mod tests {
         assert_eq!(s.bytes_out, 0);
         assert_eq!(s.last_bytes_in, 0);
         assert_eq!(s.last_bytes_out, 0);
-        assert!(s.connected_at.is_none());
         assert!(s.idle_since.is_none());
         assert!(s.status.is_connected());
+    }
+
+    #[test]
+    fn unseen_session_is_stamped_only_if_already_connected() {
+        // No further Connected signal follows, so this is the only chance.
+        assert!(
+            build_unseen_session("/x/y", connected())
+                .connected_at
+                .is_some()
+        );
+        let connecting = status_of(StatusMajor::Connection, StatusMinor::ConnConnecting);
+        assert!(
+            build_unseen_session("/x/y", connecting)
+                .connected_at
+                .is_none()
+        );
     }
 }

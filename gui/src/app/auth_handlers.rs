@@ -5,9 +5,13 @@
 //! Challenge/OTP is now handled by the credentials dialog (always shows 3
 //! fields) rather than a separate single-field dialog.
 //!
-//! The only pure surface is [`classify_auth_uri`], which gates the
-//! server-controlled browser-auth URI before it reaches the default handler;
-//! the dispatch fns themselves are async with no branching logic to unit test.
+//! The pure surface is the browser sign-in address: [`classify_auth_uri`] gates
+//! it before it reaches the default handler, [`is_new_auth_request`] opens it
+//! once, and [`loggable_message`] keeps it out of the log. The dispatch fns
+//! themselves are async with no branching logic to unit test.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
@@ -92,6 +96,10 @@ fn handle_credentials_required(
     });
 }
 
+/// Repeats of a sign-in request within this time are the same request. OpenVPN3
+/// delivers each signal twice, milliseconds apart; a user retrying takes longer.
+const AUTH_URL_REPEAT_WINDOW: Duration = Duration::from_secs(5);
+
 /// Outcome of validating the server-supplied browser-authentication URI.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AuthUriVerdict {
@@ -123,9 +131,49 @@ pub(super) fn classify_auth_uri(message: &str) -> AuthUriVerdict {
     }
 }
 
+/// A handled sign-in request: session path, address, and when it arrived.
+type AuthUrlRequest = (String, String, Instant);
+
+/// Sign-in requests handled within [`AUTH_URL_REPEAT_WINDOW`].
+static RECENT_AUTH_URLS: Mutex<Vec<AuthUrlRequest>> = Mutex::new(Vec::new());
+
+/// Whether this sign-in request still has to be handled; records it if so.
+/// Pure over the injected list (I6).
+fn is_new_auth_request(
+    recent: &mut Vec<AuthUrlRequest>,
+    path: &str,
+    url: &str,
+    now: Instant,
+) -> bool {
+    recent.retain(|(_, _, at)| now.duration_since(*at) < AUTH_URL_REPEAT_WINDOW);
+    if recent.iter().any(|(p, u, _)| p == path && u == url) {
+        return false;
+    }
+    recent.push((path.to_string(), url.to_string(), now));
+    true
+}
+
+/// The part of a status message that may be logged. A sign-in address usually
+/// carries a one-time token that lets its holder complete the sign-in.
+pub(super) fn loggable_message<'a>(status: &SessionStatus, message: &'a str) -> &'a str {
+    if status.needs_url_auth() {
+        "(sign-in address hidden)"
+    } else {
+        message
+    }
+}
+
 fn handle_url_auth_required(tray: &ksni::blocking::Handle<VpnTray>, path: &str, message: &str) {
-    info!("Session requires browser authentication");
     let url = message.trim().to_string();
+    // Poison-tolerant: opening the page twice beats not opening it.
+    let is_new = RECENT_AUTH_URLS
+        .lock()
+        .map(|mut recent| is_new_auth_request(&mut recent, path, &url, Instant::now()))
+        .unwrap_or(true);
+    if !is_new {
+        return;
+    }
+    info!("Session requires browser authentication");
     let (config_name, _config_path) = crate::tray::session_config_identity(tray, path);
     let verdict = classify_auth_uri(&url);
     let notif_body = match verdict {
@@ -149,11 +197,11 @@ fn handle_url_auth_required(tray: &ksni::blocking::Handle<VpnTray>, path: &str, 
                 warn!("Failed to open auth URL in browser: {}", e);
             }
         }
-        // `escape_debug` keeps a newline-bearing server string from forging log lines.
+        // Not logged in full: it may still carry a token. The toast shows it.
         AuthUriVerdict::Blocked => warn!(
-            "Refusing to launch non-http(s) auth URI for {}: {}",
+            "Refusing to launch non-http(s) auth URI for {} (scheme: {:?})",
             path,
-            url.escape_debug()
+            glib::Uri::peek_scheme(&url)
         ),
         AuthUriVerdict::Empty => {}
     }
@@ -161,7 +209,59 @@ fn handle_url_auth_required(tray: &ksni::blocking::Handle<VpnTray>, path: &str, 
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthUriVerdict, classify_auth_uri};
+    use super::{
+        AUTH_URL_REPEAT_WINDOW, AuthUriVerdict, classify_auth_uri, is_new_auth_request,
+        loggable_message,
+    };
+    use crate::dbus::types::SessionStatus;
+    use std::time::{Duration, Instant};
+
+    const URL: &str = "https://vpn.example.com/auth?token=abc";
+
+    #[test]
+    fn duplicate_delivery_opens_the_browser_once() {
+        // Every StatusChange arrives twice; auth ones skip the general dedup.
+        let mut recent = Vec::new();
+        let t0 = Instant::now();
+        assert!(is_new_auth_request(&mut recent, "/s/a", URL, t0));
+        let dup = t0 + Duration::from_millis(5);
+        assert!(!is_new_auth_request(&mut recent, "/s/a", URL, dup));
+    }
+
+    #[test]
+    fn interleaved_sign_ins_are_tracked_separately() {
+        let mut recent = Vec::new();
+        let now = Instant::now();
+        assert!(is_new_auth_request(&mut recent, "/s/a", URL, now));
+        assert!(is_new_auth_request(&mut recent, "/s/b", URL, now));
+        assert!(!is_new_auth_request(&mut recent, "/s/a", URL, now));
+        assert!(!is_new_auth_request(&mut recent, "/s/b", URL, now));
+        // A new address for the same session is a new request.
+        assert!(is_new_auth_request(
+            &mut recent,
+            "/s/a",
+            "https://x.example/2",
+            now
+        ));
+    }
+
+    #[test]
+    fn a_later_request_for_the_same_address_opens_again() {
+        let mut recent = Vec::new();
+        let t0 = Instant::now();
+        assert!(is_new_auth_request(&mut recent, "/s/a", URL, t0));
+        let later = t0 + AUTH_URL_REPEAT_WINDOW;
+        assert!(is_new_auth_request(&mut recent, "/s/a", URL, later));
+        assert_eq!(recent.len(), 1, "expired requests are dropped");
+    }
+
+    #[test]
+    fn sign_in_address_is_kept_out_of_the_log() {
+        let url_auth = SessionStatus::new(3, 22, String::new());
+        assert!(!loggable_message(&url_auth, URL).contains("token"));
+        let connected = SessionStatus::new(2, 7, String::new());
+        assert_eq!(loggable_message(&connected, "hello"), "hello");
+    }
 
     #[test]
     fn auth_uri_allows_http_and_https() {

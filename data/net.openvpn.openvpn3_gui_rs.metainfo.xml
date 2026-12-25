@@ -57,6 +57,56 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.8" date="2026-12-24">
+      <description>
+        <p>Kill-switch, split-tunnel and sign-in reliability fixes. Update the app and the kill-switch helper together: protecting several VPNs at once needs both, and one leak is fixed in the helper.</p>
+        <ul>
+          <li>Kill-switch: if the firewall rules cannot be applied, the app now reports the failure instead of showing the kill-switch as active.</li>
+          <li>Kill-switch: when a protected tunnel fails, the firewall now stays up and the app reconnects or offers to, instead of treating the failure as a disconnect and letting traffic out.</li>
+          <li>Kill-switch: overlapping bypass networks (for example 10.0.0.0/8 with 10.1.0.0/16) no longer risk stopping the firewall from loading.</li>
+          <li>Kill-switch: dismissing an old disconnect notification no longer removes the protection of a VPN that is still connected.</li>
+          <li>Kill-switch: several VPNs connected at once are now all protected; before, the latest one cut off the others.</li>
+          <li>Kill-switch: changes to Allow LAN and the bypass networks take effect right away instead of on the next connection.</li>
+          <li>Kill-switch: the app says so if the firewall rules cannot be removed, instead of reporting them gone.</li>
+          <li>Split tunneling: bypass routes are removed when the app quits or crashes, even if the kill-switch is off.</li>
+          <li>Sign-in: servers that ask for several passwords or codes now get a field for each, and closing the window cancels the connection instead of leaving it stuck.</li>
+          <li>Sign-in: if retrying after a wrong password fails, the app offers to reconnect.</li>
+          <li>Preferences: deleting a bypass network while editing another no longer changes the wrong entry, and editing a disabled one keeps it disabled.</li>
+          <li>Opening a profile or launching the app a second time no longer adds a tray icon that does nothing.</li>
+          <li>Logs: fixed misplaced, repeated and missing lines and the order across midnight; exported files are always private.</li>
+          <li>Connecting: startup connect, auto-reconnect and old notifications no longer start a second tunnel for a VPN that is already up.</li>
+          <li>Startup: a VPN connected automatically at launch now gets its status and kill-switch, and is no longer reconnected whenever the OpenVPN3 configuration service restarts.</li>
+          <li>Split tunneling: disconnecting one VPN no longer removes the bypass routes of another that is still connected.</li>
+          <li>Command line: options such as --debug and --clear-secret-storage work again instead of making the app exit.</li>
+          <li>Split tunneling: networks removed while disconnected are no longer still allowed through the firewall on the next connection.</li>
+          <li>Preferences: deleting a bypass network while editing it no longer crashes the app.</li>
+          <li>Packaging: members of the wheel group (the usual administrators on Fedora and Arch) can now use the kill-switch helper.</li>
+          <li>Packaging: the kill-switch helper now declares the iproute2 tools it needs, and recommends conntrack.</li>
+          <li>Kill-switch: disconnecting one VPN while another is still connecting no longer removes the new one's protection.</li>
+          <li>Kill-switch: if disconnecting fails, a later loss of that VPN no longer lets traffic out.</li>
+          <li>Kill-switch: the tray shows the right setting even if OpenVPN3 starts late.</li>
+          <li>Sign-in: the browser opens once instead of twice, the sign-in address is no longer written to the log, and the sign-in window closes when its connection ends.</li>
+          <li>Import: a profile is no longer accepted unchecked when OpenVPN3 fails to answer.</li>
+          <li>Notifications: split-tunneling warnings go away once it is off, and quitting no longer leaves a "Kill-Switch Active" notification behind.</li>
+          <li>Preferences: choosing a profile to connect at startup no longer changes which one counts as most recent.</li>
+          <li>Kill-switch: after a VPN is lost, closing the sign-in window, choosing Reconnect in the tray or OpenVPN3's session service going idle no longer removes the firewall. Only Dismiss, Disconnect, turning the kill-switch off or quitting does.</li>
+          <li>Kill-switch: while traffic is blocked and no VPN is connected, the tray menu says so and offers Unblock Internet.</li>
+          <li>Notifications: Reconnect/Dismiss no longer waits unseen behind other notifications on desktops that show one at a time, such as GNOME. Clicking it opens a window with the same choice.</li>
+          <li>Kill-switch: connections opened before the VPN no longer carry on unprotected after it is lost. This needs the new helper.</li>
+          <li>Testing: the suite grew to 535 tests, and CI now also builds and tests the kill-switch helper.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.4.7" date="2026-08-03">
+      <description>
+        <p>Internal testability and documentation-accuracy hardening. No user-facing or behavior change.</p>
+        <ul>
+          <li>Code structure: the kill-switch helper's most complex input-validation function (canonicalize CIDR addresses) was decomposed from one 19-complexity routine into a thin coordinator plus three pure, independently testable helpers (shared-address rejection, IPv4 normalization, IPv6 normalization).</li>
+          <li>Testing: the host-bit-masking logic that collapses a CIDR to its network address is now unit-tested directly, along with the link-local boundary. The log-export filename sanitizer — previously in a module with no tests — gained coverage for path-traversal, shell-metacharacter, and extension-masquerade cases. The suite grew to 459 tests (helper canonicalization +11, log-export sanitizer +7).</li>
+          <li>Documentation: three stale source-path references left behind by an earlier module move were corrected, and a broken cross-module documentation link was resolved.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.6" date="2026-08-03">
       <description>
         <p>Internal reliability, testability, and packaging hardening. No user-facing behavior change.</p>

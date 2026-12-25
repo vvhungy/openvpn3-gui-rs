@@ -14,7 +14,7 @@ A system tray GUI for [OpenVPN3 Linux](https://github.com/OpenVPN/openvpn3-linux
 - Desktop notifications on status changes (grouped per connection, deduplicated)
 - Auto-reconnect prompt when a session drops unexpectedly
 - Connection-stall detection — flags an idle tunnel in the tray menu and icon when traffic stops flowing
-- Kill-switch — block all non-VPN traffic via nftables when a tunnel drops (requires the `openvpn3-killswitch-helper` package); always-visible state row (🔒/🔓) in the tray menu; lock indicator (🔒) in the session menu label when active; notifications on rule apply (persistent) and removal; notification and Preferences hint when the helper is not installed; quit confirmation warns before removing rules
+- Kill-switch — block all non-VPN traffic via nftables when a tunnel drops (requires the `openvpn3-killswitch-helper` package); always-visible state row (🔒/🔓) in the tray menu, with **Unblock Internet** while traffic is blocked and no VPN is connected; lock indicator (🔒) in the session menu label when active; notifications on rule apply (persistent) and removal; notification and Preferences hint when the helper is not installed; quit confirmation warns before removing rules
 - Split tunneling — exempt specific networks from the VPN tunnel so they route over the local connection (requires the `openvpn3-killswitch-helper` package); configure bypass CIDRs in the Preferences Routing tab with per-entry enable/disable checkboxes (toggle a row off to suspend it without losing the CIDR); always-visible state row (🌐) in the tray menu showing active count or apply-failure; notifications on route apply and failure; symmetric IPv4/IPv6 routing with MSS clamping. **Note:** bypass operates on destination IPs only — DNS lookups still follow your system resolver (commonly the VPN's pushed DNS), so the query name may leak even when the connection bypasses the tunnel. See `docs/split-tunneling.md` for the resolver-path details.
 - First-run help notification when the OpenVPN3 backend cannot be reached
 - Automatic recovery when the OpenVPN3 service restarts
@@ -25,12 +25,12 @@ A system tray GUI for [OpenVPN3 Linux](https://github.com/OpenVPN/openvpn3-linux
 ## Requirements
 
 - **OpenVPN3 Linux** — the D-Bus services must be installed and running
-- **GTK4** — `libgtk-4-dev` / `gtk4-devel`
+- **GTK4** — `libgtk-4-dev` / `gtk4-devel` (to build)
+- **libadwaita** — `libadwaita-1-dev` / `libadwaita-devel` (to build)
 - **Rust** — 1.85 or later (`rustup.rs`)
 
-> **Note:** The project uses pure-Rust D-Bus and Secret Service crates (`zbus`, `oo7`).
-> Your package manager may pull in `libdbus-1-dev` and `libsecret-1-dev` as transitive
-> dependencies depending on the platform and Cargo feature flags.
+> **Note:** D-Bus and the Secret Service are reached through pure-Rust crates (`zbus`,
+> `oo7`), so the libdbus and libsecret development packages are not needed.
 
 ## Build from source
 
@@ -51,6 +51,10 @@ make install-local
 ```
 
 This installs the binary, icons, desktop entry, GSettings schema, and metainfo.
+
+To remove it again, turn off **Launch on login** in Preferences, then use
+`sudo make uninstall` or `make uninstall-local`. Your settings and saved credentials
+are kept.
 
 ## Packaging
 
@@ -97,7 +101,10 @@ menu.
 ## Command-line options
 
 ```
-openvpn3-gui-rs [OPTIONS]
+openvpn3-gui-rs [OPTIONS] [FILE]...
+
+Arguments:
+  [FILE]...                   VPN profiles to import
 
 Options:
   -v, --verbose               Show more info (stackable, e.g. -vv)

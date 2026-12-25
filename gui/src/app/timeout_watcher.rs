@@ -50,7 +50,7 @@ pub(super) fn spawn_timeout_watcher(tray: &ksni::blocking::Handle<VpnTray>, path
                 "Connection timeout watcher: '{}' still connecting after {}s",
                 config_name, timeout_secs
             );
-            crate::dialogs::show_error_notification(
+            crate::dialogs::show_connection_error_notification(
                 &format!("{}: Still Connecting", config_name),
                 &format!(
                     "Connection to '{}' is taking longer than expected. \

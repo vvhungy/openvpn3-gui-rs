@@ -101,6 +101,7 @@ mod tests {
 
     fn make_log_entry(secs: u32, cat: u32, msg: &str) -> crate::app::log_buffer::LogEntry {
         crate::app::log_buffer::LogEntry {
+            seq: Default::default(),
             timestamp: chrono::NaiveTime::from_hms_opt(10, 0, secs).unwrap(),
             session_path: "/test/s".into(),
             config_name: "TestVPN".into(),

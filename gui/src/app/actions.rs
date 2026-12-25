@@ -18,7 +18,7 @@ use crate::settings::Settings;
 use crate::tray::{TrayAction, VpnTray};
 
 use super::config_ops::{import_config, refresh_configs, remove_config};
-use super::session_ops::{connect_to_config, session_action};
+use super::session_ops::{connect_to_config, disconnect_by_user, session_action};
 
 /// Handle an action dispatched from the tray menu.
 ///
@@ -49,6 +49,10 @@ pub(crate) fn handle_tray_action(
         TrayAction::ForgetCredentials(config_path) => {
             handle_forget_credentials(config_path, tray, parent)
         }
+        TrayAction::DismissDrop => super::signal_handlers::dismiss_drop(dbus, tray),
+        TrayAction::AskAfterDrop(config_path, config_name) => {
+            handle_ask_after_drop(config_path, config_name, tray, parent)
+        }
         TrayAction::ImportConfig => handle_import_config(dbus, tray, parent),
         TrayAction::Preferences => handle_preferences(parent, settings, tray, dbus),
         TrayAction::ViewLogs => handle_view_logs(parent, tray, dbus),
@@ -71,9 +75,58 @@ fn spawn_session_action(
     glib::spawn_future_local(async move {
         if let Err(e) = fut.await {
             error!("Failed to {}: {}", verb, e);
-            crate::dialogs::show_error_notification(fail_title, &format!("{}: {}", fail_body, e));
+            crate::dialogs::show_connection_error_notification(
+                fail_title,
+                &format!("{}: {}", fail_body, e),
+            );
         }
     });
+}
+
+/// Connect, and if that fails while the firewall from an earlier drop still
+/// blocks everything, offer Reconnect/Dismiss again: the notification that led
+/// here is gone, and with it the way to lift the block.
+async fn connect_or_prompt(
+    dbus: &zbus::Connection,
+    config_path: &str,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    settings: &Settings,
+) -> anyhow::Result<()> {
+    let result = connect_to_config(dbus, config_path, tray, settings).await;
+    if result.is_err() && crate::dbus::killswitch::rules_active() {
+        let action_tx = tray
+            .update(|t| {
+                let in_use = t.sessions.values().any(|s| s.status.is_connected());
+                (!in_use).then(|| t.action_tx.clone())
+            })
+            .flatten();
+        if let Some(action_tx) = action_tx {
+            let name = crate::tray::resolve_config_name(tray, config_path);
+            let path = config_path.to_string();
+            crate::dialogs::show_reconnect_notification(path, name, true, action_tx);
+        }
+    }
+    result
+}
+
+/// The user clicked the notification about a lost VPN. It may be hours old, so
+/// what to ask depends on how things are now.
+fn handle_ask_after_drop(
+    config_path: &str,
+    config_name: &str,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    parent: &ApplicationWindow,
+) {
+    let state = tray.update(|t| {
+        t.drop_needs_answer(config_path)
+            .then(|| (t.is_blocking(), t.action_tx.clone()))
+    });
+    let Some((blocked, action_tx)) = state.flatten() else {
+        info!("'{}' is back or on its way, nothing to ask", config_name);
+        return;
+    };
+    let parent = Some(parent.upcast_ref());
+    crate::dialogs::show_drop_dialog(parent, config_path, config_name, blocked, action_tx);
 }
 
 fn handle_connect(
@@ -91,7 +144,7 @@ fn handle_connect(
         "connect",
         "Connection Failed",
         "Could not connect to VPN",
-        async move { connect_to_config(&dbus, &config_path, &tray, &settings).await },
+        async move { connect_or_prompt(&dbus, &config_path, &tray, &settings).await },
     );
 }
 
@@ -106,7 +159,9 @@ fn handle_reconnect(
         "Tray action: Reconnect {} via {}",
         session_path, config_path
     );
-    if let Ok(mut set) = super::session_ops::USER_DISCONNECTED.lock() {
+    // A replacement is coming, so the old session's end must leave the firewall
+    // alone — it is not a request to disconnect.
+    if let Ok(mut set) = super::session_ops::AUTH_RETRY_SESSIONS.lock() {
         set.insert(session_path.to_string());
     }
     let dbus = dbus.clone();
@@ -117,7 +172,7 @@ fn handle_reconnect(
         "reconnect",
         "Reconnect Failed",
         "Could not reconnect to VPN",
-        async move { connect_to_config(&dbus, &config_path, &tray, &settings).await },
+        async move { connect_or_prompt(&dbus, &config_path, &tray, &settings).await },
     );
 }
 
@@ -137,10 +192,6 @@ fn handle_disconnect(
     tray: &ksni::blocking::Handle<VpnTray>,
 ) {
     info!("Tray action: Disconnect {}", session_path);
-    // Mark as user-initiated so the SessDestroyed handler skips the reconnect prompt
-    if let Ok(mut set) = super::session_ops::USER_DISCONNECTED.lock() {
-        set.insert(session_path.to_string());
-    }
     // Reset this config's auth-retry budget. A manual Disconnect is a
     // clean-slate signal: if the user reconnects and mistypes the
     // password again they should get the full 3 attempts, not be
@@ -166,7 +217,7 @@ fn handle_disconnect(
         "Could not disconnect VPN session",
         async move {
             // Session destruction will be handled by SessionManagerEvent signal
-            session_action(&dbus, &session_path, "disconnect").await
+            disconnect_by_user(&dbus, &session_path).await
         },
     );
 }

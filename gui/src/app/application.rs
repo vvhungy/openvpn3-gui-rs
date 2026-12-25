@@ -2,6 +2,9 @@
 //!
 //! No testable pure surface — GTK Application bootstrap and signal wiring.
 
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
 use futures::StreamExt;
 use gio::ApplicationFlags;
 use glib::ExitCode;
@@ -16,14 +19,19 @@ use crate::tray::{TrayAction, VpnTray};
 
 use super::actions::handle_tray_action;
 use super::config_ops::{import_config, refresh_configs};
-use super::dbus_init::init_dbus;
+use super::dbus_init::{handle_startup_connect, init_dbus};
 use super::service_watcher::watch_service_restart;
 use super::signal_handlers::setup_signal_handlers;
+
+/// How long quitting may wait for the notification daemon.
+const QUIT_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Command-line arguments consumed by the application
 #[derive(Debug, Clone, Default)]
 pub struct AppArgs {
     pub clear_secret_storage: bool,
+    /// Program name plus files to open, without the app's own flags.
+    pub gtk_argv: Vec<String>,
 }
 
 /// Main application
@@ -58,22 +66,45 @@ impl Application {
         // Keep a sender clone for signal handlers (reconnect notifications etc.)
         let action_tx_for_signals = action_tx.clone();
 
-        // Spawn the ksni tray using the blocking API (spawns its own thread)
-        let tray_handle = {
-            use ksni::blocking::TrayMethods;
-            let tray = VpnTray::new(action_tx);
-            tray.assume_sni_available(true).spawn()?
-        };
-        info!("Tray indicator spawned");
+        // Filled in by the startup signal, which only the primary instance gets.
+        // A second launch just hands its files over and exits; spawning a tray
+        // for it would leave an icon whose menu does nothing.
+        let tray_slot: Rc<OnceCell<ksni::blocking::Handle<VpnTray>>> = Rc::default();
+        let startup_error: Rc<RefCell<Option<anyhow::Error>>> = Rc::default();
+        let hold = Rc::new(RefCell::new(None));
 
         // --- Startup signal ---
         let dbus_conn = dbus_connection.clone();
         let settings_clone = settings.clone();
-        let tray_handle_clone = tray_handle.clone();
-        let action_rx = std::cell::RefCell::new(Some(action_rx));
+        let tray_slot_for_startup = tray_slot.clone();
+        let startup_error_out = startup_error.clone();
+        let hold_slot = hold.clone();
+        let action_rx = RefCell::new(Some(action_rx));
 
         gtk_app.connect_startup(move |gtk_app| {
             info!("Application startup");
+            let action_tx_for_watcher = action_tx.clone();
+
+            // Keep running without a visible window.
+            *hold_slot.borrow_mut() = Some(gtk_app.hold());
+
+            // The blocking API runs the tray on its own thread.
+            let tray_handle_clone = {
+                use ksni::blocking::TrayMethods;
+                let mut tray = VpnTray::new(action_tx.clone());
+                // Set here, not once OpenVPN3 answers: it may only appear later.
+                tray.kill_switch_enabled = settings_clone.enable_kill_switch();
+                match tray.assume_sni_available(true).spawn() {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        *startup_error_out.borrow_mut() = Some(e.into());
+                        gtk_app.quit();
+                        return;
+                    }
+                }
+            };
+            let _ = tray_slot_for_startup.set(tray_handle_clone.clone());
+            info!("Tray indicator spawned");
 
             // Register bundled icons so adw::AboutWindow (and any icon-name
             // lookup) finds them both when running from the build directory
@@ -157,10 +188,6 @@ impl Application {
                     match init_dbus(&dbus, &settings, &tray).await {
                         Ok(_) => {
                             info!("D-Bus initialization complete");
-                            let ks = settings.enable_kill_switch();
-                            tray.update(move |t| {
-                                t.kill_switch_enabled = ks;
-                            });
                             initialized = true;
                             break;
                         }
@@ -178,8 +205,11 @@ impl Application {
                     crate::dialogs::show_first_run_help_notification(action_tx.clone());
                 }
 
-                match setup_signal_handlers(&dbus, tray.clone(), action_tx).await {
-                    Ok(_) => info!("Signal handlers setup complete"),
+                let monitoring = match setup_signal_handlers(&dbus, tray.clone(), action_tx).await {
+                    Ok(_) => {
+                        info!("Signal handlers setup complete");
+                        true
+                    }
                     Err(e) => {
                         error!("Failed to setup signal handlers: {}", e);
                         crate::dialogs::show_error_notification(
@@ -187,11 +217,21 @@ impl Application {
                             "Could not subscribe to VPN status updates. \
                              The app will run but may not reflect connection changes.",
                         );
+                        false
                     }
-                }
+                };
 
                 // Start buffering Log signals for the log viewer
                 super::log_buffer::subscribe(&dbus, &tray).await;
+
+                // Auto-connect only once signals are being watched: the
+                // kill-switch and tray status are driven by them, so an earlier
+                // or unmonitored connect would run unprotected.
+                if monitoring && initialized {
+                    handle_startup_connect(&settings, &dbus, &tray).await;
+                } else if monitoring {
+                    super::service_watcher::defer_startup_connect();
+                }
             });
 
             // Watch for OpenVPN3 service restart — re-initializes tray on recovery
@@ -199,7 +239,7 @@ impl Application {
             let settings = settings_clone.clone();
             let tray = tray_handle_clone.clone();
             glib::spawn_future_local(async move {
-                watch_service_restart(&dbus, &settings, &tray).await;
+                watch_service_restart(&dbus, &settings, &tray, &action_tx_for_watcher).await;
             });
         });
 
@@ -210,8 +250,10 @@ impl Application {
 
         // --- Open signal (file associations) ---
         let dbus_conn = dbus_connection.clone();
-        let tray_for_open = tray_handle.clone();
         gtk_app.connect_open(move |app, files, _hint| {
+            let Some(tray_for_open) = tray_slot.get() else {
+                return;
+            };
             let parent = app.windows().into_iter().next();
             for file in files {
                 if let Some(path) = file.path() {
@@ -264,8 +306,24 @@ impl Application {
             }
         });
 
-        let _hold = gtk_app.hold();
-        let code = gtk_app.run();
-        Ok(code)
+        // Not `run()`: that forwards the raw command line, and GApplication
+        // exits with "Unknown option" on our own flags.
+        let code = gtk_app.run_with_args(&args.gtk_argv);
+        drop(hold.take());
+        // Persistent toasts would outlive the app: "Kill-Switch Active" after the
+        // helper has removed the rules, or a Reconnect button nobody answers.
+        // Bounded, so a stuck notification daemon can't keep the app (and with
+        // it the firewall) alive.
+        let _ = rt.block_on(async {
+            tokio::time::timeout(
+                QUIT_CLEANUP_TIMEOUT,
+                crate::dialogs::close_all_notifications(),
+            )
+            .await
+        });
+        match startup_error.take() {
+            Some(e) => Err(e),
+            None => Ok(code),
+        }
     }
 }

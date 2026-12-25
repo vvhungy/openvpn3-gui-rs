@@ -17,6 +17,9 @@ const MAX_LOG_ENTRIES: usize = 5000;
 /// A single log entry captured from a D-Bus Log signal.
 #[derive(Debug, Clone)]
 pub(crate) struct LogEntry {
+    /// Position on the D-Bus connection. The buffer and an open log viewer both
+    /// read the same signals, so this tells whether an entry is already shown.
+    pub seq: zbus::message::Sequence,
     /// Wall-clock time the entry was received
     pub timestamp: chrono::NaiveTime,
     /// D-Bus session path that emitted the signal
@@ -44,13 +47,14 @@ fn push_entry(entry: LogEntry) {
     }
 }
 
-/// Get all entries for a specific session path.
-pub(crate) fn entries_for_session(session_path: &str) -> Vec<LogEntry> {
+/// Get the entries of the given sessions, in the order they were received.
+pub(crate) fn entries_for_sessions(session_paths: &[&str]) -> Vec<LogEntry> {
+    // Not sorted by timestamp: it has no date, so that breaks across midnight.
     LOG_BUFFER
         .lock()
         .map(|buf| {
             buf.iter()
-                .filter(|e| e.session_path == session_path)
+                .filter(|e| session_paths.contains(&e.session_path.as_str()))
                 .cloned()
                 .collect()
         })
@@ -130,6 +134,7 @@ pub(crate) async fn subscribe(
 
             if let Ok((_group, category, message)) = msg.body().deserialize::<(u32, u32, &str)>() {
                 push_entry(LogEntry {
+                    seq: msg.recv_position(),
                     timestamp: chrono::Local::now().time(),
                     session_path,
                     config_name,
@@ -150,6 +155,7 @@ mod tests {
 
     fn make_entry(session: &str, config: &str, cat: u32, msg: &str) -> LogEntry {
         LogEntry {
+            seq: Default::default(),
             timestamp: chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
             session_path: session.to_string(),
             config_name: config.to_string(),
@@ -167,16 +173,34 @@ mod tests {
         push_entry(make_entry("/sess/2", "Home", 5, "warning"));
         push_entry(make_entry("/sess/1", "Work", 4, "world"));
 
-        let s1 = entries_for_session("/sess/1");
+        let s1 = entries_for_sessions(&["/sess/1"]);
         assert_eq!(s1.len(), 2);
         assert_eq!(s1[0].message, "hello");
         assert_eq!(s1[1].message, "world");
 
-        let s2 = entries_for_session("/sess/2");
+        let s2 = entries_for_sessions(&["/sess/2"]);
         assert_eq!(s2.len(), 1);
         assert_eq!(s2[0].message, "warning");
 
         LOG_BUFFER.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn entries_keep_arrival_order_across_midnight() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        LOG_BUFFER.lock().unwrap().clear();
+
+        let at = |session: &str, h, m, msg: &str| LogEntry {
+            timestamp: chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap(),
+            ..make_entry(session, "Work", 4, msg)
+        };
+        push_entry(at("/sess/1", 23, 59, "before"));
+        push_entry(at("/sess/2", 0, 0, "after"));
+
+        let entries = entries_for_sessions(&["/sess/2", "/sess/1"]);
+        LOG_BUFFER.lock().unwrap().clear();
+        let messages: Vec<_> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages, ["before", "after"]);
     }
 
     #[test]

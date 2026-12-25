@@ -43,7 +43,10 @@ fn format_bypass_drifted(missing: usize, extra: usize) -> String {
 pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     let mut items: Vec<MenuItem<VpnTray>> = Vec::new();
 
-    let label = if tray.kill_switch_enabled {
+    let blocking = tray.is_blocking();
+    let label = if blocking {
+        "🔒 Kill-switch: Blocking all traffic".to_string()
+    } else if tray.kill_switch_enabled {
         "🔒 Kill-switch: On".to_string()
     } else {
         "🔓 Kill-switch: Off".to_string()
@@ -56,6 +59,20 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
         }
         .into(),
     );
+
+    // The notification that offers this can be closed or dropped by the desktop.
+    if blocking {
+        items.push(
+            StandardItem {
+                label: "Unblock Internet".into(),
+                activate: Box::new(|tray: &mut VpnTray| {
+                    tray.send_action(TrayAction::DismissDrop);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+    }
 
     let bypass_label = match &tray.bypass_state {
         BypassState::Off => "🌐 Split tunnel: Off".to_string(),
@@ -290,6 +307,60 @@ mod tests {
         tray.kill_switch_enabled = true;
         let labels = menu_labels(&build_menu(&tray));
         assert_eq!(labels[0], "🔒 Kill-switch: On");
+    }
+
+    const UNBLOCK: &str = "Unblock Internet";
+
+    #[test]
+    fn blocked_menu_says_so_and_offers_a_way_out() {
+        // The notification offering it may have been closed.
+        let mut tray = make_tray();
+        tray.kill_switch_enabled = true;
+        tray.firewall_up = true;
+        let labels = menu_labels(&build_menu(&tray));
+        assert_eq!(labels[0], "🔒 Kill-switch: Blocking all traffic");
+        assert_eq!(labels[1], UNBLOCK);
+        assert_eq!(labels[2], "🌐 Split tunnel: Off");
+    }
+
+    #[test]
+    fn unblock_is_offered_only_while_no_vpn_is_connected() {
+        for (minor, offered) in [
+            (StatusMinor::ConnConnected, false),
+            (StatusMinor::ConnConnecting, true),
+            (StatusMinor::ConnPaused, true),
+            (StatusMinor::ConnDone, true),
+        ] {
+            let mut tray = make_tray();
+            tray.kill_switch_enabled = true;
+            tray.firewall_up = true;
+            tray.sessions
+                .insert("/s/1".into(), make_session("/s/1", "/c/1", "VPN", minor));
+            let labels = menu_labels(&build_menu(&tray));
+            assert_eq!(labels.contains(&UNBLOCK.into()), offered, "{minor:?}");
+        }
+    }
+
+    #[test]
+    fn unblock_is_not_offered_without_rules() {
+        let mut tray = make_tray();
+        tray.kill_switch_enabled = true;
+        assert!(!menu_labels(&build_menu(&tray)).contains(&UNBLOCK.into()));
+    }
+
+    #[test]
+    fn unblock_does_the_same_as_dismiss() {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut tray = VpnTray::new(tx);
+        tray.firewall_up = true;
+        let item = build_menu(&tray).into_iter().find_map(|item| match item {
+            MenuItem::Standard(s) if s.label == UNBLOCK => Some(s),
+            _ => None,
+        });
+        let item = item.expect("offered while blocked");
+        assert!(item.enabled);
+        (item.activate)(&mut tray);
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::DismissDrop)));
     }
 
     #[test]

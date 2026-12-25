@@ -1,6 +1,7 @@
 //! D-Bus initialization — fetch configs/sessions and populate the tray on startup
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use tracing::{debug, error, info, warn};
 
@@ -14,6 +15,8 @@ use crate::dbus::{
 };
 use crate::settings::Settings;
 use crate::tray::{ConfigInfo, SessionInfo, VpnTray};
+
+use super::status_handler::{KillSwitchSync, apply_status_transition};
 
 /// Initialize D-Bus: fetch configs/sessions, populate tray
 pub(crate) async fn init_dbus(
@@ -31,7 +34,13 @@ pub(crate) async fn init_dbus(
         .await?;
 
     // Detect manager version
-    log_manager_version_assessment(parse_manager_version(config_manager.version().await.ok()));
+    match config_manager.version().await {
+        Ok(text) => match parse_manager_version(&text) {
+            Some(version) => log_manager_version_assessment(version),
+            None => warn!("Unrecognised OpenVPN3 version: {:?}", text),
+        },
+        Err(e) => warn!("Could not read the OpenVPN3 version: {}", e),
+    }
 
     // Configs, sessions, and the kill-switch-helper version probe are three
     // independent bus reads. The probe is informational only (feeds a log line,
@@ -58,7 +67,7 @@ pub(crate) async fn init_dbus(
     let config_count = configs.len();
     tray.update(move |t| {
         t.configs = configs;
-        t.sessions = sessions;
+        merge_scanned_sessions(&mut t.sessions, sessions);
     });
     info!(
         "Tray updated with {} configs, initial state set",
@@ -77,9 +86,6 @@ pub(crate) async fn init_dbus(
     // Re-apply bypass + kill-switch state for sessions that were already
     // connected before this GUI instance started (e.g., after a GUI restart).
     reapply_firewall_on_startup(dbus, tray, settings, connected_paths).await;
-
-    // Auto-connect on startup based on GSettings preference
-    handle_startup_connect(settings, dbus, tray).await;
 
     Ok(())
 }
@@ -220,6 +226,40 @@ async fn scan_initial_sessions(
     })
 }
 
+/// Add the scanned sessions to the ones already tracked.
+///
+/// This also runs while the app is in use, when the configuration service comes
+/// back. Tracked entries are kept current by signals and may be newer than the
+/// scan, so it only fills in what they lack. The exception is a tunnel tracked as
+/// coming up that the scan found connected: at startup two scans can run before
+/// signals are watched, and nothing else would report it. Pure (I6).
+fn merge_scanned_sessions(
+    tracked: &mut HashMap<String, SessionInfo>,
+    scanned: HashMap<String, SessionInfo>,
+) {
+    for (path, found) in scanned {
+        match tracked.entry(path) {
+            Entry::Vacant(slot) => {
+                slot.insert(found);
+            }
+            Entry::Occupied(mut slot) => {
+                let session = slot.get_mut();
+                if session.config_path.is_empty() {
+                    session.config_path = found.config_path;
+                    session.config_name = found.config_name;
+                }
+                let status = &session.status;
+                let coming_up =
+                    !status.is_connected() && !status.is_paused() && !status.is_reconnectable();
+                if coming_up && found.status.is_connected() {
+                    apply_status_transition(session, found.status);
+                    session.connected_at = found.connected_at;
+                }
+            }
+        }
+    }
+}
+
 /// One session's cold-start scan result: the tray entry plus whether the
 /// session is already connected (→ firewall re-apply) and/or waiting on user
 /// input (→ cold-start auth dispatch). Extracted from `scan_initial_sessions`
@@ -333,44 +373,36 @@ async fn reapply_firewall_on_startup(
     if connected_paths.is_empty() || (!ks_enabled && bypass_cidrs.is_empty()) {
         return;
     }
-    let allow_lan = settings.kill_switch_allow_lan();
     let dbus_clone = dbus.clone();
     let tray_clone = tray.clone();
     glib::spawn_future_local(async move {
         crate::app::bypass_apply::apply_bypass(&tray_clone, bypass_cidrs, "startup re-apply").await;
 
         if ks_enabled {
-            for path in connected_paths {
-                match super::status_handler::apply_kill_switch(&dbus_clone, &path, allow_lan).await
-                {
-                    Ok(true) => {
-                        let p = path.clone();
-                        tray_clone.update(move |t| {
-                            if let Some(s) = t.sessions.get_mut(&p) {
-                                s.kill_switch_active = true;
-                            }
-                        });
-                        crate::dialogs::show_killswitch_active_notification();
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!("kill-switch: startup re-apply failed for {}: {}", path, e);
-                        crate::dialogs::show_error_notification(
-                            "Kill-Switch Re-Apply Failed",
-                            &format!(
-                                "Firewall rules could not be re-applied after restart: {}",
-                                e
-                            ),
-                        );
-                    }
+            match super::status_handler::sync_kill_switch(&dbus_clone, &tray_clone).await {
+                Ok(KillSwitchSync::Applied(_)) => {
+                    crate::dialogs::show_killswitch_active_notification();
+                }
+                Ok(KillSwitchSync::HelperMissing | KillSwitchSync::NoTunnel) => {}
+                Err(e) => {
+                    warn!("kill-switch: startup re-apply failed: {}", e);
+                    crate::dialogs::show_error_notification(
+                        "Kill-Switch Re-Apply Failed",
+                        &format!(
+                            "Firewall rules could not be re-applied after restart: {}",
+                            e
+                        ),
+                    );
                 }
             }
         }
     });
 }
 
-/// Trigger auto-connect after tray is populated
-async fn handle_startup_connect(
+/// Auto-connect per the GSettings preference. Call once per app run, after the
+/// tray is populated and the signal handlers are attached — not from
+/// [`init_dbus`], which runs again whenever the config service restarts.
+pub(crate) async fn handle_startup_connect(
     settings: &Settings,
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
@@ -418,6 +450,12 @@ async fn startup_connect(
         );
         return;
     }
+    // The VPN outlives the GUI, so it may already be up — or waiting for
+    // credentials, which init_dbus has just asked for.
+    if tray.update(|t| t.has_open_session(path)).unwrap_or(false) {
+        info!("Startup auto-connect: '{}' already has a session", name);
+        return;
+    }
     info!("Startup auto-connect: connecting to '{}'", name);
     if let Err(e) = super::session_ops::connect_to_config(dbus, path, tray, settings).await {
         error!("Startup auto-connect failed: {}", e);
@@ -452,57 +490,117 @@ fn parse_semver(s: &str) -> (u32, u32, u32) {
 /// Parse the OpenVPN3 manager version string into a comparable number.
 ///
 /// - `"git:..."` → 9999 (dev build, assume latest)
-/// - `"vNN..."`  → leading digits parsed as u32
-/// - other/None  → 0
-fn parse_manager_version(version: Option<String>) -> u32 {
-    let Some(version_str) = version else { return 0 };
-    debug!("Manager version: {}", version_str);
-    if version_str.starts_with("git:") {
-        9999
-    } else if let Some(stripped) = version_str.strip_prefix('v') {
-        stripped
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u32>()
-            .unwrap_or(0)
-    } else {
-        0
+/// - `"v27..."` or `"27..."` → leading digits parsed as u32
+/// - anything else → `None`, which says nothing about how old it is
+fn parse_manager_version(version: &str) -> Option<u32> {
+    if version.starts_with("git:") {
+        return Some(9999);
     }
+    version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_version_none() {
-        assert_eq!(parse_manager_version(None), 0);
+    fn session(config_path: &str, minor: u32) -> SessionInfo {
+        SessionInfo {
+            session_path: "/s/1".into(),
+            config_path: config_path.into(),
+            config_name: format!("name of {config_path}"),
+            status: SessionStatus::new(2, minor, String::new()),
+            connected_at: None,
+            bytes_in: 0,
+            bytes_out: 0,
+            last_bytes_in: 0,
+            last_bytes_out: 0,
+            idle_started_at: None,
+            idle_since: None,
+            kill_switch_active: false,
+        }
+    }
+
+    fn map(path: &str, s: SessionInfo) -> HashMap<String, SessionInfo> {
+        HashMap::from([(path.to_string(), s)])
     }
 
     #[test]
-    fn test_parse_version_v_prefix() {
-        assert_eq!(parse_manager_version(Some("v18".into())), 18);
+    fn rescan_does_not_overwrite_a_tracked_session() {
+        // The scan caught a tunnel that was just starting: no profile yet, and
+        // it has connected since.
+        let mut live = session("/c/work", 7);
+        live.kill_switch_active = true;
+        let mut tracked = map("/s/1", live);
+        merge_scanned_sessions(&mut tracked, map("/s/1", session("", 6)));
+        let s = &tracked["/s/1"];
+        assert_eq!(s.config_path, "/c/work");
+        assert!(s.status.is_connected() && s.kill_switch_active);
     }
 
     #[test]
-    fn test_parse_version_v_prefix_with_suffix() {
-        assert_eq!(parse_manager_version(Some("v18.2".into())), 18);
+    fn rescan_learns_that_a_starting_tunnel_connected() {
+        // Two scans can run before status signals are watched. The kill-switch
+        // covers only sessions tracked as connected.
+        let mut tracked = map("/s/1", session("/c/work", 6));
+        let mut found = session("/c/work", 7);
+        found.connected_at = Some(std::time::Instant::now());
+        merge_scanned_sessions(&mut tracked, map("/s/1", found));
+        let s = &tracked["/s/1"];
+        assert!(s.status.is_connected());
+        assert!(s.connected_at.is_some());
     }
 
     #[test]
-    fn test_parse_version_git() {
-        assert_eq!(parse_manager_version(Some("git:abc123".into())), 9999);
+    fn rescan_does_not_revive_a_paused_or_ended_session() {
+        for minor in [9, 10, 11, 14] {
+            let mut tracked = map("/s/1", session("/c/work", minor));
+            merge_scanned_sessions(&mut tracked, map("/s/1", session("/c/work", 7)));
+            assert!(!tracked["/s/1"].status.is_connected(), "minor {minor}");
+        }
     }
 
     #[test]
-    fn test_parse_version_bare_number() {
-        assert_eq!(parse_manager_version(Some("42".into())), 0);
+    fn rescan_keeps_a_session_it_missed() {
+        let mut tracked = map("/s/new", session("/c/work", 6));
+        merge_scanned_sessions(&mut tracked, HashMap::new());
+        assert!(tracked.contains_key("/s/new"));
     }
 
     #[test]
-    fn test_parse_version_empty_string() {
-        assert_eq!(parse_manager_version(Some(String::new())), 0);
+    fn rescan_adds_sessions_and_fills_in_profiles() {
+        let mut tracked = map("/s/1", session("", 7));
+        let mut scanned = map("/s/1", session("/c/work", 7));
+        scanned.insert("/s/2".into(), session("/c/home", 7));
+        merge_scanned_sessions(&mut tracked, scanned);
+        assert_eq!(tracked["/s/1"].config_path, "/c/work");
+        assert_eq!(tracked["/s/1"].config_name, "name of /c/work");
+        assert_eq!(tracked["/s/2"].config_path, "/c/home");
+    }
+
+    #[test]
+    fn manager_version_formats() {
+        for (text, want) in [
+            ("v18", Some(18)),
+            ("v18.2", Some(18)),
+            ("v27_beta", Some(27)),
+            ("27", Some(27)),
+            ("git:abc123", Some(9999)),
+        ] {
+            assert_eq!(parse_manager_version(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn unreadable_manager_version_is_not_an_old_one() {
+        assert_eq!(parse_manager_version(""), None);
+        assert_eq!(parse_manager_version("unknown"), None);
     }
 
     #[test]

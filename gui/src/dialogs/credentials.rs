@@ -57,6 +57,12 @@ pub fn show_credentials_dialog<F, C>(
     });
 }
 
+/// Take down the dialog for the session at `key`, which has ended. Unlike closing
+/// it by hand this doesn't cancel: there is no session left to disconnect.
+pub fn close_credentials_dialog(key: &str) {
+    super::singleton::dismiss_keyed(key);
+}
+
 fn build_credentials_window<F, C>(
     parent: Option<&gtk4::Window>,
     config_name: &str,
@@ -167,39 +173,62 @@ where
 
     vbox.append(&grid);
 
+    let on_cancel = Rc::new(on_cancel);
+
     // Guard against double-fire
     let handled = Rc::new(Cell::new(false));
     let entry_getters = Rc::new(entry_getters);
     let entry_clearers = Rc::new(entry_clearers);
 
     // Wipe every entry buffer. Called from both submit and cancel so the
-    // secret never lingers in a live widget after the dialog dismisses.
+    // secret never lingers in a live widget after the dialog dismisses, and on
+    // unrealize for `close_credentials_dialog`, which is neither. Not on hide:
+    // raising the dialog again hides it for a moment.
     let clear_all = move || entry_clearers.iter().for_each(|clear| clear());
+    {
+        let clear_all = clear_all.clone();
+        window.connect_unrealize(move |_| clear_all());
+    }
+
+    // Cancel once, whether by the button or by closing the window; otherwise
+    // the session is left waiting for credentials with no way to reopen this.
+    let cancel = {
+        let handled = handled.clone();
+        let clear_all = clear_all.clone();
+        move || {
+            if !handled.replace(true) {
+                clear_all();
+                on_cancel();
+            }
+        }
+    };
+    {
+        let cancel = cancel.clone();
+        window.connect_close_request(move |_| {
+            cancel();
+            glib::Propagation::Proceed
+        });
+    }
 
     vbox.append(&make_button_row(
         "Cancel",
         "Connect",
         {
-            let window = window.clone();
-            let handled = handled.clone();
-            let clear_all = clear_all.clone();
+            // Weak: the window owns the button, so it would keep itself alive.
+            let window = window.downgrade();
             move || {
-                if handled.get() {
-                    return;
+                cancel();
+                if let Some(window) = window.upgrade() {
+                    window.close();
                 }
-                handled.set(true);
-                clear_all();
-                on_cancel();
-                window.close();
             }
         },
         {
-            let window = window.clone();
+            let window = window.downgrade();
             move || {
-                if handled.get() {
+                if handled.replace(true) {
                     return;
                 }
-                handled.set(true);
                 let values: Vec<(String, String)> = entry_getters
                     .iter()
                     .map(|(label, getter)| (label.clone(), getter()))
@@ -210,7 +239,9 @@ where
                 clear_all();
                 let remember = remember_check.is_active();
                 on_submit(values, remember);
-                window.close();
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
             }
         },
     ));

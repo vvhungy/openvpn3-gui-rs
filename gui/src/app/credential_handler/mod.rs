@@ -35,10 +35,10 @@ use crate::dbus::types::ClientAttentionType;
 use keyring::{open_and_unlock_keyring, resolve_keyring_values};
 use submit::{SubmitContext, handle_submit_outcome, submit_credentials};
 
-// Pure label/slot logic (STANDARD_FIELDS, build_labels_to_try, slot_mask,
+// Pure label/slot logic (field_specs, build_labels_to_try, slot_mask,
 // label_matches_category, keyring_label_variants) + its unit tests live in the
 // `slots` sibling module.
-use slots::{STANDARD_FIELDS, build_labels_to_try, label_matches_category};
+use slots::{build_labels_to_try, field_specs, label_matches_category};
 
 /// Fetch credential input slots from D-Bus and show the credentials dialog.
 ///
@@ -214,48 +214,29 @@ fn show_credentials_with_slots(
     // legacy key for the read-on-miss migration from pre-0.3.11 stores.
     let cred_key = config_path.clone();
 
-    // Build dialog fields: always show all 3 standard fields so the user
-    // sees a consistent UI regardless of which slots are currently in the
-    // D-Bus queue. Fields that have a matching queue slot will be submitted;
-    // others are silently ignored.
-    let mut fields = Vec::new();
-    for (standard_label, standard_mask) in &STANDARD_FIELDS {
-        // Check if a real queue slot exists whose label matches this category
-        let matching_slot = slots.iter().find(|(_, _, _, label, _)| {
-            let lower = label.to_lowercase();
-            match *standard_label {
-                "Username" => lower.contains("username"),
-                "Password" => lower.contains("password"),
-                _ => !lower.contains("username") && !lower.contains("password"),
+    // Standard fields with no matching queue slot are silently ignored on submit.
+    let fields: Vec<_> = field_specs(slots)
+        .into_iter()
+        .map(|spec| {
+            let saved = prefilled.get(&spec.label).cloned().or_else(|| {
+                // Fallback: keyring may have stored under a different label
+                // variant that still matches this field category (e.g.
+                // "Enter username" → Username field). Not when two fields share
+                // the category: the value could belong to the other one.
+                prefilled
+                    .iter()
+                    .find(|(k, _)| spec.sole && label_matches_category(k, spec.category))
+                    .map(|(_, v)| v.clone())
+            });
+            crate::dialogs::CredentialField {
+                label: display_label_for(&spec.label),
+                masked: spec.masked,
+                can_store: is_storable_field(&spec.label, spec.masked),
+                saved_value: saved,
+                key: spec.label,
             }
-        });
-        let (label, mask, key) = match matching_slot {
-            Some((_att_type, _group, _id, slot_label, slot_mask)) => {
-                (slot_label.clone(), *slot_mask, slot_label.clone())
-            }
-            None => (
-                standard_label.to_string(),
-                *standard_mask,
-                standard_label.to_string(),
-            ),
-        };
-        let saved = prefilled.get(&key).cloned().or_else(|| {
-            // Fallback: keyring may have stored under a different label
-            // variant that still matches this field category (e.g.
-            // "Enter username" → Username field).
-            prefilled
-                .iter()
-                .find(|(k, _)| label_matches_category(k, standard_label))
-                .map(|(_, v)| v.clone())
-        });
-        fields.push(crate::dialogs::CredentialField {
-            key,
-            label: display_label_for(&label),
-            masked: mask,
-            can_store: is_storable_field(&label, mask),
-            saved_value: saved,
-        });
-    }
+        })
+        .collect();
 
     // Build cancel handler — disconnects session
     let cancel_dbus = dbus.clone();
@@ -266,10 +247,9 @@ fn show_credentials_with_slots(
         let sp = cancel_sp.clone();
         let cn = cancel_cn.clone();
         glib::spawn_future_local(async move {
-            super::session_ops::disconnect_with_message(
+            super::session_ops::cancel_sign_in(
                 &dbus,
                 &sp,
-                "Connection Cancelled",
                 &format!(
                     "Authentication cancelled for '{}'. Session disconnected.",
                     cn

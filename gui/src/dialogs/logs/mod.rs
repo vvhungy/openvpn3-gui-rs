@@ -16,12 +16,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use futures::{FutureExt, StreamExt};
 use gtk4::prelude::*;
-use gtk4::{Notebook, ScrolledWindow, TextView, Window};
-use tracing::warn;
-use zbus::MessageStream;
-use zbus::message::Type as MessageType;
+use gtk4::{ScrolledWindow, TextView, Window};
 
 use crate::app::log_buffer;
 use crate::settings::Settings;
@@ -29,6 +25,7 @@ use crate::settings::Settings;
 mod export;
 mod filter;
 mod format;
+mod viewer;
 
 use export::show_export_dialog;
 use filter::{LoweredQuery, any_passes_filter, level_index_to_min, passes_filter};
@@ -87,14 +84,18 @@ fn merge_config_names(active: &[String], buffered: &[String]) -> Vec<String> {
 /// (tray + global buffer); the *merge* is pure. Tray pairs are inserted first,
 /// then buffered overwrite on key collision — matching the pre-extraction
 /// order, where an active session's name was the first write but a buffered
-/// entry could replace it.
+/// entry could replace it. Placeholder names are left out so those sessions are
+/// looked up again once the tray knows them.
 fn build_path_map(
     tray_pairs: &[(String, String)],
     buffered_pairs: &[(String, String)],
 ) -> HashMap<String, String> {
-    let mut map: HashMap<String, String> = tray_pairs.iter().cloned().collect();
-    map.extend(buffered_pairs.iter().cloned());
-    map
+    tray_pairs
+        .iter()
+        .chain(buffered_pairs)
+        .filter(|(_, name)| name != crate::tray::FALLBACK_NAME)
+        .cloned()
+        .collect()
 }
 
 /// Per-tab mirror eviction decision. Once a tab exceeds `max` entries, return
@@ -107,6 +108,12 @@ fn drain_count_for(len: usize, max: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Whether the entry at `seq` is already in a tab: history and the live stream
+/// overlap. Entries are in arrival order, so comparing with the last is enough.
+fn already_shown(entries: &[log_buffer::LogEntry], seq: zbus::message::Sequence) -> bool {
+    entries.last().is_some_and(|last| last.seq >= seq)
 }
 
 /// Rebuild the visible TextBuffer from the unfiltered entries vec by
@@ -154,63 +161,10 @@ fn build_log_viewer(
         window.set_transient_for(Some(p));
     }
 
-    let notebook = Notebook::builder().vexpand(true).hexpand(true).build();
-
-    // Build a set of config names from both active sessions and buffered logs
-    let active_names: Vec<String> = tray
-        .update(|t| {
-            let mut names: Vec<String> =
-                t.sessions.values().map(|s| s.config_name.clone()).collect();
-            names.sort();
-            names.dedup();
-            names
-        })
-        .unwrap_or_default();
-
-    let buffered_names: Vec<String> = {
-        let buffered = log_buffer::sessions_with_logs();
-        let mut names: Vec<String> = buffered.iter().map(|(_, cn)| cn.clone()).collect();
-        names.sort();
-        names.dedup();
-        names
-    };
-
-    // Merge and deduplicate
-    let all_names = merge_config_names(&active_names, &buffered_names);
-
-    // session_path → config_name reverse lookup for live-tail routing.
-    // Built from tray + buffer pairs by the pure `build_path_map`.
-    let tray_pairs: Vec<(String, String)> = tray
-        .update(|t| {
-            t.sessions
-                .values()
-                .map(|s| (s.session_path.clone(), s.config_name.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let path_to_name: Rc<RefCell<HashMap<String, String>>> = Rc::new(RefCell::new(build_path_map(
-        &tray_pairs,
-        &log_buffer::sessions_with_logs(),
-    )));
-
-    // Tabs keyed by config_name
-    let tabs: Rc<RefCell<HashMap<String, TabState>>> = Rc::new(RefCell::new(HashMap::new()));
-
-    let placeholder_page: Rc<RefCell<Option<u32>>> = Rc::new(RefCell::new(None));
-
-    if all_names.is_empty() {
-        let label = gtk4::Label::new(Some("No VPN sessions to show logs for."));
-        label.set_margin_top(24);
-        label.set_margin_bottom(24);
-        let page_num = notebook.append_page(&label, Some(&gtk4::Label::new(Some("No Sessions"))));
-        *placeholder_page.borrow_mut() = Some(page_num);
-    } else {
-        for config_name in &all_names {
-            let tab = create_tab_for_config(config_name);
-            notebook.append_page(&tab.page, Some(&gtk4::Label::new(Some(config_name))));
-            tabs.borrow_mut().insert(config_name.clone(), tab);
-        }
-    }
+    // Open the live stream before reading the history, so nothing logged in
+    // between is lost; `already_shown` drops what both deliver.
+    let log_stream = zbus::MessageStream::from(dbus);
+    let (notebook, tabs, path_to_name, placeholder_page) = viewer::build_tabs(tray);
 
     // Main layout: notebook + close button
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -267,164 +221,22 @@ fn build_log_viewer(
         glib::Propagation::Proceed
     });
 
-    // Live-tail subscription
+    // Live-tail subscription: route `Log` signals to per-config tabs until the
+    // window closes (cancel_rx) or the stream ends. See `viewer::run_live_tail`.
+    let subscribed = viewer::add_log_match(dbus);
+    let live_tail = viewer::run_live_tail(
+        log_stream,
+        tray.clone(),
+        notebook,
+        tabs,
+        path_to_name,
+        placeholder_page,
+        cancel_rx,
+    );
     let dbus = dbus.clone();
-    let tray = tray.clone();
-    let placeholder_page = placeholder_page.clone();
-    let notebook_rc = notebook;
     glib::spawn_future_local(async move {
-        let match_rule = "type='signal',interface='net.openvpn.v3.backends',member='Log'";
-        let subscribed = dbus
-            .call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "AddMatch",
-                &match_rule,
-            )
-            .await
-            .is_ok();
-
-        if !subscribed {
-            warn!("Log viewer: could not subscribe to Log signals");
-            return;
-        }
-
-        let mut stream = MessageStream::from(&dbus).fuse();
-        let mut cancel = cancel_rx.fuse();
-
-        loop {
-            futures::select! {
-                msg_result = stream.next() => {
-                    let msg = match msg_result {
-                        Some(Ok(m)) => m,
-                        Some(Err(e)) => {
-                            warn!("Log viewer stream error: {}", e);
-                            continue;
-                        }
-                        None => break,
-                    };
-
-                    if msg.message_type() != MessageType::Signal {
-                        continue;
-                    }
-                    let header = msg.header();
-                    if header.interface().map(|i| i.as_str())
-                        != Some("net.openvpn.v3.backends")
-                    {
-                        continue;
-                    }
-                    if header.member().map(|m| m.as_str()) != Some("Log") {
-                        continue;
-                    }
-
-                    let session_path = header
-                        .path()
-                        .map(|p| p.as_str().to_string())
-                        .unwrap_or_default();
-
-                    if let Ok((_group, category, message)) =
-                        msg.body().deserialize::<(u32, u32, &str)>()
-                    {
-                        let timestamp = chrono::Local::now().time();
-                        let line = format_log_line(&timestamp, category, message);
-
-                        // Resolve config_name from session_path
-                        let config_name = {
-                            // Check reverse lookup cache first
-                            if let Some(cn) = path_to_name.borrow().get(&session_path) {
-                                cn.clone()
-                            } else {
-                                // Look up from tray
-                                let cn = tray
-                                    .update(|t| {
-                                        t.sessions
-                                            .get(&session_path)
-                                            .map(|s| s.config_name.clone())
-                                    })
-                                    .flatten()
-                                    .unwrap_or_else(|| crate::tray::FALLBACK_NAME.to_string());
-                                path_to_name
-                                    .borrow_mut()
-                                    .insert(session_path.clone(), cn.clone());
-                                cn
-                            }
-                        };
-
-                        // Find or create tab by config_name
-                        let mut tabs_map = tabs.borrow_mut();
-                        if !tabs_map.contains_key(&config_name) {
-                            if let Some(page_num) = placeholder_page.borrow_mut().take() {
-                                notebook_rc.remove_page(Some(page_num));
-                            }
-                            let tab = create_tab_for_config(&config_name);
-                            notebook_rc.append_page(
-                                &tab.page,
-                                Some(&gtk4::Label::new(Some(&config_name))),
-                            );
-                            tabs_map.insert(config_name.clone(), tab);
-                        }
-
-                        if let Some(tab) = tabs_map.get(&config_name) {
-                            let entry = log_buffer::LogEntry {
-                                timestamp,
-                                session_path: session_path.clone(),
-                                config_name: config_name.clone(),
-                                category,
-                                message: message.to_string(),
-                            };
-                            // Cap the per-tab mirror (#2, T4): once full, drain
-                            // the oldest 10% (mirrors the global buffer) so a
-                            // verbose session can't grow RSS while the viewer is
-                            // open. Scoped borrow so the rebuild below can take
-                            // a fresh immutable borrow.
-                            let evicted = {
-                                let mut entries = tab.entries.borrow_mut();
-                                entries.push(entry.clone());
-                                match drain_count_for(entries.len(), MAX_TAB_ENTRIES) {
-                                    Some(count) => {
-                                        entries.drain(..count);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            let search = tab.search_text.borrow();
-                            let query = LoweredQuery::new(&search);
-                            let level_min = *tab.level_min.borrow();
-                            let visible = passes_filter(&entry, &query, level_min);
-                            if evicted {
-                                // The TextBuffer still holds the evicted lines;
-                                // re-render from the capped model so the view
-                                // and the vec agree.
-                                let entries_ref = tab.entries.borrow();
-                                rebuild_buffer(&tab.buffer, &entries_ref, &search, level_min);
-                            }
-                            if visible {
-                                if !evicted {
-                                    let mut end_iter = tab.buffer.end_iter();
-                                    tab.buffer.insert(&mut end_iter, &line);
-                                }
-                                tab.text_view.scroll_mark_onscreen(&tab.end_mark);
-                                tab.export_btn.set_sensitive(true);
-                            }
-                        }
-                    }
-                }
-                _ = cancel => break,
-            }
-        }
-
-        // Clean up match rule
-        let _ = dbus
-            .call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "RemoveMatch",
-                &match_rule,
-            )
-            .await;
+        live_tail.await;
+        viewer::remove_log_match(&dbus, subscribed).await;
     });
 
     window
@@ -444,11 +256,7 @@ fn create_tab_for_config(config_name: &str) -> TabState {
         .map(|(sp, _)| sp.as_str())
         .collect();
 
-    let mut all_entries: Vec<log_buffer::LogEntry> = Vec::new();
-    for path in &relevant_paths {
-        all_entries.extend(log_buffer::entries_for_session(path));
-    }
-    all_entries.sort_by_key(|e| e.timestamp);
+    let all_entries = log_buffer::entries_for_sessions(&relevant_paths);
 
     let entries = Rc::new(RefCell::new(all_entries));
     let search_text = Rc::new(RefCell::new(String::new()));
@@ -615,11 +423,13 @@ fn create_tab_for_config(config_name: &str) -> TabState {
 
 #[cfg(test)]
 mod tests {
+    use super::already_shown;
     use super::{build_path_map, drain_count_for, filtered_text, merge_config_names};
     use crate::app::log_buffer;
 
     fn entry(category: u32, message: &str) -> log_buffer::LogEntry {
         log_buffer::LogEntry {
+            seq: Default::default(),
             timestamp: chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             session_path: String::new(),
             config_name: String::new(),
@@ -667,6 +477,32 @@ mod tests {
         // Empty/default state (I5): no sessions + no buffered logs → no tabs,
         // which drives the "No Sessions" placeholder.
         assert!(merge_config_names(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn entry_from_history_is_not_shown_twice() {
+        let seq = zbus::message::Sequence::default();
+        assert!(!already_shown(&[], seq));
+        assert!(already_shown(&[entry(4, "same signal")], seq));
+    }
+
+    #[test]
+    fn path_map_leaves_out_placeholder_names() {
+        // A session that logged before the tray knew it is looked up again.
+        let buffered = [
+            ("/s/1".to_string(), crate::tray::FALLBACK_NAME.to_string()),
+            ("/s/2".to_string(), "Work".to_string()),
+        ];
+        let map = build_path_map(&[], &buffered);
+        assert_eq!(map.get("/s/1"), None);
+        assert_eq!(map.get("/s/2").map(String::as_str), Some("Work"));
+    }
+
+    #[test]
+    fn placeholder_name_does_not_replace_a_known_one() {
+        let tray = [("/s/1".to_string(), "Work".to_string())];
+        let buffered = [("/s/1".to_string(), crate::tray::FALLBACK_NAME.to_string())];
+        assert_eq!(build_path_map(&tray, &buffered)["/s/1"], "Work");
     }
 
     #[test]

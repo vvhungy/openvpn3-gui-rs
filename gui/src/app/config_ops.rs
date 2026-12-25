@@ -10,19 +10,13 @@ use zbus::zvariant::OwnedObjectPath;
 use crate::dbus::configuration::{ConfigurationManagerProxy, ConfigurationProxy};
 use crate::tray::{ConfigInfo, VpnTray};
 
-/// The D-Bus error names that mean "the method does not exist on this
-/// interface" — i.e. the daemon predates v22 and has no `Validate()`.
-const MISSING_METHOD_ERROR_NAMES: &[&str] = &[
-    "org.freedesktop.DBus.Error.UnknownMethod",
-    "org.freedesktop.DBus.Error.NoReply",
-];
-
-/// True when `name` is one of the D-Bus error names signalling a missing
-/// method (a pre-v22 daemon with no `Validate()`).
+/// True when `name` is the D-Bus error name for "the method does not exist on
+/// this interface" (a pre-v22 daemon with no `Validate()`). `NoReply` is not:
+/// that is a daemon that crashed or hung on the call.
 ///
 /// Pure (testable) half of [`validate_method_missing`].
 fn is_missing_method_error_name(name: &str) -> bool {
-    MISSING_METHOD_ERROR_NAMES.contains(&name)
+    name == "org.freedesktop.DBus.Error.UnknownMethod"
 }
 
 /// True when a `Validate()` error means the daemon is too old to expose the
@@ -206,7 +200,9 @@ mod tests {
         assert!(is_missing_method_error_name(
             "org.freedesktop.DBus.Error.UnknownMethod"
         ));
-        assert!(is_missing_method_error_name(
+        // The daemon died or hung while validating: that says nothing about
+        // whether the method exists, and must not import an unchecked file.
+        assert!(!is_missing_method_error_name(
             "org.freedesktop.DBus.Error.NoReply"
         ));
 

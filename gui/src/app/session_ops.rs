@@ -8,14 +8,40 @@ use tracing::{error, info, warn};
 pub(crate) static USER_DISCONNECTED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-/// Session paths torn down by the auth-retry loop (wrong-password → recreate a
-/// fresh tunnel for the same config). Like `USER_DISCONNECTED` these suppress
-/// the SessDestroyed reconnect prompt, but they are NOT a user request to drop
-/// protection: a replacement session is coming, so the kill-switch teardown
+/// Session paths being replaced by a new tunnel for the same config: by the
+/// auth-retry loop (wrong password) or the tray's Reconnect. Like
+/// `USER_DISCONNECTED` these suppress the SessDestroyed reconnect prompt, but
+/// they are NOT a user request to drop protection: a replacement session is coming, so the kill-switch teardown
 /// path must skip them. Keeping this separate from `USER_DISCONNECTED` is what
 /// stops an auth retry from stripping the firewall mid-swap (H3).
 pub(crate) static AUTH_RETRY_SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// Session paths the app is tearing down because the backend reported an error,
+/// with whether the tunnel had been up. Not a user request to drop protection:
+/// counting these as `USER_DISCONNECTED` released the firewall at the moment
+/// the tunnel died. Drained on SessDestroyed.
+static FAILED_SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Mark a session as failed. Call before spawning the disconnect so
+/// SessDestroyed can't be handled ahead of the marker. Poison-tolerant: an
+/// unmarked session reads as an unexpected drop, which keeps the firewall up.
+pub(crate) fn record_session_failure(session_path: &str, was_connected: bool) {
+    if let Ok(mut m) = FAILED_SESSIONS.lock() {
+        // Sticky: a session often reports several errors, and the tray entry
+        // that proves it was up may be gone by the later ones.
+        *m.entry(session_path.to_string()).or_default() |= was_connected;
+    }
+}
+
+/// Consume the failure marker: `Some(was_connected)` if the app ended the session.
+pub(crate) fn take_session_failure(session_path: &str) -> Option<bool> {
+    FAILED_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(session_path))
+}
 
 /// Last stall-driven auto-reconnect attempt, keyed by **config_path** — the
 /// stable identity across a session's destroy/recreate cycle. A stall-driven
@@ -109,13 +135,24 @@ async fn new_tunnel_with_retry(
     session_manager.NewTunnel(obj_path).await
 }
 
-/// Connect to a VPN configuration
+/// Connect to a VPN configuration. No-op if its tunnel is already up or coming
+/// up: a delayed auto-reconnect or an old Reconnect notification can fire after
+/// the user has reconnected, and a second tunnel would push the first out of
+/// the tray with no way to disconnect it.
 pub(crate) async fn connect_to_config(
     dbus: &zbus::Connection,
     config_path_str: &str,
     tray: &ksni::blocking::Handle<VpnTray>,
     settings: &Settings,
 ) -> anyhow::Result<()> {
+    if tray
+        .update(|t| t.has_active_tunnel(config_path_str))
+        .unwrap_or(false)
+    {
+        info!("Connect skipped: {} already has a tunnel", config_path_str);
+        return Ok(());
+    }
+
     // Get config name (canonical VpnTray lookup). Fallback is FALLBACK_NAME
     // ("VPN Connection"), NOT UNKNOWN_CONFIG_NAME: this name is persisted as
     // most-recent AND drives the pre-0.3.11 keyring-migration lookup, so the
@@ -265,32 +302,89 @@ pub(crate) async fn resume_session(
     Ok(())
 }
 
-/// Disconnect a session and show an error notification.
-/// Marks the session as user-initiated so SessDestroyed won't show a redundant reconnect prompt.
-pub(crate) async fn disconnect_with_message(
+/// Disconnect a session at the user's request, marked as such so SessDestroyed
+/// releases the firewall and shows no reconnect prompt.
+pub(crate) async fn disconnect_by_user(
+    dbus: &zbus::Connection,
+    session_path: &str,
+) -> anyhow::Result<()> {
+    let marked = mark_user_disconnect(session_path);
+    let result = session_action(dbus, session_path, "disconnect").await;
+    if result.is_err() {
+        let still_alive = session_is_alive(dbus, session_path).await;
+        settle_failed_disconnect(session_path, marked, still_alive);
+    }
+    result
+}
+
+/// Record that the user asked to end this session. Returns `false` if an earlier
+/// request had already done so. Poison-tolerant: worst case is a redundant
+/// reconnect prompt, never a panic that blocks the disconnect.
+fn mark_user_disconnect(session_path: &str) -> bool {
+    match USER_DISCONNECTED.lock() {
+        Ok(mut set) => set.insert(session_path.to_string()),
+        Err(_) => {
+            warn!("USER_DISCONNECTED lock poisoned — SessDestroyed may show reconnect prompt");
+            false
+        }
+    }
+}
+
+/// After a Disconnect call failed: a session that is still there keeps running,
+/// so forget the request — a later drop would be a real one, and must keep the
+/// firewall up. A session that is gone still has its SessDestroyed to come.
+///
+/// `marked`: this call recorded the request. If not, an earlier Disconnect did,
+/// and may be what this one collided with.
+fn settle_failed_disconnect(session_path: &str, marked: bool, still_alive: bool) {
+    if marked
+        && still_alive
+        && let Ok(mut set) = USER_DISCONNECTED.lock()
+    {
+        set.remove(session_path);
+    }
+}
+
+/// Whether the session still answers on D-Bus.
+async fn session_is_alive(dbus: &zbus::Connection, session_path: &str) -> bool {
+    let Ok(builder) = SessionProxy::builder(dbus).path(session_path) else {
+        return false;
+    };
+    match builder.cache_properties(CacheProperties::No).build().await {
+        Ok(session) => session.status().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// End a session whose sign-in the user cancelled, and say so.
+///
+/// Recorded as an attempt that never came up, not as a disconnect by the user:
+/// auto-reconnect may have opened that window after a drop, and closing it is no
+/// request to take down the firewall the drop left standing.
+pub(crate) async fn cancel_sign_in(dbus: &zbus::Connection, session_path: &str, message: &str) {
+    record_session_failure(session_path, false);
+    if let Err(e) = session_action(dbus, session_path, "disconnect").await {
+        error!("Failed to disconnect session {}: {}", session_path, e);
+        // Still there, so it may yet connect; a later drop is a new event.
+        if session_is_alive(dbus, session_path).await {
+            take_session_failure(session_path);
+        }
+    }
+    crate::dialogs::show_connection_error_notification("Connection Cancelled", message);
+}
+
+/// Disconnect a session and show an error notification, without classifying
+/// why it ended.
+pub(crate) async fn disconnect_and_notify(
     dbus: &zbus::Connection,
     session_path: &str,
     title: &str,
     message: &str,
 ) {
-    // NOTE: the auth-retry counter is NOT cleared here. It is keyed on the
-    // config *path* (see credential_handler::retry), which this generic
-    // disconnect/notify helper does not receive. Clearing it was a pre-T1
-    // no-op anyway once the map became path-keyed. The one caller that must
-    // reset the budget (max-attempts lockout, status_handler) clears it
-    // explicitly on the path; the happy path clears on ConnConnected.
-    // Mark as user-initiated to suppress the SessDestroyed reconnect notification.
-    // Poison-tolerant: matches the rest of session_ops; worst case is a redundant
-    // reconnect prompt, never a panic that blocks the disconnect.
-    if let Ok(mut set) = USER_DISCONNECTED.lock() {
-        set.insert(session_path.to_string());
-    } else {
-        warn!("USER_DISCONNECTED lock poisoned — SessDestroyed may show reconnect prompt");
-    }
     if let Err(e) = session_action(dbus, session_path, "disconnect").await {
         error!("Failed to disconnect session {}: {}", session_path, e);
     }
-    crate::dialogs::show_error_notification(title, message);
+    crate::dialogs::show_connection_error_notification(title, message);
 }
 
 #[cfg(test)]
@@ -342,6 +436,53 @@ mod tests {
     #[test]
     fn test_user_disconnected_lock_accessible() {
         let _guard = USER_DISCONNECTED.lock().unwrap();
+    }
+
+    #[test]
+    fn failed_disconnect_of_a_live_session_is_forgotten() {
+        // Otherwise a real drop hours later counts as wanted and the firewall
+        // is released.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_failed";
+        USER_DISCONNECTED.lock().unwrap().insert(PATH.to_string());
+        settle_failed_disconnect(PATH, true, true);
+        assert!(!USER_DISCONNECTED.lock().unwrap().contains(PATH));
+    }
+
+    #[test]
+    fn a_failed_second_disconnect_keeps_the_first_request() {
+        // The first call is still ending the session; without its marker that
+        // would count as a drop and keep the firewall up.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_twice";
+        assert!(mark_user_disconnect(PATH));
+        assert!(!mark_user_disconnect(PATH));
+        settle_failed_disconnect(PATH, false, true);
+        assert!(USER_DISCONNECTED.lock().unwrap().remove(PATH));
+    }
+
+    #[test]
+    fn failed_disconnect_of_a_gone_session_still_counts_as_wanted() {
+        // It went away by itself first; SessDestroyed is still on its way.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_disconnect_gone";
+        USER_DISCONNECTED.lock().unwrap().insert(PATH.to_string());
+        settle_failed_disconnect(PATH, true, false);
+        assert!(USER_DISCONNECTED.lock().unwrap().remove(PATH));
+    }
+
+    #[test]
+    fn session_failure_marker_is_consumed_once() {
+        const PATH: &str = "/net/openvpn/v3/sessions/test_failure_marker";
+        record_session_failure(PATH, true);
+        assert_eq!(take_session_failure(PATH), Some(true));
+        assert_eq!(take_session_failure(PATH), None);
+    }
+
+    #[test]
+    fn later_failure_signal_does_not_forget_the_tunnel_was_up() {
+        // ConnFailed then ProcStopped: by the second, the tray entry may be gone.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_failure_sticky";
+        record_session_failure(PATH, true);
+        record_session_failure(PATH, false);
+        assert_eq!(take_session_failure(PATH), Some(true));
     }
 
     #[test]

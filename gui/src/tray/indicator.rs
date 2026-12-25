@@ -56,6 +56,12 @@ pub enum TrayAction {
     Statistics(String),        // session D-Bus path
     RemoveConfig(String),      // config D-Bus path
     ForgetCredentials(String), // config D-Bus path — forget saved creds, keep config
+    /// "Dismiss" on the unexpected-disconnect notification, or "Unblock Internet"
+    /// in the menu: release what the dropped tunnel left behind, sparing tunnels
+    /// that are still up.
+    DismissDrop,
+    /// (config_path, config_name): ask in a window what to do about a lost VPN.
+    AskAfterDrop(String, String),
     ImportConfig,
     About,
     Quit,
@@ -164,6 +170,9 @@ pub struct VpnTray {
     pixmaps: HashMap<&'static str, Vec<ksni::Icon>>,
     /// Whether kill-switch is enabled in settings (shown in menu row)
     pub kill_switch_enabled: bool,
+    /// Whether the kill-switch rules are loaded. They outlive the session that
+    /// brought them, so the per-session flags can't tell.
+    pub firewall_up: bool,
     /// Bypass (split-tunnel) state — system-wide, not per-session.
     /// Reflects the *install* state of routes, not the configured-list state.
     pub bypass_state: BypassState,
@@ -177,8 +186,15 @@ impl VpnTray {
             pixmaps: super::pixmaps::build_pixmap_cache(),
             action_tx,
             kill_switch_enabled: false,
+            firewall_up: false,
             bypass_state: BypassState::Off,
         }
+    }
+
+    /// Whether the kill-switch is holding back all traffic: its rules are loaded
+    /// and no VPN is up to carry any.
+    pub(crate) fn is_blocking(&self) -> bool {
+        self.firewall_up && !self.sessions.values().any(|s| s.status.is_connected())
     }
 
     /// Get the icon theme paths where our custom icons are installed

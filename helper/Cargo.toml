@@ -1,6 +1,6 @@
 [package]
 name = "openvpn3-killswitch-helper"
-version = "0.4.6"
+version = "0.4.8"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["HungVV <vvhung@yahoo.com>"]
@@ -32,7 +32,10 @@ serde_json = "1"
 maintainer = "HungVV <vvhung@yahoo.com>"
 copyright = "2026, HungVV"
 license-file = ["../LICENSE", "0"]
-depends = "$auto, nftables"
+depends = "$auto, nftables, iproute2"
+# Optional: without it, connections already open to a bypassed network stay in
+# the VPN until they close.
+recommends = "conntrack"
 section = "net"
 priority = "optional"
 assets = [
@@ -45,7 +48,8 @@ assets = [
 [package.metadata.generate-rpm]
 summary = "Kill-switch helper for openvpn3-gui-rs"
 license = "GPL-3.0-or-later"
-requires = { nftables = "*" }
+requires = { nftables = "*", iproute = "*" }
+recommends = { conntrack-tools = "*" }
 
 [[package.metadata.generate-rpm.assets]]
 source = "../target/release/openvpn3-killswitch-helper"

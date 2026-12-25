@@ -1,12 +1,13 @@
 # Maintainer: HungVV <vvhung@yahoo.com>
 pkgname=openvpn3-killswitch-helper
-pkgver=0.4.6
+pkgver=0.4.8
 pkgrel=1
 pkgdesc="Privileged D-Bus helper installing nftables kill-switch rules for openvpn3-gui-rs"
 arch=('x86_64' 'aarch64')
 url="https://github.com/vvhungy/openvpn3-gui-rs"
 license=('GPL-3.0-or-later')
-depends=('nftables' 'dbus')
+depends=('nftables' 'iproute2' 'dbus')
+optdepends=('conntrack-tools: move already open connections when split tunneling changes')
 makedepends=('rust' 'cargo')
 source=("openvpn3-gui-rs-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
