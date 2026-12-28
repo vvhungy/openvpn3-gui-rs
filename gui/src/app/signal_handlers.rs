@@ -242,6 +242,13 @@ pub(super) fn decide_kill_switch_teardown(
     }
 }
 
+/// Whether a destroyed session made way for a new tunnel. If the user disconnected
+/// it just as the app was about to replace it, the user's decision counts: the
+/// firewall is released. Pure (I6).
+fn was_replaced(user_initiated: bool, marked_replaced: bool) -> bool {
+    marked_replaced && !user_initiated
+}
+
 /// How `SessDestroyed` should treat a session that is gone.
 #[derive(Debug, PartialEq, Eq)]
 enum DropAction {
@@ -454,11 +461,12 @@ fn handle_session_destroyed(
     } else {
         false
     };
-    let auth_retry = if let Ok(mut set) = super::session_ops::AUTH_RETRY_SESSIONS.lock() {
+    let marked_replaced = if let Ok(mut set) = super::session_ops::AUTH_RETRY_SESSIONS.lock() {
         set.remove(&session_path)
     } else {
         false
     };
+    let auth_retry = was_replaced(user_initiated, marked_replaced);
 
     let failure = super::session_ops::take_session_failure(&session_path);
     let teardown = decide_kill_switch_teardown(&session_path, auth_retry, survivors_at_destroy);
@@ -572,7 +580,7 @@ fn spawn_auto_reconnect(
         glib::timeout_future_seconds(delay).await;
         let settings = crate::settings::Settings::new();
         match super::session_ops::connect_to_config(&dbus, &config_path, &tray, &settings).await {
-            Ok(()) => info!("Auto-reconnect succeeded for '{}'", config_name),
+            Ok(()) => info!("Auto-reconnect of '{}' is under way", config_name),
             Err(e) => {
                 warn!(
                     "Auto-reconnect failed for '{}': {}; falling back to notification",
@@ -592,7 +600,9 @@ fn spawn_auto_reconnect(
 
 #[cfg(test)]
 mod tests {
-    use super::{DropAction, KillSwitchTeardown, classify_drop, decide_kill_switch_teardown};
+    use super::{
+        DropAction, KillSwitchTeardown, classify_drop, decide_kill_switch_teardown, was_replaced,
+    };
 
     fn session_with_status(major: u32, minor: u32) -> crate::tray::SessionInfo {
         crate::tray::SessionInfo {
@@ -706,6 +716,15 @@ mod tests {
         // Even with no survivors, an auth-retry swap must leave the firewall up.
         let d = decide_kill_switch_teardown(A, true, vec![]);
         assert_eq!(d, KillSwitchTeardown::Skip);
+    }
+
+    #[test]
+    fn a_users_disconnect_releases_the_firewall_even_during_a_swap() {
+        let decide =
+            |by_user, marked| decide_kill_switch_teardown(A, was_replaced(by_user, marked), vec![]);
+        assert_eq!(decide(true, true), KillSwitchTeardown::Full);
+        assert_eq!(decide(false, true), KillSwitchTeardown::Skip);
+        assert_eq!(decide(true, false), KillSwitchTeardown::Full);
     }
 
     #[test]

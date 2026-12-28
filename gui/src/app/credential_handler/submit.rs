@@ -82,7 +82,7 @@ pub(super) async fn handle_submit_outcome(
                     "Session '{}' queue reset, re-dispatching credentials",
                     ctx.config_name
                 );
-                super::request_credentials(
+                let asked = super::request_credentials(
                     &ctx.dbus,
                     &ctx.session_path,
                     &ctx.config_path,
@@ -90,6 +90,9 @@ pub(super) async fn handle_submit_outcome(
                     Default::default(),
                 )
                 .await;
+                if let Err(e) = asked {
+                    error!("Could not ask for credentials: {}", e);
+                }
             } else {
                 error!("Failed to submit credentials: {}", e);
                 crate::dialogs::show_connection_error_notification(

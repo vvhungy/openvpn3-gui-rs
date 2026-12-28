@@ -457,20 +457,41 @@ fn handle_quit(
     parent: &ApplicationWindow,
 ) {
     info!("Tray action: Quit");
+    quit_or_ask(settings, tray, gtk_app, parent, None);
+}
+
+/// Quit, unless there is something to warn about that the user hasn't `agreed` to.
+/// Checked again when they agree: the VPN may have dropped or come up while the
+/// question was open.
+fn quit_or_ask(
+    settings: &Settings,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    gtk_app: &GtkApplication,
+    parent: &ApplicationWindow,
+    agreed: Option<&'static str>,
+) {
     let (blocking, connected) = tray
         .update(|t| {
             let connected = t.sessions.values().any(|s| s.status.is_connected());
             (t.is_blocking(), connected)
         })
         .unwrap_or_default();
-    match quit_warning(blocking, connected, settings.enable_kill_switch()) {
-        Some(warning) => crate::dialogs::show_quit_confirmation_dialog(
-            Some(parent.upcast_ref()),
-            gtk_app.clone(),
-            warning,
-        ),
-        None => gtk_app.quit(),
-    }
+    let warning = quit_warning(blocking, connected, settings.enable_kill_switch());
+    let Some(warning) = unanswered(warning, agreed) else {
+        gtk_app.quit();
+        return;
+    };
+    let on_agree = {
+        let (settings, tray) = (settings.clone(), tray.clone());
+        let (gtk_app, parent) = (gtk_app.clone(), parent.clone());
+        move || quit_or_ask(&settings, &tray, &gtk_app, &parent, Some(warning))
+    };
+    crate::dialogs::show_quit_confirmation_dialog(Some(parent.upcast_ref()), warning, on_agree);
+}
+
+/// The warning still to be shown, if any. Pure (I6).
+fn unanswered(warning: Option<&'static str>, agreed: Option<&'static str>) -> Option<&'static str> {
+    warning.filter(|_| warning != agreed)
 }
 
 /// What to warn about before quitting, which always removes the firewall rules.
@@ -496,7 +517,7 @@ fn quit_warning(blocking: bool, connected: bool, kill_switch_on: bool) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::quit_warning;
+    use super::{quit_warning, unanswered};
 
     #[test]
     fn quitting_asks_whenever_protection_would_end() {
@@ -507,6 +528,19 @@ mod tests {
         }
         let warning = quit_warning(false, true, true).unwrap();
         assert!(warning.contains("stay connected"), "{warning}");
+    }
+
+    #[test]
+    fn agreeing_holds_only_for_what_was_shown() {
+        let connected = quit_warning(false, true, true);
+        let blocking = quit_warning(true, false, true);
+        assert_eq!(unanswered(connected, None), connected);
+        assert_eq!(unanswered(connected, connected), None);
+        // The VPN dropped, or came back, while the question was open.
+        assert_eq!(unanswered(blocking, connected), blocking);
+        assert_eq!(unanswered(connected, blocking), connected);
+        // Nothing left to lose by the time the user agreed.
+        assert_eq!(unanswered(None, connected), None);
     }
 
     #[test]

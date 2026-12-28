@@ -1,7 +1,7 @@
 //! Pure credential-slot / label-matching logic for the credentials dialog.
 //!
 //! Split out of `mod` so the dialog's async D-Bus loop stays separate from the
-//! unit-testable label-probing helpers. The dialog queries the D-Bus queue once
+//! unit-testable label-probing helpers. The D-Bus queue is read
 //! into [`CredentialSlot`]s, and these functions decide which keyring labels to
 //! probe and how to map queue slots onto the standard dialog fields. No I/O, no
 //! tray/D-Bus state: hermetic, unit-tested here.

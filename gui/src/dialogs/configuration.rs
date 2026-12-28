@@ -3,9 +3,9 @@
 //! No testable pure surface — GTK widget builders.
 
 use gtk4::prelude::*;
-use gtk4::{Application as GtkApplication, IconSize, Image};
 use gtk4::{Box as GtkBox, Orientation, Separator};
 use gtk4::{Entry, FileChooserAction, FileChooserDialog, Grid, Label, ResponseType};
+use gtk4::{IconSize, Image};
 use tracing::debug;
 
 use super::layout::{
@@ -413,14 +413,18 @@ fn build_import_result_window(
     window
 }
 
-/// Show quit-while-kill-switch-active confirmation dialog.
+/// Ask before quitting with the kill-switch active. Replaces a question already
+/// open, whose text may be out of date, and is shown even if another window, such
+/// as the sign-in, is modal: the tray menu would seem dead otherwise.
 pub fn show_quit_confirmation_dialog(
     parent: Option<&gtk4::Window>,
-    gtk_app: GtkApplication,
     warning: &'static str,
+    on_agree: impl Fn() + 'static,
 ) {
+    const KEY: &str = "quit_confirmation";
     let parent = parent.cloned();
-    super::singleton::present_global("quit_confirmation", move || {
+    super::singleton::dismiss_keyed(KEY);
+    super::singleton::present_keyed_system(KEY, move || {
         let window = gtk4::Window::builder()
             .title("Quit with kill-switch active?")
             .modal(true)
@@ -464,7 +468,7 @@ pub fn show_quit_confirmation_dialog(
                 let window = window.clone();
                 move || {
                     window.close();
-                    gtk_app.quit();
+                    on_agree();
                 }
             },
         ));

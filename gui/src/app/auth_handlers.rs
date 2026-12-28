@@ -59,7 +59,7 @@ fn handle_user_input_required(
     glib::spawn_future_local(async move {
         match super::auth_dispatch::dispatch_for_session(&dbus_conn, &session_path).await {
             Some(super::auth_dispatch::AuthDispatch::Credentials) => {
-                super::credential_handler::request_credentials(
+                let asked = super::credential_handler::request_credentials(
                     &dbus_conn,
                     &session_path,
                     &config_path,
@@ -67,6 +67,9 @@ fn handle_user_input_required(
                     Default::default(),
                 )
                 .await;
+                if let Err(e) = asked {
+                    warn!("Could not ask for credentials: {}", e);
+                }
             }
             None => {
                 warn!("No input slots found for {}", session_path);
@@ -85,7 +88,7 @@ fn handle_credentials_required(
     let dbus_conn = conn.clone();
     let (config_name, config_path) = crate::tray::session_config_identity(tray, path);
     glib::spawn_future_local(async move {
-        super::credential_handler::request_credentials(
+        let asked = super::credential_handler::request_credentials(
             &dbus_conn,
             &session_path,
             &config_path,
@@ -93,6 +96,9 @@ fn handle_credentials_required(
             Default::default(),
         )
         .await;
+        if let Err(e) = asked {
+            warn!("Could not ask for credentials: {}", e);
+        }
     });
 }
 

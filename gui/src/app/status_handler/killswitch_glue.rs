@@ -177,6 +177,10 @@ async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
                 s.kill_switch_active = false;
             }
         });
+        // Drift is about sets that are part of the rules.
+        if crate::app::stats_poller::clear_drift(tray) {
+            crate::dialogs::withdraw_bypass_notification();
+        }
         if had_rules {
             crate::dialogs::close_all_drop_prompts();
             crate::dialogs::show_killswitch_inactive_notification();

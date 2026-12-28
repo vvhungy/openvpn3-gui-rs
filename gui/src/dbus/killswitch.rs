@@ -107,6 +107,9 @@ async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwitchProxy<'_
         .await
 }
 
+/// Whether the last [`helper_missing`] got no answer, which has been logged then.
+static LOOKUP_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// True only when dbus-daemon answers that it can't start the helper — i.e. no
 /// `.service` file is installed for `BUS_NAME`. We deliberately use
 /// `ListActivatableNames` rather than `NameHasOwner` because the helper
@@ -120,12 +123,18 @@ pub async fn helper_missing(conn: &zbus::Connection) -> bool {
         Err(e) => Err(e.into()),
     };
     match names {
-        Ok(names) => !names.iter().any(|n| n.as_str() == BUS_NAME),
+        Ok(names) => {
+            LOOKUP_FAILED.store(false, Ordering::Relaxed);
+            !names.iter().any(|n| n.as_str() == BUS_NAME)
+        }
         Err(e) => {
-            warn!(
-                "kill-switch: could not ask whether the helper is installed: {}",
-                e
-            );
+            // Also asked with every poll: say it once, until it works again.
+            if !LOOKUP_FAILED.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "kill-switch: could not ask whether the helper is installed: {}",
+                    e
+                );
+            }
             false
         }
     }
@@ -493,20 +502,10 @@ mod tests {
     }
 
     fn missing_according_to(daemon: FakeDaemon) -> bool {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
-            let server = zbus::connection::Builder::unix_stream(theirs)
-                .server(zbus::Guid::generate())
-                .unwrap()
-                .p2p()
-                .serve_at("/org/freedesktop/DBus", daemon)
-                .unwrap()
-                .build();
-            let client = zbus::connection::Builder::unix_stream(ours).p2p().build();
-            let (_server, client) = futures::future::try_join(server, client).await.unwrap();
-            helper_missing(&client).await
-        })
+        crate::dbus::stand_in::with_service(
+            |bus| bus.serve_at("/org/freedesktop/DBus", daemon),
+            |conn| async move { helper_missing(&conn).await },
+        )
     }
 
     #[test]

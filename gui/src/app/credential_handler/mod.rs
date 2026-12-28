@@ -25,8 +25,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use glib::object::Cast;
-use tracing::{error, info, warn};
-use zbus::zvariant::OwnedObjectPath;
+use tracing::{info, warn};
 
 use crate::credentials::policy::{display_label_for, is_storable_field};
 use crate::dbus::session::SessionProxy;
@@ -42,37 +41,32 @@ use slots::{CredentialSlot, build_labels_to_try, field_specs, label_matches_cate
 
 /// Fetch credential input slots from D-Bus and show the credentials dialog.
 ///
-/// This queries the D-Bus queue **once** to discover slots, then delegates to
-/// `show_credentials_with_slots` for the dialog loop (which never re-queries).
+/// Reads the D-Bus queue to discover slots, and again once the keyring is unlocked
+/// ([`slots_still_open`]), then delegates to `show_credentials_with_slots` for the
+/// dialog loop (which never re-queries).
 ///
 /// `prefilled` carries previously entered values (e.g. after an `invalid-input`
 /// retry) so the user doesn't have to re-type everything.
+///
+/// An error means the session couldn't be asked what it wants, so no window was
+/// shown.
 pub(crate) async fn request_credentials(
     dbus: &zbus::Connection,
     session_path: &str,
     config_path: &str,
     config_name: &str,
     prefilled: HashMap<String, String>,
-) {
+) -> anyhow::Result<()> {
     let dbus = dbus.clone();
     let session_path = session_path.to_string();
     let config_path = config_path.to_string();
     let config_name = config_name.to_string();
 
-    let Some(session) = build_session_proxy(&dbus, &session_path).await else {
-        return;
-    };
-
-    // Fetch credential slots from the session — ONLY done once here
-    let type_groups = match session.UserInputQueueGetTypeGroup().await {
-        Ok(tg) => tg,
-        Err(e) => {
-            error!("Failed to get input type groups: {}", e);
-            return;
-        }
-    };
-
-    // Collect all credential slots
+    let session = SessionProxy::builder(&dbus)
+        .path(session_path.as_str())?
+        .build()
+        .await?;
+    let type_groups = session.UserInputQueueGetTypeGroup().await?;
     let slots = collect_credential_slots(&session, &type_groups).await;
 
     if slots.is_empty() {
@@ -123,6 +117,17 @@ pub(crate) async fn request_credentials(
     )
     .await;
 
+    // The user may have taken long to unlock the keyring, and nothing takes down a
+    // window that opens after its session ended.
+    if super::leftover_sessions::is_registered(&dbus, &session_path).await == Some(false) {
+        info!("Session {} ended before it was signed in to", session_path);
+        return Ok(());
+    }
+    let Some(slots) = slots_still_open(&session, slots).await? else {
+        info!("Session {} was signed in to meanwhile", session_path);
+        return Ok(());
+    };
+
     // Delegate to the dialog loop — never re-queries D-Bus or keyring
     show_credentials_with_slots(
         dbus,
@@ -132,38 +137,29 @@ pub(crate) async fn request_credentials(
         &slots,
         &resolved,
     );
+    Ok(())
 }
 
-/// Build the session proxy for `session_path`, logging and returning `None`
-/// on any of the three setup failures (bad path, path-set, build).
+/// What `session` still waits for, asked again after `asked` was read and time has
+/// passed. `None` if all of it was entered meanwhile, through another window: one
+/// more would be for a session that is up, and cancelling it would disconnect that.
 ///
-/// Extracted from `request_credentials` so the nested error-guards reduce to a
-/// single `let-else` at the call site. Flattens the two-level `path`/`build`
-/// match into independent steps. Impure async glue — no unit surface.
-async fn build_session_proxy<'a>(
-    dbus: &'a zbus::Connection,
-    session_path: &str,
-) -> Option<SessionProxy<'a>> {
-    let path_obj = match OwnedObjectPath::try_from(session_path) {
-        Ok(p) => p,
-        Err(e) => {
-            error!("Invalid session path: {}", e);
-            return None;
-        }
-    };
-    match SessionProxy::builder(dbus).path(path_obj) {
-        Ok(builder) => match builder.build().await {
-            Ok(s) => Some(s),
-            Err(e) => {
-                error!("Failed to create session proxy: {}", e);
-                None
-            }
-        },
-        Err(e) => {
-            error!("Failed to set session path: {}", e);
-            None
-        }
+/// OpenVPN3 lists only what has not been provided yet. A session that asked for
+/// nothing to begin with gets the standard fields, as before.
+async fn slots_still_open(
+    session: &SessionProxy<'_>,
+    asked: Vec<CredentialSlot>,
+) -> anyhow::Result<Option<Vec<CredentialSlot>>> {
+    let type_groups = session.UserInputQueueGetTypeGroup().await?;
+    let open = type_groups
+        .iter()
+        .any(|(kind, _)| *kind == ClientAttentionType::Credentials as u32);
+    if !open {
+        return Ok(asked.is_empty().then_some(asked));
     }
+    // It may want something else by now, e.g. a code after the password.
+    let now = collect_credential_slots(session, &type_groups).await;
+    Ok(Some(if now.is_empty() { asked } else { now }))
 }
 
 /// Collect credential-type slots from the
@@ -313,4 +309,119 @@ fn show_credentials_with_slots(
         },
         on_cancel,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const PATH: &str = "/net/openvpn/v3/sessions/ask1";
+
+    /// The input queue of an OpenVPN3 v27 session: every call covers only what has
+    /// not been provided yet. `None` if the session is gone.
+    type Queue = Arc<Mutex<Option<Vec<(u32, &'static str)>>>>;
+
+    struct FakeSession(Queue);
+
+    impl FakeSession {
+        fn open(&self) -> zbus::fdo::Result<Vec<(u32, &'static str)>> {
+            let gone = || zbus::fdo::Error::UnknownObject("No such session".into());
+            self.0.lock().unwrap().clone().ok_or_else(gone)
+        }
+    }
+
+    #[zbus::interface(name = "net.openvpn.v3.sessions")]
+    impl FakeSession {
+        #[zbus(name = "UserInputQueueGetTypeGroup")]
+        fn type_groups(&self) -> zbus::fdo::Result<Vec<(u32, u32)>> {
+            let mut groups: Vec<_> = self.open()?.iter().map(|(g, _)| (1, *g)).collect();
+            groups.dedup();
+            Ok(groups)
+        }
+
+        #[zbus(name = "UserInputQueueCheck")]
+        fn check(&self, _kind: u32, group: u32) -> zbus::fdo::Result<Vec<u32>> {
+            let open = self.open()?;
+            let ids = (0u32..).zip(&open).filter(|(_, (g, _))| *g == group);
+            Ok(ids.map(|(id, _)| id).collect())
+        }
+
+        #[zbus(name = "UserInputQueueFetch")]
+        fn fetch(
+            &self,
+            kind: u32,
+            group: u32,
+            id: u32,
+        ) -> zbus::fdo::Result<(u32, u32, u32, String, String, bool)> {
+            let name = self.open()?[id as usize].1.to_string();
+            Ok((kind, group, id, name, String::new(), true))
+        }
+    }
+
+    /// Run `test` against a session that waits for `open`.
+    fn with_queue(
+        open: Option<Vec<(u32, &'static str)>>,
+        test: impl AsyncFnOnce(&zbus::Connection, SessionProxy<'_>, Queue),
+    ) {
+        let queue: Queue = Arc::new(Mutex::new(open));
+        crate::dbus::stand_in::with_service(
+            |bus| bus.serve_at(PATH, FakeSession(queue.clone())),
+            |dbus| {
+                let queue = queue.clone();
+                async move {
+                    let session = SessionProxy::builder(&dbus)
+                        .path(PATH)
+                        .unwrap()
+                        .build()
+                        .await
+                        .unwrap();
+                    test(&dbus, session, queue).await
+                }
+            },
+        );
+    }
+
+    fn names(slots: Option<Vec<CredentialSlot>>) -> Option<Vec<String>> {
+        slots.map(|s| s.into_iter().map(|slot| slot.label).collect())
+    }
+
+    async fn asked(session: &SessionProxy<'_>) -> Vec<CredentialSlot> {
+        let groups = session.UserInputQueueGetTypeGroup().await.unwrap();
+        collect_credential_slots(session, &groups).await
+    }
+
+    #[test]
+    fn what_was_entered_in_another_window_is_not_asked_for_again() {
+        let login = vec![(1, "username"), (1, "password")];
+        with_queue(Some(login), async |_, session, queue| {
+            let first = asked(&session).await;
+            let still = slots_still_open(&session, first.clone()).await.unwrap();
+            assert_eq!(names(still).unwrap(), ["username", "password"]);
+            // Signed in, and the server wants a code on top.
+            *queue.lock().unwrap() = Some(vec![(5, "dynamic_challenge")]);
+            let still = slots_still_open(&session, first.clone()).await.unwrap();
+            assert_eq!(names(still).unwrap(), ["dynamic_challenge"]);
+            *queue.lock().unwrap() = Some(vec![]);
+            assert!(slots_still_open(&session, first).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_session_that_never_said_what_it_wants_still_gets_a_window() {
+        with_queue(Some(vec![]), async |_, session, _| {
+            let still = slots_still_open(&session, vec![]).await.unwrap();
+            assert_eq!(names(still), Some(vec![]));
+        });
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_asked_is_an_error() {
+        with_queue(None, async |dbus, session, _| {
+            let asked = vec![CredentialSlot::named("password", true)];
+            assert!(slots_still_open(&session, asked).await.is_err());
+            let request = request_credentials(dbus, PATH, "/c/1", "VPN", HashMap::new());
+            assert!(request.await.is_err(), "reported, not swallowed");
+        });
+    }
 }

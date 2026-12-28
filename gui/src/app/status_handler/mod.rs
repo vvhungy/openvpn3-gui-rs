@@ -263,6 +263,8 @@ pub(super) async fn setup_status_handler(
                     // on Reconnect is safe).
                     if status.is_connected() {
                         clear_credential_attempts_on_connect(&tray_for_status, &path);
+                        // Cancelling a leftover sign-in window would disconnect.
+                        crate::dialogs::close_credentials_dialog(&path);
                         killswitch_glue::on_connected(&conn, &path, &tray_for_status);
                     }
 

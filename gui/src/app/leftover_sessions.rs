@@ -9,7 +9,7 @@
 //! Closing one whose backend is gone works but still returns an error, so
 //! success is read from the session manager's list, never from the reply.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tracing::{info, warn};
 use zbus::proxy::CacheProperties;
@@ -96,24 +96,42 @@ pub(super) fn collect(tray: &ksni::blocking::Handle<VpnTray>, config_path: &str)
         .unwrap_or_default()
 }
 
-/// Close what [`collect`] found, to make way for a new tunnel. They are marked
-/// as replaced, so their end leaves the firewall alone and asks nothing —
-/// except those the user disconnected, which must still release it.
+/// Mark a session as making way for a new one, so that its end leaves the
+/// firewall alone and asks nothing — unless the user disconnected it, which must
+/// still release the firewall. Returns whether this call marked it.
+pub(super) fn mark_replaced(session_path: &str) -> bool {
+    let (Ok(by_user), Ok(mut replaced)) = (USER_DISCONNECTED.lock(), AUTH_RETRY_SESSIONS.lock())
+    else {
+        return false;
+    };
+    mark(session_path, &by_user, &mut replaced)
+}
+
+/// [`mark_replaced`] on the given sets. Pure (I6).
+fn mark(path: &str, by_user: &HashSet<String>, replaced: &mut HashSet<String>) -> bool {
+    !by_user.contains(path) && replaced.insert(path.to_string())
+}
+
+/// Take back [`mark_replaced`]: the session stays, so its end, when it comes, is a
+/// real one.
+pub(super) fn unmark_replaced(session_path: &str) {
+    if let Ok(mut set) = AUTH_RETRY_SESSIONS.lock() {
+        set.remove(session_path);
+    }
+}
+
+/// Close what [`collect`] found, to make way for a new tunnel (see
+/// [`mark_replaced`]).
 pub(super) async fn close_replaced(dbus: &zbus::Connection, leftovers: Vec<String>) {
     for path in leftovers {
-        let by_user = USER_DISCONNECTED.lock().is_ok_and(|s| s.contains(&path));
-        let marked = !by_user
-            && AUTH_RETRY_SESSIONS
-                .lock()
-                .is_ok_and(|mut s| s.insert(path.clone()));
+        let marked = mark_replaced(&path);
         if close(dbus, &path).await {
             info!("Closed ended session {} before reconnecting", path);
             continue;
         }
         warn!("Ended session {} could not be closed", path);
-        // Not replaced after all: its end, when it comes, is a real one.
-        if marked && let Ok(mut set) = AUTH_RETRY_SESSIONS.lock() {
-            set.remove(&path);
+        if marked {
+            unmark_replaced(&path);
         }
     }
 }
@@ -305,30 +323,20 @@ mod tests {
     }
 
     /// Run `test` against a session manager holding one session at `path`.
-    fn with_session<F, Fut>(path: &str, backend: Backend, test: F)
+    fn with_session<F, Fut>(path: &'static str, backend: Backend, test: F)
     where
         F: FnOnce(zbus::Connection, Registered) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let registered: Registered =
             Arc::new(Mutex::new(HashMap::from([(path.to_string(), backend)])));
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
-            let guid = zbus::Guid::generate();
-            let server = zbus::connection::Builder::unix_stream(theirs)
-                .server(guid)
-                .unwrap()
-                .p2p()
-                .serve_at("/net/openvpn/v3/sessions", FakeManager(registered.clone()))
-                .unwrap()
-                .serve_at(path, FakeSession(registered.clone(), path.to_string()))
-                .unwrap()
-                .build();
-            let client = zbus::connection::Builder::unix_stream(ours).p2p().build();
-            let (_server, client) = futures::future::try_join(server, client).await.unwrap();
-            test(client, registered).await;
-        });
+        crate::dbus::stand_in::with_service(
+            |bus| {
+                bus.serve_at("/net/openvpn/v3/sessions", FakeManager(registered.clone()))?
+                    .serve_at(path, FakeSession(registered.clone(), path.to_string()))
+            },
+            |dbus| test(dbus, registered.clone()),
+        );
     }
 
     fn is_replaced(path: &str) -> bool {
@@ -375,6 +383,18 @@ mod tests {
             assert!(!is_replaced(path));
             assert!(USER_DISCONNECTED.lock().unwrap().remove(path));
         });
+    }
+
+    #[test]
+    fn a_mark_is_put_once_and_never_on_a_user_disconnect() {
+        let by_user = HashSet::from(["/s/1".to_string()]);
+        let mut replaced = HashSet::new();
+        assert!(!mark("/s/1", &by_user, &mut replaced));
+        assert!(replaced.is_empty());
+        assert!(mark("/s/2", &by_user, &mut replaced));
+        // Whoever put it first takes it back, nobody else.
+        assert!(!mark("/s/2", &by_user, &mut replaced));
+        assert!(replaced.contains("/s/2"));
     }
 
     #[test]

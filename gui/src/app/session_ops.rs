@@ -93,6 +93,8 @@ use crate::dbus::types::SessionStatus;
 use crate::settings::Settings;
 use crate::tray::{SessionInfo, VpnTray};
 
+use super::connecting::{ConnectGuard, OpenSession};
+
 /// D-Bus error names that indicate cold-start activation race — first
 /// `NewTunnel` after fresh login can fire before openvpn3-sessionmgr has
 /// spawned; the service activates on demand and subsequent attempts succeed.
@@ -153,7 +155,7 @@ pub(crate) async fn connect_to_config(
         info!("Connect skipped: {} already has a tunnel", config_path_str);
         return Ok(());
     }
-    let Some(_guard) = super::connecting::ConnectGuard::acquire(config_path_str) else {
+    let Some(guard) = ConnectGuard::acquire(config_path_str) else {
         info!("Connect skipped: {} is being connected", config_path_str);
         return Ok(());
     };
@@ -169,8 +171,16 @@ pub(crate) async fn connect_to_config(
     // Save as most recent
     settings.set_most_recent_config(config_path_str, &config_name);
 
-    if super::connecting::continue_open_session(dbus, tray, config_path_str, &config_name).await? {
-        return Ok(());
+    match super::connecting::continue_open_session(dbus, tray, config_path_str, &config_name)
+        .await?
+    {
+        OpenSession::None => {}
+        OpenSession::Settled => return Ok(()),
+        OpenSession::NeedsCredentials(path) => {
+            drop(guard);
+            ask_for_credentials(dbus, &path, config_path_str, &config_name).await?;
+            return Ok(());
+        }
     }
 
     // Remove any stale sessions for this config before creating a new one.
@@ -223,45 +233,44 @@ pub(crate) async fn connect_to_config(
         .path(session_path.clone())?
         .build()
         .await?;
-    start_session(
-        dbus,
-        &session,
-        session_path.as_str(),
-        config_path_str,
-        &config_name,
-    )
-    .await
+    let started = start_session(&session).await?;
+    drop(guard);
+    if !started {
+        ask_for_credentials(dbus, session_path.as_str(), config_path_str, &config_name).await?;
+    }
+    Ok(())
 }
 
-/// Tell a session that isn't running to connect, asking for credentials first if
-/// it needs any.
-pub(super) async fn start_session(
+/// Tell a session that isn't running to connect. Returns `false` if it needs
+/// credentials first.
+pub(super) async fn start_session(session: &SessionProxy<'_>) -> anyhow::Result<bool> {
+    let path = session.inner().path().as_str();
+    // Ready() fails if credentials are needed
+    if let Err(e) = session.Ready().await {
+        info!("Session not ready (needs credentials): {}", e);
+        return Ok(false);
+    }
+    session.Connect().await?;
+    info!("Session connected: {}", path);
+    Ok(true)
+}
+
+/// Show the sign-in window for a session without anything filled in but what the
+/// keyring holds. Waits for the keyring to be unlocked, i.e. for the user.
+async fn ask_for_credentials(
     dbus: &zbus::Connection,
-    session: &SessionProxy<'_>,
     session_path: &str,
     config_path: &str,
     config_name: &str,
 ) -> anyhow::Result<()> {
-    // Try Ready() — will fail if credentials are needed
-    match session.Ready().await {
-        Ok(()) => {
-            session.Connect().await?;
-            info!("Session connected: {}", session_path);
-        }
-        Err(e) => {
-            info!("Session not ready (needs credentials): {}", e);
-            super::credential_handler::request_credentials(
-                dbus,
-                session_path,
-                config_path,
-                config_name,
-                HashMap::new(),
-            )
-            .await;
-        }
-    }
-
-    Ok(())
+    super::credential_handler::request_credentials(
+        dbus,
+        session_path,
+        config_path,
+        config_name,
+        HashMap::new(),
+    )
+    .await
 }
 
 /// Perform a session action (disconnect, pause, resume, restart)
@@ -315,15 +324,7 @@ pub(crate) async fn resume_session(
             info!("Session not ready after resume (needs credentials): {}", e);
             let (config_name, config_path) =
                 crate::tray::session_config_identity(tray, session_path_str);
-            let sp = session_path_str.to_string();
-            super::credential_handler::request_credentials(
-                dbus,
-                &sp,
-                &config_path,
-                &config_name,
-                HashMap::new(),
-            )
-            .await;
+            ask_for_credentials(dbus, session_path_str, &config_path, &config_name).await?;
         }
     }
 
