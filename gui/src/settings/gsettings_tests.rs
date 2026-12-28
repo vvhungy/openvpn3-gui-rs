@@ -29,6 +29,15 @@ fn test_specific_config_path_default() {
     assert_eq!(Settings::new_empty().specific_config_path(), "");
 }
 
+#[test]
+fn test_log_level_without_a_schema() {
+    let s = Settings::new_empty();
+    assert!(!s.has_log_level());
+    assert_eq!(s.log_level(), "");
+    s.set_log_level("debug");
+    s.connect_log_level_changed(|_| unreachable!("nothing to watch"));
+}
+
 // --- Setters do not panic when schema is absent ---
 
 #[test]

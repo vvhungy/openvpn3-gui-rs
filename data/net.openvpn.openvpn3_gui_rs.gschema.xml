@@ -211,5 +211,21 @@
         window close, restored on open. Range: 300–3000.
       </description>
     </key>
+
+    <key name="log-level" type="s">
+      <choices>
+        <choice value='error'/>
+        <choice value='warning'/>
+        <choice value='info'/>
+        <choice value='debug'/>
+      </choices>
+      <default>'info'</default>
+      <summary>Log level</summary>
+      <description>
+        How much the app writes to the system journal: errors only, warnings
+        too, what happens to each session as well (info), or everything
+        (debug). RUST_LOG and the command line take precedence.
+      </description>
+    </key>
   </schema>
 </schemalist>

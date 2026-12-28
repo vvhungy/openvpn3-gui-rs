@@ -3,6 +3,7 @@ use gtk4::{Box as GtkBox, CheckButton, ComboBoxText, Label, Orientation, Separat
 
 use crate::autostart;
 use crate::dialogs::layout::{CONTENT_MARGIN, INDENT, SECTION_SPACING};
+use crate::logging::{self, LogLevel};
 use crate::settings::Settings;
 use crate::tray::ConfigInfo;
 
@@ -18,6 +19,7 @@ pub(super) struct GeneralWidgets {
     pub stall_spin: SpinButton,
     pub auto_reconnect_check: CheckButton,
     pub auto_reconnect_spin: SpinButton,
+    pub log_level_combo: ComboBoxText,
 }
 
 pub(super) fn build(settings: &Settings, configs: &[ConfigInfo]) -> (GtkBox, GeneralWidgets) {
@@ -205,6 +207,33 @@ pub(super) fn build(settings: &Settings, configs: &[ConfigInfo]) -> (GtkBox, Gen
         });
     }
 
+    general.append(&Separator::new(Orientation::Horizontal));
+
+    let log_level_row = GtkBox::new(Orientation::Horizontal, 8);
+    let log_level_label = Label::builder()
+        .label("Log level (system journal):")
+        .halign(gtk4::Align::Start)
+        .hexpand(true)
+        .build();
+    let log_level_combo = ComboBoxText::new();
+    for level in LogLevel::ALL {
+        log_level_combo.append(Some(level.id()), level.label());
+    }
+    log_level_combo.set_active_id(Some(LogLevel::from_id(&settings.log_level()).id()));
+    log_level_combo.set_sensitive(settings.has_log_level());
+    log_level_row.append(&log_level_label);
+    log_level_row.append(&log_level_combo);
+    general.append(&log_level_row);
+
+    let log_level_hint = Label::builder()
+        .label("Not used now: the app was started with its own log level")
+        .margin_start(INDENT)
+        .halign(gtk4::Align::Start)
+        .visible(settings.has_log_level() && !logging::follows_settings())
+        .build();
+    log_level_hint.add_css_class("dim-label");
+    general.append(&log_level_hint);
+
     let widgets = GeneralWidgets {
         radio_specific,
         radio_recent,
@@ -217,6 +246,7 @@ pub(super) fn build(settings: &Settings, configs: &[ConfigInfo]) -> (GtkBox, Gen
         stall_spin,
         auto_reconnect_check,
         auto_reconnect_spin,
+        log_level_combo,
     };
 
     (general, widgets)

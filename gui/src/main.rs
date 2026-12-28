@@ -2,9 +2,7 @@
 //!
 //! This is a Rust/GTK4 rewrite of the original Python/GTK3 implementation.
 //!
-//! Messages go to standard output, which is the system journal when the desktop
-//! starts the app. The default level must therefore show what happened to a
-//! session, and nothing that repeats on a timer or that others shouldn't read.
+//! Command-line parsing and start-up; the pure parts are tested below.
 
 mod app;
 mod autostart;
@@ -12,19 +10,18 @@ mod config;
 mod credentials;
 mod dbus;
 mod dialogs;
+mod logging;
 mod settings;
 mod status;
 mod tray;
 
-use std::io::IsTerminal;
-
 use clap::Parser;
 use glib::ExitCode;
-use tracing::{Level, debug, error, info};
-use tracing_subscriber::EnvFilter;
+use tracing::{debug, error, info};
 
 use crate::app::{AppArgs, Application};
 use crate::config::{APPLICATION_NAME, APPLICATION_VERSION};
+use crate::logging::LogLevel;
 
 /// Command-line arguments
 #[derive(Parser, Debug)]
@@ -53,41 +50,18 @@ struct Args {
     files: Vec<String>,
 }
 
+impl Args {
+    fn log_level(&self) -> Option<LogLevel> {
+        LogLevel::from_flags(self.debug || self.verbose > 0, self.silent)
+    }
+}
+
 /// Arguments to hand to GTK: the program name plus files to open. GApplication
 /// exits on options it doesn't know, so our own flags must not reach it.
 fn gtk_argv(program: &str, files: &[String]) -> Vec<String> {
     std::iter::once(program.to_string())
         .chain(files.iter().cloned())
         .collect()
-}
-
-/// The log level the flags ask for. Pure (I6).
-fn log_level(args: &Args) -> Level {
-    if args.debug || args.verbose > 0 {
-        Level::DEBUG
-    } else if args.silent {
-        Level::ERROR
-    } else {
-        Level::INFO
-    }
-}
-
-fn setup_logging(args: &Args) {
-    let filter = EnvFilter::builder()
-        .with_default_directive(log_level(args).into())
-        .from_env_lossy()
-        // Suppress noisy zbus internals (e.g. GTK4's ProvideXdgActivationToken on unsupported compositors)
-        .add_directive("zbus=warn".parse().unwrap());
-
-    let log = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false);
-    if std::io::stdout().is_terminal() {
-        log.init();
-    } else {
-        // The journal stores lines with colour codes as binary data.
-        log.with_ansi(false).init();
-    }
 }
 
 fn main() -> ExitCode {
@@ -104,7 +78,7 @@ fn main() -> ExitCode {
         }
     };
 
-    setup_logging(&args);
+    logging::init(args.log_level());
 
     info!("Starting {APPLICATION_NAME} {APPLICATION_VERSION}");
     debug!("Arguments: {:?}", args);
@@ -141,15 +115,16 @@ mod tests {
     }
 
     #[test]
-    fn session_events_are_logged_unless_silenced() {
-        let level = |flags: &[&str]| {
-            let args = std::iter::once("gui").chain(flags.iter().copied());
-            log_level(&Args::try_parse_from(args).unwrap())
-        };
-        assert_eq!(level(&[]), Level::INFO);
-        assert_eq!(level(&["--silent"]), Level::ERROR);
-        for flag in ["-v", "-vv", "--verbose", "--debug"] {
-            assert_eq!(level(&[flag]), Level::DEBUG, "{flag}");
+    fn verbose_means_debug_however_often_it_is_given() {
+        for (flags, level) in [
+            (&[][..], None),
+            (&["--silent"], Some(LogLevel::Errors)),
+            (&["-v"], Some(LogLevel::Debug)),
+            (&["-vv"], Some(LogLevel::Debug)),
+            (&["--debug"], Some(LogLevel::Debug)),
+        ] {
+            let args = std::iter::once(&"gui").chain(flags);
+            assert_eq!(Args::try_parse_from(args).unwrap().log_level(), level);
         }
     }
 

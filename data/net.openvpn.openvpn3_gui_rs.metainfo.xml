@@ -24,7 +24,7 @@
       <li>Reconnect prompt on unexpected session drop</li>
       <li>Username/password, challenge/OTP, and browser-redirect authentication</li>
       <li>Tabbed session log viewer with live log streaming, per-tab search and log-level filter, filter-aware copy, and persistent window size</li>
-      <li>Tabbed Preferences dialog (General / Security / Routing) for startup, notifications, intervals, timeout, stall detection, kill-switch, split-tunneling bypass CIDR editor with per-entry enable/disable, and credentials</li>
+      <li>Tabbed Preferences dialog (General / Security / Routing) for startup, notifications, intervals, timeout, stall detection, kill-switch, split-tunneling bypass CIDR editor with per-entry enable/disable, credentials, and log level</li>
       <li>Configurable connection timeout with notification</li>
       <li>Connection stall detection — flags an idle tunnel in tray menu and icon</li>
       <li>Kill-switch — block all non-VPN traffic via nftables when a tunnel drops (requires the privileged helper package); always-visible state row (lock/unlock) in tray menu; lock indicator in session label when active; notifications on rule apply (persistent) and removal; helper-missing notification and Preferences hint; quit confirmation warns before removing rules</li>

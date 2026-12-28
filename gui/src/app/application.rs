@@ -47,6 +47,7 @@ impl Application {
 
         let settings = Settings::new();
         crate::autostart::sync_gsettings_from_fs(&settings);
+        crate::logging::follow(&settings);
 
         // `--clear-secret-storage` is handled after the window appears (below, in
         // `connect_startup`) rather than with a blocking `rt.block_on` here:

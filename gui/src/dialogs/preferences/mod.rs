@@ -160,6 +160,9 @@ fn persist_preferences(
     });
     settings.set_auto_reconnect(gw.auto_reconnect_check.is_active());
     settings.set_auto_reconnect_delay_seconds(gw.auto_reconnect_spin.value() as u32);
+    if let Some(id) = gw.log_level_combo.active_id() {
+        settings.set_log_level(&id);
+    }
     settings.set_warn_on_unexpected_disconnect(sw.warn_disconnect_check.is_active());
     settings.set_enable_kill_switch(sw.enable_killswitch_check.is_active());
     settings.set_kill_switch_allow_lan(sw.allow_lan_check.is_active());
