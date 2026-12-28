@@ -6,7 +6,7 @@ use gtk4::prelude::*;
 use gtk4::{Application as GtkApplication, IconSize, Image};
 use gtk4::{Box as GtkBox, Orientation, Separator};
 use gtk4::{Entry, FileChooserAction, FileChooserDialog, Grid, Label, ResponseType};
-use tracing::info;
+use tracing::debug;
 
 use super::layout::{
     BTN_MIN_WIDTH, CONTENT_MARGIN, GRID_SPACING, make_button_row, make_destructive_button_row,
@@ -48,7 +48,7 @@ where
                 && let Some(file) = dialog.file()
                 && let Some(path) = file.path()
             {
-                info!("Selected file: {:?}", path);
+                debug!("Selected file: {:?}", path);
                 on_select(path);
             }
             dialog.close();
@@ -160,7 +160,7 @@ where
             move || {
                 let name = name_entry.text().to_string();
                 if !name.is_empty() {
-                    info!("Importing config '{}' from {:?}", name, path);
+                    debug!("Importing config '{}' from {:?}", name, path);
                     on_import(name, path.clone());
                 }
                 window.close();

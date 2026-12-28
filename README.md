@@ -107,11 +107,24 @@ Arguments:
   [FILE]...                   VPN profiles to import
 
 Options:
-  -v, --verbose               Show more info (stackable, e.g. -vv)
+  -v, --verbose               Show debug-level log output, same as --debug
   -d, --debug                 Show debug-level log output
   -s, --silent                Only show errors
   -c, --clear-secret-storage  Remove all stored credentials on startup
 ```
+
+## Logs
+
+The app logs what happens to each session (connect, pause, resume, status
+changes, disconnect) to standard output. Started from the application menu or at
+login, that goes to the system journal:
+
+```
+journalctl --user -b _COMM=openvpn3-gui-rs
+```
+
+Passwords, codes and sign-in addresses are left out, but profile names are not:
+check the text before you share it. **View Logs** shows OpenVPN3's own messages.
 
 ## License
 

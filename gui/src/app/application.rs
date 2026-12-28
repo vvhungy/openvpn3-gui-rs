@@ -257,7 +257,7 @@ impl Application {
             let parent = app.windows().into_iter().next();
             for file in files {
                 if let Some(path) = file.path() {
-                    info!("Open file: {:?}", path);
+                    tracing::debug!("Open file: {:?}", path);
                     let dbus = dbus_conn.clone();
                     let tray = tray_for_open.clone();
                     // Clone per iteration: the move closure below captures this,

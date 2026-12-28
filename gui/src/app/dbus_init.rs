@@ -145,7 +145,7 @@ async fn fetch_config_infos(
 
     let mut configs = Vec::new();
     for path in &config_paths {
-        info!("Fetching config at path: {}", path);
+        debug!("Fetching config at path: {}", path);
         match ConfigurationProxy::builder(dbus)
             .path(path.clone())?
             .build()

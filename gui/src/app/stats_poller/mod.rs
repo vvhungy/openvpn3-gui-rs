@@ -211,11 +211,6 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
         .collect();
     let missing_count = missing.len();
     let extra_count = report.extra.len();
-    tracing::warn!(
-        missing_count,
-        extra = extra_count,
-        "bypass drift detected by periodic verify"
-    );
     // Re-arm guard: the gate was captured before the verify await. A disconnect
     // / split-tunnel toggle during that window can have moved bypass_state to
     // Off/Failed on the single-threaded main loop; only transition into Drifted
@@ -235,6 +230,11 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
         })
         .unwrap_or(false);
     if transitioned {
+        tracing::warn!(
+            missing_count,
+            extra = extra_count,
+            "bypass drift detected by periodic verify"
+        );
         crate::dialogs::show_bypass_drift_notification(&missing, extra_count);
     }
 }

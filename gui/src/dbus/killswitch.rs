@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::OnceCell;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zbus::fdo;
 use zbus::proxy::CacheProperties;
 
@@ -419,7 +419,8 @@ pub async fn verify_bypass_set(
                 extra,
             };
             if !report.is_clean() {
-                info!(
+                // Repeats with every poll; the poller reports the change.
+                debug!(
                     v4_missing = report.v4_missing.len(),
                     v6_missing = report.v6_missing.len(),
                     extra = report.extra.len(),

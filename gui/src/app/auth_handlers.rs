@@ -7,7 +7,7 @@
 //!
 //! The pure surface is the browser sign-in address: [`classify_auth_uri`] gates
 //! it before it reaches the default handler, [`is_new_auth_request`] opens it
-//! once, and [`loggable_message`] keeps it out of the log. The dispatch fns
+//! once, and [`loggable_message`] keeps it and challenges out of the log. The dispatch fns
 //! themselves are async with no branching logic to unit test.
 
 use std::sync::Mutex;
@@ -153,11 +153,13 @@ fn is_new_auth_request(
     true
 }
 
-/// The part of a status message that may be logged. A sign-in address usually
-/// carries a one-time token that lets its holder complete the sign-in.
+/// The part of a status message that may be logged. The server writes the text
+/// of a sign-in request: an address usually carries a one-time token that lets
+/// its holder complete the sign-in, a challenge may say anything, over any number
+/// of lines. OpenVPN3 writes all other messages itself.
 pub(super) fn loggable_message<'a>(status: &SessionStatus, message: &'a str) -> &'a str {
-    if status.needs_url_auth() {
-        "(sign-in address hidden)"
+    if status.is_auth_request() && !message.is_empty() {
+        "(sign-in request hidden)"
     } else {
         message
     }
@@ -256,9 +258,17 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_address_is_kept_out_of_the_log() {
+    fn sign_in_requests_are_kept_out_of_the_log() {
         let url_auth = SessionStatus::new(3, 22, String::new());
         assert!(!loggable_message(&url_auth, URL).contains("token"));
+        // 2/4 = input required, 3/21 = challenge
+        for (major, minor) in [(2, 4), (3, 21)] {
+            let status = SessionStatus::new(major, minor, String::new());
+            assert!(status.is_auth_request());
+            let logged = loggable_message(&status, "Code sent to a@b.c\nERROR forged");
+            assert!(!logged.contains("Code"), "{logged}");
+            assert_eq!(loggable_message(&status, ""), "");
+        }
         let connected = SessionStatus::new(2, 7, String::new());
         assert_eq!(loggable_message(&connected, "hello"), "hello");
     }

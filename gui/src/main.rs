@@ -2,9 +2,9 @@
 //!
 //! This is a Rust/GTK4 rewrite of the original Python/GTK3 implementation.
 //!
-//! No testable pure surface — CLI parsing + GTK application bootstrap.
-//! Log-level selector is a 4-branch if/else embedded in entry-point glue;
-//! extracting it would be more code than it saves.
+//! Messages go to standard output, which is the system journal when the desktop
+//! starts the app. The default level must therefore show what happened to a
+//! session, and nothing that repeats on a timer or that others shouldn't read.
 
 mod app;
 mod autostart;
@@ -15,6 +15,8 @@ mod dialogs;
 mod settings;
 mod status;
 mod tray;
+
+use std::io::IsTerminal;
 
 use clap::Parser;
 use glib::ExitCode;
@@ -30,7 +32,7 @@ use crate::config::{APPLICATION_NAME, APPLICATION_VERSION};
 #[command(version = APPLICATION_VERSION)]
 #[command(about = "Simple indicator application for OpenVPN3")]
 struct Args {
-    /// Show more info (lower log level)
+    /// Show debug info, same as --debug
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 
@@ -38,7 +40,7 @@ struct Args {
     #[arg(short, long)]
     debug: bool,
 
-    /// Show less info (higher log level)
+    /// Only show errors
     #[arg(short, long)]
     silent: bool,
 
@@ -59,27 +61,33 @@ fn gtk_argv(program: &str, files: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn setup_logging(args: &Args) {
-    let level = if args.debug {
+/// The log level the flags ask for. Pure (I6).
+fn log_level(args: &Args) -> Level {
+    if args.debug || args.verbose > 0 {
         Level::DEBUG
     } else if args.silent {
         Level::ERROR
-    } else if args.verbose > 0 {
-        Level::INFO
     } else {
-        Level::WARN
-    };
+        Level::INFO
+    }
+}
 
+fn setup_logging(args: &Args) {
     let filter = EnvFilter::builder()
-        .with_default_directive(level.into())
+        .with_default_directive(log_level(args).into())
         .from_env_lossy()
         // Suppress noisy zbus internals (e.g. GTK4's ProvideXdgActivationToken on unsupported compositors)
         .add_directive("zbus=warn".parse().unwrap());
 
-    tracing_subscriber::fmt()
+    let log = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_target(false)
-        .init();
+        .with_target(false);
+    if std::io::stdout().is_terminal() {
+        log.init();
+    } else {
+        // The journal stores lines with colour codes as binary data.
+        log.with_ansi(false).init();
+    }
 }
 
 fn main() -> ExitCode {
@@ -130,6 +138,19 @@ mod tests {
         let args = Args::try_parse_from(["gui", "--debug", "a.ovpn", "-c"]).unwrap();
         assert!(args.debug && args.clear_secret_storage);
         assert_eq!(args.files, ["a.ovpn"]);
+    }
+
+    #[test]
+    fn session_events_are_logged_unless_silenced() {
+        let level = |flags: &[&str]| {
+            let args = std::iter::once("gui").chain(flags.iter().copied());
+            log_level(&Args::try_parse_from(args).unwrap())
+        };
+        assert_eq!(level(&[]), Level::INFO);
+        assert_eq!(level(&["--silent"]), Level::ERROR);
+        for flag in ["-v", "-vv", "--verbose", "--debug"] {
+            assert_eq!(level(&[flag]), Level::DEBUG, "{flag}");
+        }
     }
 
     #[test]

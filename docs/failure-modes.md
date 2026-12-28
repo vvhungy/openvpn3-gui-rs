@@ -81,7 +81,7 @@ in the sprint that picks it up. Until then these are closed, not deferred.
 
 - **#6, #7** Version checks (manager + helper). Log-only mismatch is
   acceptable: app degrades gracefully, the version probe is informational
-  by design, and users running `--verbose` see the warning. Notification
+  by design, and the warning is in the journal. Notification
   would add UX noise without an actionable recovery step (users can't
   hot-upgrade openvpn3 from the tray).
 - **#12** Auth dispatch returns None on rare D-Bus proxy failure. Existing
