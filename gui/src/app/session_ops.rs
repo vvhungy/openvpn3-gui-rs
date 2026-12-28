@@ -204,6 +204,10 @@ pub(crate) async fn connect_to_config(
     let obj_path = zbus::zvariant::ObjectPath::try_from(config_path_str)?;
     let session_path = new_tunnel_with_retry(&session_manager, obj_path).await?;
     info!("Session created: {}", session_path);
+    if has_ended(tray, session_path.as_str()) {
+        info!("Session {} has ended already", session_path);
+        return Ok(());
+    }
 
     // Add session to tray immediately
     let sp = session_path.as_str().to_string();
@@ -229,14 +233,46 @@ pub(crate) async fn connect_to_config(
         );
     });
 
+    let path = session_path.as_str();
+    let result = start_new_session(dbus, path, config_path_str, &config_name, guard).await;
+    if let Err(e) = &result {
+        if has_ended(tray, path) {
+            info!("Session {} ended while it was started: {}", path, e);
+            return Ok(());
+        }
+        // OpenVPN3 couldn't set it up, so no signal will take the entry away.
+        if super::leftover_sessions::is_registered(dbus, path).await == Some(false) {
+            let path = path.to_string();
+            tray.update(move |t| t.sessions.remove(&path));
+        }
+    }
+    result
+}
+
+/// Whether the app has seen the session end. Then that has been dealt with: by the
+/// user, who disconnected it, or by offering to reconnect. A session that merely
+/// can't be found may never have been set up, which nobody has heard of.
+fn has_ended(tray: &ksni::blocking::Handle<VpnTray>, session_path: &str) -> bool {
+    tray.update(|t| t.has_ended(session_path)).unwrap_or(false)
+}
+
+/// Start a session just created, or show its sign-in window. Lets go of `guard`
+/// before waiting for the user.
+async fn start_new_session(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    config_path: &str,
+    config_name: &str,
+    guard: ConnectGuard,
+) -> anyhow::Result<()> {
     let session = SessionProxy::builder(dbus)
-        .path(session_path.clone())?
+        .path(session_path)?
         .build()
         .await?;
     let started = start_session(&session).await?;
     drop(guard);
     if !started {
-        ask_for_credentials(dbus, session_path.as_str(), config_path_str, &config_name).await?;
+        ask_for_credentials(dbus, session_path, config_path, config_name).await?;
     }
     Ok(())
 }

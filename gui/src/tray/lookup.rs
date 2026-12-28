@@ -90,6 +90,14 @@ impl VpnTray {
             .map(|(path, _)| path.clone())
     }
 
+    /// True if the session at `session_path` is known to have ended. `false` for one
+    /// the tray doesn't know (I3).
+    pub(crate) fn has_ended(&self, session_path: &str) -> bool {
+        self.sessions
+            .get(session_path)
+            .is_some_and(|s| s.status.is_reconnectable())
+    }
+
     /// True if [`Self::open_session`] finds one.
     pub(crate) fn has_open_session(&self, config_path: &str) -> bool {
         self.open_session(config_path).is_some()
@@ -228,6 +236,17 @@ mod tests {
             assert_eq!(open, None, "2/{minor}");
         }
         assert_eq!(tray_with_status(2, 7).open_session("/c/other"), None);
+    }
+
+    #[test]
+    fn a_session_has_ended_only_if_the_tray_saw_it_end() {
+        for minor in [9, 10, 11, 16] {
+            assert!(tray_with_status(2, minor).has_ended("/s/1"), "2/{minor}");
+        }
+        // Placeholder of one OpenVPN3 may have failed to set up, connected, unknown
+        assert!(!tray_with_status(0, 0).has_ended("/s/1"));
+        assert!(!tray_with_status(2, 7).has_ended("/s/1"));
+        assert!(!empty_tray().has_ended("/s/1"));
     }
 
     #[test]

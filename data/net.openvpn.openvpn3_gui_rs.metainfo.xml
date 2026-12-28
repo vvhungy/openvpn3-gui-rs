@@ -64,10 +64,12 @@
           <li>Connecting: a VPN whose session the server ended, for example after a long pause, can be connected again. It used to fail with "A session with this configuration profile is already running".</li>
           <li>Connecting: when a server ends a connected session, the app now offers to reconnect, or reconnects by itself if set to. It used to do neither.</li>
           <li>Connecting: choosing Connect twice no longer ends in a false "Connection Failed".</li>
-          <li>Connecting: if a session ends just as you connect or resume it, the app says so instead of doing nothing.</li>
+          <li>Connecting: if the app cannot find out what a session needs to sign in, it says so instead of doing nothing.</li>
           <li>Sign-in: choosing Connect for a VPN that waits for sign-in brings its window back instead of failing.</li>
           <li>Sign-in: the window shows what the server asks for, such as which characters of a PIN, instead of only "Authentication Code".</li>
-          <li>Sign-in: the window now also opens when an HTTP proxy login or the passphrase of a private key is asked for while connecting.</li>
+          <li>Sign-in: the window now also opens when an HTTP proxy login or the passphrase of a private key is asked for while connecting. Saving the proxy login keeps its user name too.</li>
+          <li>Sign-in: the window no longer opens for a VPN that connected while the keyring was being unlocked. Cancelling it disconnected the VPN.</li>
+          <li>Sign-in: codes some servers ask for are no longer saved with "Remember credentials". Clear Saved Credentials in Preferences removes any saved before.</li>
           <li>Kill-switch: quitting while it blocks all traffic now asks first. It used to lift the block without a word if no VPN was connected.</li>
           <li>Kill-switch: if the app cannot find out whether the helper is installed, it now tries to load the rules anyway instead of reporting the helper as missing.</li>
           <li>Kill-switch: the warning about changed split-tunneling rules goes away when the kill-switch is turned off.</li>
@@ -75,7 +77,7 @@
           <li>Preferences: new log level setting on the General tab. It applies at once.</li>
           <li>Logs: colour codes no longer end up in the journal, and repeated split-tunneling warnings are gone.</li>
           <li>Known problem: with IPv6, the kill-switch can cut off a VPN server or bypass network after a while, and split tunneling can use the wrong network interface or fail. IPv4 is not affected, except that split tunneling also fails for it if the IPv6 default route has no gateway.</li>
-          <li>Testing: the suite grew to 587 tests, and CI now checks the settings schema.</li>
+          <li>Testing: the suite grew to 593 tests, and CI now checks the settings schema.</li>
         </ul>
       </description>
     </release>

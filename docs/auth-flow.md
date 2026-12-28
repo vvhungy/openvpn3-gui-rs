@@ -49,7 +49,7 @@ Server sends:  StatusChange(major=2/Connection, minor=4/CfgRequireUser, "Dynamic
     │
     └─► request_credentials() — the same window as in flow A
           ├─► Reads the slots, unlocks the keyring, then reads the slots again
-          │   └─ all filled in meanwhile → no window
+          │   └─ all filled in meanwhile, or connected → no window
           ├─► Show the sign-in window with the server's challenge text
           └─► On submit:
                 ├─► A field left empty → re-show the window, nothing sent

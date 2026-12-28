@@ -6,6 +6,8 @@
 //! probe and how to map queue slots onto the standard dialog fields. No I/O, no
 //! tray/D-Bus state: hermetic, unit-tested here.
 
+use std::collections::HashMap;
+
 use crate::credentials::policy::server_prompt;
 
 /// One value the session waits for, as read from its input queue.
@@ -136,6 +138,23 @@ pub(super) fn field_specs(slots: &[CredentialSlot]) -> Vec<FieldSpec> {
         .collect()
 }
 
+/// What to fill into a field: the value kept under its own name, or for the user
+/// name and password one kept under another spelling, e.g. "Enter username". Not
+/// if two fields share the category, as it could belong to the other one.
+///
+/// Codes have no other spellings. All the rest falls into their category, so a key
+/// passphrase would end up in a challenge and be sent to the server. Pure (I6).
+pub(super) fn saved_value(spec: &FieldSpec, known: &HashMap<String, String>) -> Option<String> {
+    let respelled = || {
+        let any = spec.sole && matches!(spec.category, "Username" | "Password");
+        known
+            .iter()
+            .find(|(label, _)| any && label_matches_category(label, spec.category))
+            .map(|(_, value)| value)
+    };
+    known.get(&spec.label).or_else(respelled).cloned()
+}
+
 /// Look up a label's `masked` flag in the queue slots. `false` when the label
 /// isn't present (treated as unmasked — the dialog defaults to showing input).
 pub(super) fn slot_mask(label: &str, slots: &[CredentialSlot]) -> bool {
@@ -148,7 +167,7 @@ pub(super) fn slot_mask(label: &str, slots: &[CredentialSlot]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CredentialSlot, build_labels_to_try, field_specs, slot_mask};
+    use super::{CredentialSlot, build_labels_to_try, field_specs, saved_value, slot_mask};
 
     fn labels(slots: &[CredentialSlot]) -> Vec<String> {
         field_specs(slots).into_iter().map(|f| f.label).collect()
@@ -206,6 +225,41 @@ mod tests {
         let pin = Some("Enter characters 2 and 5 of your PIN".to_string());
         // Username (no slot), password, challenge
         assert_eq!(prompts, [None, None, pin]);
+    }
+
+    /// What each field for `slots` is filled with.
+    fn filled(slots: &[CredentialSlot], known: &[(&str, &str)]) -> Vec<Option<String>> {
+        let known = known
+            .iter()
+            .map(|(label, value)| (label.to_string(), value.to_string()))
+            .collect();
+        let specs = field_specs(slots);
+        specs.iter().map(|spec| saved_value(spec, &known)).collect()
+    }
+
+    #[test]
+    fn a_login_saved_under_another_spelling_is_filled_in() {
+        let slots = [
+            CredentialSlot::named("username", false),
+            CredentialSlot::named("password", true),
+        ];
+        let known = [("Enter username", "me"), ("Your password", "secret")];
+        let expected = [Some("me".to_string()), Some("secret".to_string()), None];
+        assert_eq!(filled(&slots, &known), expected);
+        assert_eq!(filled(&slots, &[]), [None, None, None]);
+    }
+
+    #[test]
+    fn a_saved_secret_is_never_filled_into_a_challenge() {
+        // Username (no slot), password (no slot), and what the server asks
+        let known = [("pk_passphrase", "key"), ("http_proxy_pass", "proxy")];
+        for label in ["dynamic_challenge", "auth_pending"] {
+            let slots = [CredentialSlot::named(label, false)];
+            assert_eq!(filled(&slots, &known), [None, None, None], "{label}");
+        }
+        // Its own field still gets it.
+        let slots = [CredentialSlot::named("pk_passphrase", true)];
+        assert_eq!(filled(&slots, &known), [None, None, Some("key".into())]);
     }
 
     #[test]

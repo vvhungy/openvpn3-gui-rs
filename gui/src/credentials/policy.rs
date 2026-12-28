@@ -6,8 +6,8 @@
 
 /// Whether a credential slot should be offered for keyring storage.
 ///
-/// Username and password slots are always storable; arbitrary masked slots
-/// (typically OTP fields) are also storable. Unmasked non-credential slots
+/// Username and password slots, the proxy's too, are always storable; so are other
+/// masked slots, e.g. a key passphrase. Unmasked non-credential slots
 /// (e.g. plaintext challenges) are not storable.
 ///
 /// **One-time / challenge values are never storable** even when masked: a
@@ -17,12 +17,16 @@
 /// closes the old bypass where `mask=true` alone made any masked slot storable.
 pub(crate) fn is_storable_field(label: &str, mask: bool) -> bool {
     let lower = label.to_lowercase();
-    let is_credential = lower.contains("username") || lower.contains("password") || mask;
+    let is_credential = lower.contains("username")
+        || lower.contains("password")
+        || lower == "http_proxy_user"
+        || mask;
     let is_single_use = lower.contains("one-time")
         || lower.contains("one time")
         || lower.contains("otp")
         || lower.contains("code")
-        || lower.contains("challenge");
+        || lower.contains("challenge")
+        || lower == "auth_pending";
     is_credential && !is_single_use
 }
 
@@ -173,6 +177,10 @@ mod tests {
             "Two-Factor Code",
             "Challenge Response",
             "Verification Code",
+            // OpenVPN3's own names
+            "static_challenge",
+            "dynamic_challenge",
+            "auth_pending",
         ] {
             assert!(
                 !is_storable_field(label, true),
@@ -183,6 +191,14 @@ mod tests {
                 "{label} must not be storable even when unmasked"
             );
         }
+    }
+
+    #[test]
+    fn a_proxy_login_and_a_key_passphrase_are_storable() {
+        // Masked as OpenVPN3 does it; the user name is of no use without the rest.
+        assert!(is_storable_field("http_proxy_user", false));
+        assert!(is_storable_field("http_proxy_pass", true));
+        assert!(is_storable_field("pk_passphrase", true));
     }
 
     #[test]
