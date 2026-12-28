@@ -81,12 +81,18 @@ impl VpnTray {
         self.is_blocking() || !self.has_active_tunnel(config_path)
     }
 
-    /// True if any session for `config_path` is still open, including one
+    /// The session of `config_path` that is still open, if any, including one
     /// waiting for credentials.
-    pub(crate) fn has_open_session(&self, config_path: &str) -> bool {
+    pub(crate) fn open_session(&self, config_path: &str) -> Option<String> {
         self.sessions
-            .values()
-            .any(|s| s.config_path == config_path && !s.status.is_reconnectable())
+            .iter()
+            .find(|(_, s)| s.config_path == config_path && !s.status.is_reconnectable())
+            .map(|(path, _)| path.clone())
+    }
+
+    /// True if [`Self::open_session`] finds one.
+    pub(crate) fn has_open_session(&self, config_path: &str) -> bool {
+        self.open_session(config_path).is_some()
     }
 }
 
@@ -208,6 +214,20 @@ mod tests {
         let mut tray = tray_with_status(2, 7);
         tray.firewall_up = true;
         assert!(!tray.drop_needs_answer("/c/work"));
+    }
+
+    #[test]
+    fn a_session_waiting_or_without_a_status_is_open() {
+        // Placeholder, input required, user/password, connected, paused
+        for (major, minor) in [(0, 0), (2, 4), (3, 20), (2, 7), (2, 14)] {
+            let open = tray_with_status(major, minor).open_session("/c/work");
+            assert!(open.is_some(), "{major}/{minor}");
+        }
+        for minor in [9, 10, 11, 16] {
+            let open = tray_with_status(2, minor).open_session("/c/work");
+            assert_eq!(open, None, "2/{minor}");
+        }
+        assert_eq!(tray_with_status(2, 7).open_session("/c/other"), None);
     }
 
     #[test]

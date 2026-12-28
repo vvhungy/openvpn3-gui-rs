@@ -172,7 +172,8 @@ ones replace them in one step.
    Internet**, which does the same as Dismiss, for as long as the rules are up and
    no VPN is connected. A notification can be closed or dropped by the desktop.
 
-Until then nothing but turning the kill-switch off or quitting lifts the block.
+Until then nothing but turning the kill-switch off or quitting lifts the block, and
+quitting asks first.
 Closing the sign-in window of a reconnect only ends that attempt, and asks again
 with Reconnect/Dismiss. So does a reconnect that fails to start. The OpenVPN3
 sessions service exits by itself after a few idle minutes; that changes nothing.

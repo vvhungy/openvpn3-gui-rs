@@ -138,7 +138,8 @@ async fn new_tunnel_with_retry(
 /// Connect to a VPN configuration. No-op if its tunnel is already up or coming
 /// up: a delayed auto-reconnect or an old Reconnect notification can fire after
 /// the user has reconnected, and a second tunnel would push the first out of
-/// the tray with no way to disconnect it.
+/// the tray with no way to disconnect it. A session waiting for the user gets its
+/// sign-in window back instead.
 pub(crate) async fn connect_to_config(
     dbus: &zbus::Connection,
     config_path_str: &str,
@@ -152,6 +153,10 @@ pub(crate) async fn connect_to_config(
         info!("Connect skipped: {} already has a tunnel", config_path_str);
         return Ok(());
     }
+    let Some(_guard) = super::connecting::ConnectGuard::acquire(config_path_str) else {
+        info!("Connect skipped: {} is being connected", config_path_str);
+        return Ok(());
+    };
 
     // Get config name (canonical VpnTray lookup). Fallback is FALLBACK_NAME
     // ("VPN Connection"), NOT UNKNOWN_CONFIG_NAME: this name is persisted as
@@ -163,6 +168,10 @@ pub(crate) async fn connect_to_config(
 
     // Save as most recent
     settings.set_most_recent_config(config_path_str, &config_name);
+
+    if super::connecting::continue_open_session(dbus, tray, config_path_str, &config_name).await? {
+        return Ok(());
+    }
 
     // Remove any stale sessions for this config before creating a new one.
     // Sessions linger in the tray for 3-5s after disconnect (delayed removal);
@@ -210,12 +219,29 @@ pub(crate) async fn connect_to_config(
         );
     });
 
-    // Try Ready() — will fail if credentials are needed
     let session = SessionProxy::builder(dbus)
         .path(session_path.clone())?
         .build()
         .await?;
+    start_session(
+        dbus,
+        &session,
+        session_path.as_str(),
+        config_path_str,
+        &config_name,
+    )
+    .await
+}
 
+/// Tell a session that isn't running to connect, asking for credentials first if
+/// it needs any.
+pub(super) async fn start_session(
+    dbus: &zbus::Connection,
+    session: &SessionProxy<'_>,
+    session_path: &str,
+    config_path: &str,
+    config_name: &str,
+) -> anyhow::Result<()> {
     // Try Ready() — will fail if credentials are needed
     match session.Ready().await {
         Ok(()) => {
@@ -224,12 +250,11 @@ pub(crate) async fn connect_to_config(
         }
         Err(e) => {
             info!("Session not ready (needs credentials): {}", e);
-            let sp = session_path.as_str().to_string();
             super::credential_handler::request_credentials(
                 dbus,
-                &sp,
-                config_path_str,
-                &config_name,
+                session_path,
+                config_path,
+                config_name,
                 HashMap::new(),
             )
             .await;

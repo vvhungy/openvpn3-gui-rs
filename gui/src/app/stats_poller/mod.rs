@@ -167,6 +167,11 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
     if !(bypass_live && any_connected) {
         return;
     }
+    // The live sets are part of the kill-switch rules. Without those the routes
+    // work alone (D4) and there is nothing to compare.
+    if !crate::dbus::killswitch::rules_active() {
+        return;
+    }
 
     // Must keep verifying while Drifted, not just Active, so the `is_clean()`
     // recovery path stays reachable once the missing element is restored

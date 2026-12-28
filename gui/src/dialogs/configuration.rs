@@ -414,7 +414,11 @@ fn build_import_result_window(
 }
 
 /// Show quit-while-kill-switch-active confirmation dialog.
-pub fn show_quit_confirmation_dialog(parent: Option<&gtk4::Window>, gtk_app: GtkApplication) {
+pub fn show_quit_confirmation_dialog(
+    parent: Option<&gtk4::Window>,
+    gtk_app: GtkApplication,
+    warning: &'static str,
+) {
     let parent = parent.cloned();
     super::singleton::present_global("quit_confirmation", move || {
         let window = gtk4::Window::builder()
@@ -440,7 +444,7 @@ pub fn show_quit_confirmation_dialog(parent: Option<&gtk4::Window>, gtk_app: Gtk
         hbox.append(&icon);
 
         let body = Label::builder()
-            .label("Quitting will remove the kill-switch firewall rules.\nYour VPN session will stay connected, but traffic will\nno longer be blocked if the tunnel drops.")
+            .label(warning)
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::Center)
             .wrap(true)

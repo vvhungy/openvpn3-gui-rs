@@ -17,6 +17,7 @@ use crate::dbus::session::SessionProxy;
 
 use super::keyring::{delete_remembered_credentials, save_remembered_credentials};
 use super::show_credentials_with_slots;
+use super::slots::CredentialSlot;
 
 /// Resources captured by the credentials-dialog submit callback, bundled so the
 /// outcome handler receives them as one value (and stays under the argument-count
@@ -27,7 +28,7 @@ pub(super) struct SubmitContext {
     pub(super) config_path: String,
     pub(super) config_name: String,
     pub(super) cred_key: String,
-    pub(super) slots: Vec<(u32, u32, u32, String, bool)>,
+    pub(super) slots: Vec<CredentialSlot>,
     pub(super) prev_snapshot: Rc<HashMap<String, String>>,
 }
 
@@ -117,12 +118,9 @@ fn sanitize_for_log(s: &str) -> String {
 /// A slot is "skipped" when its label has no submitted value, or that value is
 /// empty. Used to short-circuit *before* consuming any D-Bus slots, so the
 /// dialog can safely re-show against the still-valid queue.
-fn any_required_field_empty(
-    slots: &[(u32, u32, u32, String, bool)],
-    values: &[(String, String)],
-) -> bool {
-    slots.iter().any(|(_, _, _, label, _)| {
-        resolve_slot_value(label, values)
+fn any_required_field_empty(slots: &[CredentialSlot], values: &[(String, String)]) -> bool {
+    slots.iter().any(|slot| {
+        resolve_slot_value(&slot.label, values)
             .map(str::is_empty)
             .unwrap_or(true)
     })
@@ -146,7 +144,7 @@ fn resolve_slot_value<'a>(label: &str, values: &'a [(String, String)]) -> Option
 pub(super) async fn submit_credentials(
     dbus: &zbus::Connection,
     session_path: &str,
-    slots: &[(u32, u32, u32, String, bool)],
+    slots: &[CredentialSlot],
     values: &[(String, String)],
 ) -> anyhow::Result<bool> {
     let session_path_obj = OwnedObjectPath::try_from(session_path)?;
@@ -163,10 +161,11 @@ pub(super) async fn submit_credentials(
     }
 
     // All fields filled — provide values to each slot.
-    for (att_type, group, id, label, _mask) in slots {
+    for slot in slots {
+        let label = &slot.label;
         let value = resolve_slot_value(label, values).unwrap_or("");
         match session
-            .UserInputProvide(*att_type, *group, *id, value)
+            .UserInputProvide(slot.att_type, slot.group, slot.id, value)
             .await
         {
             Ok(()) => {
@@ -224,14 +223,12 @@ pub(super) async fn submit_credentials(
 
 #[cfg(test)]
 mod tests {
-    use super::{any_required_field_empty, resolve_slot_value, sanitize_for_log};
+    use super::{CredentialSlot, any_required_field_empty, resolve_slot_value, sanitize_for_log};
 
-    // Slot tuple: (att_type, group, id, label, mask). att/group/id are opaque
-    // to the pure logic under test; mask is unused by both helpers.
-    fn make_slots(labels: &[&str]) -> Vec<(u32, u32, u32, String, bool)> {
+    fn make_slots(labels: &[&str]) -> Vec<CredentialSlot> {
         labels
             .iter()
-            .map(|l| (1, 0, 0, (*l).to_string(), false))
+            .map(|l| CredentialSlot::named(l, false))
             .collect()
     }
 

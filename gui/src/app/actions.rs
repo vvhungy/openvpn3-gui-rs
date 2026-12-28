@@ -457,14 +457,62 @@ fn handle_quit(
     parent: &ApplicationWindow,
 ) {
     info!("Tray action: Quit");
-    let has_connected = tray
-        .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
-        .unwrap_or(false);
-    if has_connected && settings.enable_kill_switch() {
-        let parent = parent.clone();
-        let gtk_app = gtk_app.clone();
-        crate::dialogs::show_quit_confirmation_dialog(Some(parent.upcast_ref()), gtk_app);
+    let (blocking, connected) = tray
+        .update(|t| {
+            let connected = t.sessions.values().any(|s| s.status.is_connected());
+            (t.is_blocking(), connected)
+        })
+        .unwrap_or_default();
+    match quit_warning(blocking, connected, settings.enable_kill_switch()) {
+        Some(warning) => crate::dialogs::show_quit_confirmation_dialog(
+            Some(parent.upcast_ref()),
+            gtk_app.clone(),
+            warning,
+        ),
+        None => gtk_app.quit(),
+    }
+}
+
+/// What to warn about before quitting, which always removes the firewall rules.
+/// `None` if there is nothing to lose. Pure (I6).
+fn quit_warning(blocking: bool, connected: bool, kill_switch_on: bool) -> Option<&'static str> {
+    if blocking {
+        // Also with the setting off: what counts is that the rules are up.
+        Some(
+            "The kill-switch is blocking all traffic because no VPN is connected.\n\
+             Quitting will unblock it, and your apps will go online\n\
+             without a VPN.",
+        )
+    } else if connected && kill_switch_on {
+        Some(
+            "Quitting will remove the kill-switch firewall rules.\n\
+             Your VPN session will stay connected, but traffic will\n\
+             no longer be blocked if the tunnel drops.",
+        )
     } else {
-        gtk_app.quit();
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quit_warning;
+
+    #[test]
+    fn quitting_asks_whenever_protection_would_end() {
+        // After a drop, or paused with "block while paused": no VPN is up.
+        for setting in [true, false] {
+            let warning = quit_warning(true, false, setting).unwrap();
+            assert!(warning.contains("unblock"), "{warning}");
+        }
+        let warning = quit_warning(false, true, true).unwrap();
+        assert!(warning.contains("stay connected"), "{warning}");
+    }
+
+    #[test]
+    fn quitting_does_not_ask_with_nothing_to_lose() {
+        assert_eq!(quit_warning(false, false, true), None);
+        assert_eq!(quit_warning(false, true, false), None);
+        assert_eq!(quit_warning(false, false, false), None);
     }
 }

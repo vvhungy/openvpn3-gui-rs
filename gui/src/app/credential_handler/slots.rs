@@ -2,10 +2,38 @@
 //!
 //! Split out of `mod` so the dialog's async D-Bus loop stays separate from the
 //! unit-testable label-probing helpers. The dialog queries the D-Bus queue once
-//! into a `Vec<(u32, u32, u32, String, bool)>` — `(attention_type, group, id,
-//! label, masked)` — and these functions decide which keyring labels to probe
-//! and how to map queue slots onto the standard dialog fields. No I/O, no
+//! into [`CredentialSlot`]s, and these functions decide which keyring labels to
+//! probe and how to map queue slots onto the standard dialog fields. No I/O, no
 //! tray/D-Bus state: hermetic, unit-tested here.
+
+use crate::credentials::policy::server_prompt;
+
+/// One value the session waits for, as read from its input queue.
+#[derive(Debug, Clone)]
+pub(super) struct CredentialSlot {
+    pub(super) att_type: u32,
+    pub(super) group: u32,
+    pub(super) id: u32,
+    /// OpenVPN3's name for the value, e.g. `password` or `dynamic_challenge`.
+    pub(super) label: String,
+    /// What it asks for. The server's own words in a challenge.
+    pub(super) description: String,
+    pub(super) masked: bool,
+}
+
+#[cfg(test)]
+impl CredentialSlot {
+    pub(super) fn named(label: &str, masked: bool) -> Self {
+        Self {
+            att_type: 1,
+            group: 0,
+            id: 0,
+            label: label.to_string(),
+            description: String::new(),
+            masked,
+        }
+    }
+}
 
 /// Standard credential field labels — the dialog always shows all 3 regardless
 /// of which slots the D-Bus queue currently holds. Extra dialog fields with no
@@ -49,8 +77,8 @@ pub(super) fn label_matches_category(label: &str, standard_label: &str) -> bool 
 /// queue slots. Queue-slot labels come first (the server's actual label wins
 /// when it matches a keyring attribute), then each standard field name and its
 /// known variants.
-pub(super) fn build_labels_to_try(slots: &[(u32, u32, u32, String, bool)]) -> Vec<String> {
-    let mut labels: Vec<String> = slots.iter().map(|(_, _, _, l, _)| l.clone()).collect();
+pub(super) fn build_labels_to_try(slots: &[CredentialSlot]) -> Vec<String> {
+    let mut labels: Vec<String> = slots.iter().map(|s| s.label.clone()).collect();
     for (standard_label, _) in &STANDARD_FIELDS {
         labels.push(standard_label.to_string());
         for variant in keyring_label_variants(standard_label) {
@@ -64,6 +92,8 @@ pub(super) fn build_labels_to_try(slots: &[(u32, u32, u32, String, bool)]) -> Ve
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FieldSpec {
     pub(super) label: String,
+    /// What the server asks for, if it says so.
+    pub(super) prompt: Option<String>,
     pub(super) masked: bool,
     pub(super) category: &'static str,
     /// The only slot in its category, so a value saved under another spelling
@@ -74,16 +104,17 @@ pub(super) struct FieldSpec {
 /// The dialog's fields for a set of queue slots: all three standard categories,
 /// for a consistent look, with one field per slot where a category has any.
 /// Submit needs a value for every slot, so each must have a field.
-pub(super) fn field_specs(slots: &[(u32, u32, u32, String, bool)]) -> Vec<FieldSpec> {
+pub(super) fn field_specs(slots: &[CredentialSlot]) -> Vec<FieldSpec> {
     STANDARD_FIELDS
         .iter()
         .flat_map(|(category, default_mask)| {
             let mut fields: Vec<FieldSpec> = slots
                 .iter()
-                .filter(|(_, _, _, label, _)| label_matches_category(label, category))
-                .map(|(_, _, _, label, masked)| FieldSpec {
-                    label: label.clone(),
-                    masked: *masked,
+                .filter(|slot| label_matches_category(&slot.label, category))
+                .map(|slot| FieldSpec {
+                    label: slot.label.clone(),
+                    prompt: server_prompt(&slot.label, &slot.description),
+                    masked: slot.masked,
                     category,
                     sole: false,
                 })
@@ -91,6 +122,7 @@ pub(super) fn field_specs(slots: &[(u32, u32, u32, String, bool)]) -> Vec<FieldS
             if fields.is_empty() {
                 fields.push(FieldSpec {
                     label: category.to_string(),
+                    prompt: None,
                     masked: *default_mask,
                     category,
                     sole: false,
@@ -106,19 +138,19 @@ pub(super) fn field_specs(slots: &[(u32, u32, u32, String, bool)]) -> Vec<FieldS
 
 /// Look up a label's `masked` flag in the queue slots. `false` when the label
 /// isn't present (treated as unmasked — the dialog defaults to showing input).
-pub(super) fn slot_mask(label: &str, slots: &[(u32, u32, u32, String, bool)]) -> bool {
+pub(super) fn slot_mask(label: &str, slots: &[CredentialSlot]) -> bool {
     slots
         .iter()
-        .find(|(_, _, _, l, _)| l == label)
-        .map(|(_, _, _, _, m)| *m)
+        .find(|slot| slot.label == label)
+        .map(|slot| slot.masked)
         .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_labels_to_try, field_specs, slot_mask};
+    use super::{CredentialSlot, build_labels_to_try, field_specs, slot_mask};
 
-    fn labels(slots: &[(u32, u32, u32, String, bool)]) -> Vec<String> {
+    fn labels(slots: &[CredentialSlot]) -> Vec<String> {
         field_specs(slots).into_iter().map(|f| f.label).collect()
     }
 
@@ -130,7 +162,7 @@ mod tests {
 
     #[test]
     fn slot_replaces_its_standard_field() {
-        let slots = [(1, 0, 0, "Enter Username".to_string(), false)];
+        let slots = [CredentialSlot::named("Enter Username", false)];
         assert_eq!(
             labels(&slots),
             ["Enter Username", "Password", "One-Time Code"]
@@ -142,10 +174,10 @@ mod tests {
         // Submit requires every slot, so one left out made the dialog reopen
         // forever.
         let slots = [
-            (1, 0, 0, "Password".to_string(), true),
-            (1, 0, 1, "HTTP proxy password".to_string(), true),
-            (1, 0, 2, "Private key passphrase".to_string(), true),
-            (1, 0, 3, "Response".to_string(), false),
+            CredentialSlot::named("Password", true),
+            CredentialSlot::named("HTTP proxy password", true),
+            CredentialSlot::named("Private key passphrase", true),
+            CredentialSlot::named("Response", false),
         ];
         assert_eq!(
             labels(&slots),
@@ -163,10 +195,24 @@ mod tests {
     }
 
     #[test]
+    fn a_challenge_carries_the_servers_words() {
+        let mut slots = [
+            CredentialSlot::named("password", true),
+            CredentialSlot::named("dynamic_challenge", true),
+        ];
+        slots[0].description = "Auth Password".into();
+        slots[1].description = "Enter characters 2 and 5 of your PIN".into();
+        let prompts: Vec<_> = field_specs(&slots).into_iter().map(|f| f.prompt).collect();
+        let pin = Some("Enter characters 2 and 5 of your PIN".to_string());
+        // Username (no slot), password, challenge
+        assert_eq!(prompts, [None, None, pin]);
+    }
+
+    #[test]
     fn build_labels_starts_with_slot_labels() {
         // Queue-slot labels are probed before the standard field names so the
         // server's actual label wins when it matches a keyring attribute.
-        let slots = vec![(1, 0, 0, "Server User".to_string(), false)];
+        let slots = vec![CredentialSlot::named("Server User", false)];
         let labels = build_labels_to_try(&slots);
         assert_eq!(labels.first().map(String::as_str), Some("Server User"));
         assert!(labels.contains(&"Username".to_string()));
@@ -187,19 +233,19 @@ mod tests {
 
     #[test]
     fn slot_mask_finds_masked_label() {
-        let slots = vec![(1, 0, 0, "Password".to_string(), true)];
+        let slots = vec![CredentialSlot::named("Password", true)];
         assert!(slot_mask("Password", &slots));
     }
 
     #[test]
     fn slot_mask_unmasked_slot_is_false() {
-        let slots = vec![(1, 0, 0, "Username".to_string(), false)];
+        let slots = vec![CredentialSlot::named("Username", false)];
         assert!(!slot_mask("Username", &slots));
     }
 
     #[test]
     fn slot_mask_missing_label_is_false() {
-        let slots = vec![(1, 0, 0, "Password".to_string(), true)];
+        let slots = vec![CredentialSlot::named("Password", true)];
         assert!(!slot_mask("Username", &slots));
     }
 }

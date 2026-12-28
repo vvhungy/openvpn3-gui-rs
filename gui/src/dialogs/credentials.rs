@@ -19,6 +19,9 @@ use gtk4::{Box as GtkBox, CheckButton, Entry, Grid, Label, Orientation, Password
 
 use super::layout::{CONTENT_MARGIN, GRID_SPACING, make_button_row};
 
+/// Where the server's text wraps, so that it can't stretch the window.
+const PROMPT_WIDTH_CHARS: i32 = 50;
+
 /// A credential field descriptor
 #[derive(Debug, Clone)]
 pub struct CredentialField {
@@ -26,6 +29,8 @@ pub struct CredentialField {
     pub key: String,
     /// Display label shown in the UI (e.g. "Auth Username", "Auth Password")
     pub label: String,
+    /// What the server asks for, shown above the field (if it says so)
+    pub prompt: Option<String>,
     /// Whether the input should be masked (password-style)
     pub masked: bool,
     /// Whether this field can be stored in the credential store
@@ -115,8 +120,23 @@ where
     let mut first_empty_entry: Option<gtk4::Widget> = None;
     let has_storable = fields.iter().any(|f| f.can_store);
 
-    for (i, field) in fields.iter().enumerate() {
-        let row = (i + 1) as i32;
+    let mut row = 0;
+    for field in fields {
+        row += 1;
+        if let Some(prompt) = &field.prompt {
+            // The server's words: plain text, never markup.
+            let prompt = Label::builder()
+                .label(prompt)
+                .use_markup(false)
+                .halign(gtk4::Align::Start)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk4::pango::WrapMode::WordChar)
+                .max_width_chars(PROMPT_WIDTH_CHARS)
+                .build();
+            grid.attach(&prompt, 0, row, 2, 1);
+            row += 1;
+        }
 
         let label = Label::builder()
             .label(format!("{}:", field.label))
@@ -163,13 +183,12 @@ where
     }
 
     // Remember checkbox (only if any field supports storage)
-    let remember_row = (fields.len() + 1) as i32;
     let remember_check = CheckButton::builder()
         .label("Remember credentials")
         .active(has_storable && fields.iter().any(|f| f.saved_value.is_some()))
         .visible(has_storable)
         .build();
-    grid.attach(&remember_check, 0, remember_row, 2, 1);
+    grid.attach(&remember_check, 0, row + 1, 2, 1);
 
     vbox.append(&grid);
 

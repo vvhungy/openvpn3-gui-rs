@@ -38,7 +38,7 @@ use submit::{SubmitContext, handle_submit_outcome, submit_credentials};
 // Pure label/slot logic (field_specs, build_labels_to_try, slot_mask,
 // label_matches_category, keyring_label_variants) + its unit tests live in the
 // `slots` sibling module.
-use slots::{build_labels_to_try, field_specs, label_matches_category};
+use slots::{CredentialSlot, build_labels_to_try, field_specs, label_matches_category};
 
 /// Fetch credential input slots from D-Bus and show the credentials dialog.
 ///
@@ -72,7 +72,7 @@ pub(crate) async fn request_credentials(
         }
     };
 
-    // Collect all credential slots: (type, group, id, label, mask)
+    // Collect all credential slots
     let slots = collect_credential_slots(&session, &type_groups).await;
 
     if slots.is_empty() {
@@ -166,7 +166,7 @@ async fn build_session_proxy<'a>(
     }
 }
 
-/// Collect credential-type slots `(type, group, id, label, mask)` from the
+/// Collect credential-type slots from the
 /// D-Bus input queue.
 ///
 /// Extracted from `request_credentials`'s nested loop. Only the `Credentials`
@@ -175,8 +175,8 @@ async fn build_session_proxy<'a>(
 async fn collect_credential_slots(
     session: &SessionProxy<'_>,
     type_groups: &[(u32, u32)],
-) -> Vec<(u32, u32, u32, String, bool)> {
-    let mut slots: Vec<(u32, u32, u32, String, bool)> = Vec::new();
+) -> Vec<CredentialSlot> {
+    let mut slots: Vec<CredentialSlot> = Vec::new();
     for (att_type, group) in type_groups {
         if *att_type != ClientAttentionType::Credentials as u32 {
             continue;
@@ -185,10 +185,17 @@ async fn collect_credential_slots(
             continue;
         };
         for id in ids {
-            if let Ok((_t, _g, _i, label, _desc, mask)) =
+            if let Ok((_t, _g, _i, label, description, masked)) =
                 session.UserInputQueueFetch(*att_type, *group, id).await
             {
-                slots.push((*att_type, *group, id, label, mask));
+                slots.push(CredentialSlot {
+                    att_type: *att_type,
+                    group: *group,
+                    id,
+                    label,
+                    description,
+                    masked,
+                });
             }
         }
     }
@@ -205,7 +212,7 @@ fn show_credentials_with_slots(
     session_path: String,
     config_path: String,
     config_name: String,
-    slots: &[(u32, u32, u32, String, bool)],
+    slots: &[CredentialSlot],
     prefilled: &HashMap<String, String>,
 ) {
     // Key the credential store on the config's unique D-Bus PATH, not its
@@ -230,6 +237,7 @@ fn show_credentials_with_slots(
             });
             crate::dialogs::CredentialField {
                 label: display_label_for(&spec.label),
+                prompt: spec.prompt,
                 masked: spec.masked,
                 can_store: is_storable_field(&spec.label, spec.masked),
                 saved_value: saved,

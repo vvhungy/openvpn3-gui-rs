@@ -39,9 +39,69 @@ pub(crate) fn display_label_for(label: &str) -> String {
     }
 }
 
+/// Longest server text shown in the sign-in window; it could be of any length.
+const MAX_PROMPT_CHARS: usize = 300;
+
+/// What to show above a field so the user knows what to enter: a challenge in the
+/// server's own words, or e.g. "Private key passphrase". `None` where our own
+/// label says it all. Pure; the server controls the text, so it is cut to a
+/// readable length and one line of flowing text, and must be shown as plain text.
+pub(crate) fn server_prompt(label: &str, description: &str) -> Option<String> {
+    let lower = label.to_lowercase();
+    if lower.contains("username") || lower.contains("password") {
+        return None;
+    }
+    let spaced: String = description
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= MAX_PROMPT_CHARS {
+        return Some(text);
+    }
+    let cut: String = text.chars().take(MAX_PROMPT_CHARS).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- server_prompt ---
+
+    #[test]
+    fn prompt_shows_what_our_label_cannot_say() {
+        let pin = "Enter characters 2 and 5 of your PIN";
+        for label in ["static_challenge", "dynamic_challenge", "auth_pending"] {
+            assert_eq!(server_prompt(label, pin).as_deref(), Some(pin));
+        }
+        assert_eq!(
+            server_prompt("pk_passphrase", "Private key passphrase").as_deref(),
+            Some("Private key passphrase")
+        );
+        assert_eq!(server_prompt("username", "Auth User name"), None);
+        assert_eq!(server_prompt("password", "Auth Password"), None);
+    }
+
+    #[test]
+    fn no_prompt_without_text() {
+        assert_eq!(server_prompt("dynamic_challenge", ""), None);
+        assert_eq!(server_prompt("dynamic_challenge", " \n\t "), None);
+    }
+
+    #[test]
+    fn prompt_is_one_readable_piece_whatever_the_server_sends() {
+        let sent = "Code\r\n\n\x1b[31m sent\tto phone";
+        let shown = server_prompt("auth_pending", sent).unwrap();
+        assert_eq!(shown, "Code [31m sent to phone");
+        // Counted in characters: cutting inside one would panic.
+        let shown = server_prompt("auth_pending", &"é".repeat(5000)).unwrap();
+        assert_eq!(shown.chars().count(), MAX_PROMPT_CHARS + 1);
+        assert!(shown.ends_with('…'));
+    }
 
     // --- is_storable_field ---
 

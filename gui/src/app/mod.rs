@@ -27,6 +27,7 @@ mod auth_dispatch;
 mod auth_handlers;
 pub(crate) mod bypass_apply;
 mod config_ops;
+mod connecting;
 mod credential_handler;
 mod dbus_init;
 mod leftover_sessions;
