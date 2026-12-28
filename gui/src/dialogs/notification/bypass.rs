@@ -10,6 +10,48 @@ use crate::settings::Settings;
 /// the slot so they replace each other rather than stacking on retry.
 const BYPASS_STATE_KEY: &str = "__bypass_state__";
 
+/// The networks for a notification text, cut short to keep it readable; the
+/// helper's log has them all. Pure.
+fn list_networks(cidrs: &[String]) -> String {
+    const MAX_LISTED: usize = 5;
+    let listed = cidrs[..cidrs.len().min(MAX_LISTED)].join(", ");
+    match cidrs.len().saturating_sub(MAX_LISTED) {
+        0 => listed,
+        more => format!("{listed} (+{more} more)"),
+    }
+}
+
+/// Pure.
+fn partial_body(applied: usize, failed: &[String]) -> String {
+    format!(
+        "{applied} bypass network(s) routed; {} failed: {}",
+        failed.len(),
+        list_networks(failed)
+    )
+}
+
+/// Names whichever kind of drift there is; `None` without any. Pure.
+fn drift_body(missing: &[String], extra: usize) -> Option<String> {
+    let networks = list_networks(missing);
+    match (missing.len(), extra) {
+        (0, 0) => None,
+        (0, e) => Some(format!(
+            "{e} unexpected CIDR(s) present in the firewall bypass set — the \
+             live set no longer matches your split-tunnel list.\nReconnect to \
+             restore it."
+        )),
+        (m, 0) => Some(format!(
+            "{m} bypass CIDR(s) missing from the firewall — bypassed hosts \
+             may not route correctly: {networks}\nReconnect to re-install them."
+        )),
+        (m, e) => Some(format!(
+            "{m} bypass CIDR(s) missing ({networks}) and {e} unexpected in the \
+             firewall — the live set no longer matches your split-tunnel \
+             list.\nReconnect to restore it."
+        )),
+    }
+}
+
 async fn send_bypass_state(
     summary: &str,
     body: &str,
@@ -57,24 +99,8 @@ pub fn show_bypass_partial_notification(applied: usize, failed: Vec<(String, Str
     if !Settings::new().show_notifications() {
         return;
     }
-    let failed_count = failed.len();
-    // Cap the CIDR list to keep the notification body readable; full detail
-    // is in the helper journal log.
-    const MAX_LISTED: usize = 5;
-    let listed: Vec<String> = failed
-        .iter()
-        .take(MAX_LISTED)
-        .map(|(c, _)| c.clone())
-        .collect();
-    let tail = if failed_count > MAX_LISTED {
-        format!(" (+{} more)", failed_count - MAX_LISTED)
-    } else {
-        String::new()
-    };
-    let body = format!(
-        "{applied} bypass network(s) routed; {failed_count} failed: {}{tail}",
-        listed.join(", ")
-    );
+    let failed: Vec<String> = failed.into_iter().map(|(cidr, _)| cidr).collect();
+    let body = partial_body(applied, &failed);
     glib::spawn_future_local(async move {
         if let Err(e) = send_bypass_state("Split Tunneling Partially Applied", &body, 2, 0).await {
             warn!("Failed to send bypass partial notification: {}", e);
@@ -153,38 +179,49 @@ pub fn show_bypass_drift_notification(missing: &[String], extra_count: usize) {
     if !Settings::new().show_notifications() {
         return;
     }
-    let missing_count = missing.len();
-    if missing_count == 0 && extra_count == 0 {
+    let Some(body) = drift_body(missing, extra_count) else {
         return;
-    }
-    const MAX_LISTED: usize = 5;
-    let listed: Vec<String> = missing.iter().take(MAX_LISTED).cloned().collect();
-    let tail = if missing_count > MAX_LISTED {
-        format!(" (+{} more)", missing_count - MAX_LISTED)
-    } else {
-        String::new()
-    };
-    let body = match (missing_count, extra_count) {
-        (0, e) => format!(
-            "{e} unexpected CIDR(s) present in the firewall bypass set — the \
-             live set no longer matches your split-tunnel list.\nReconnect to \
-             restore it."
-        ),
-        (m, 0) => format!(
-            "{m} bypass CIDR(s) missing from the firewall — bypassed hosts \
-             may not route correctly: {}{tail}\nReconnect to re-install them.",
-            listed.join(", ")
-        ),
-        (m, e) => format!(
-            "{m} bypass CIDR(s) missing ({}{tail}) and {e} unexpected in the \
-             firewall — the live set no longer matches your split-tunnel \
-             list.\nReconnect to restore it.",
-            listed.join(", ")
-        ),
     };
     glib::spawn_future_local(async move {
         if let Err(e) = send_bypass_state("Split Tunneling Drifted", &body, 2, 0).await {
             warn!("Failed to send bypass drift notification: {}", e);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn networks(count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("10.{i}.0.0/16")).collect()
+    }
+
+    #[test]
+    fn long_lists_are_cut_and_say_so() {
+        assert_eq!(list_networks(&[]), "");
+        assert_eq!(list_networks(&networks(2)), "10.0.0.0/16, 10.1.0.0/16");
+        assert!(!list_networks(&networks(5)).contains("more"));
+        let six = list_networks(&networks(6));
+        assert!(six.ends_with("10.4.0.0/16 (+1 more)"), "{six}");
+    }
+
+    #[test]
+    fn partial_failure_names_the_networks_that_failed() {
+        assert_eq!(
+            partial_body(3, &networks(1)),
+            "3 bypass network(s) routed; 1 failed: 10.0.0.0/16"
+        );
+    }
+
+    #[test]
+    fn drift_names_whichever_kind_there_is() {
+        assert_eq!(drift_body(&[], 0), None);
+        let extra = drift_body(&[], 2).unwrap();
+        assert!(extra.starts_with("2 unexpected") && !extra.contains("missing"));
+        let missing = drift_body(&networks(1), 0).unwrap();
+        assert!(missing.contains("10.0.0.0/16") && !missing.contains("unexpected"));
+        let both = drift_body(&networks(1), 2).unwrap();
+        assert!(both.contains("1 bypass CIDR(s) missing") && both.contains("2 unexpected"));
+    }
 }

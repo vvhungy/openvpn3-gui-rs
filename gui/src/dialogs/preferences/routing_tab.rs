@@ -438,11 +438,12 @@ pub(super) fn build(settings: &Settings) -> (GtkBox, RoutingWidgets) {
         let helper_hint = helper_hint.clone();
         glib::spawn_future_local(async move {
             let system_bus = zbus::Connection::system().await.ok();
-            let present = match system_bus {
-                Some(ref conn) => crate::dbus::killswitch::helper_present(conn).await,
+            let missing = match system_bus {
+                Some(ref conn) => crate::dbus::killswitch::helper_missing(conn).await,
+                // Can't tell, so don't claim it.
                 None => false,
             };
-            if !present {
+            if missing {
                 helper_hint.set_visible(true);
             }
         });

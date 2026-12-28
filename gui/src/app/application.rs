@@ -47,6 +47,7 @@ impl Application {
 
         let settings = Settings::new();
         crate::autostart::sync_gsettings_from_fs(&settings);
+        crate::logging::follow(&settings);
 
         // `--clear-secret-storage` is handled after the window appears (below, in
         // `connect_startup`) rather than with a blocking `rt.block_on` here:
@@ -257,7 +258,7 @@ impl Application {
             let parent = app.windows().into_iter().next();
             for file in files {
                 if let Some(path) = file.path() {
-                    info!("Open file: {:?}", path);
+                    tracing::debug!("Open file: {:?}", path);
                     let dbus = dbus_conn.clone();
                     let tray = tray_for_open.clone();
                     // Clone per iteration: the move closure below captures this,

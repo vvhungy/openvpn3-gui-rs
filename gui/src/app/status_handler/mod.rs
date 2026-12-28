@@ -164,14 +164,6 @@ pub(super) async fn setup_status_handler(
                         .map(|p| p.as_str().to_string())
                         .unwrap_or_default();
                     let status = SessionStatus::new(major, minor, message.to_string());
-                    info!(
-                        "StatusChange: path={}, major={}, minor={}, message={}",
-                        path,
-                        major,
-                        minor,
-                        super::auth_handlers::loggable_message(&status, message)
-                    );
-
                     // Dedup: skip a repeat (major, minor) for an already-seen
                     // path; auth challenges are exempt (a re-emitted credential
                     // request after Resume on an invalidated session must still
@@ -192,6 +184,15 @@ pub(super) async fn setup_status_handler(
                         Some(_) => {}
                     }
                     last_signal.insert(path.clone(), (major, minor));
+                    // After the dedup: every signal arrives twice.
+                    info!(
+                        "Session {}: {} ({}/{}) {}",
+                        path,
+                        crate::status::get_status_description(status.major, status.minor),
+                        major,
+                        minor,
+                        super::auth_handlers::loggable_message(&status, message)
+                    );
 
                     // Capture previous status BEFORE the tray update so the
                     // notification at the bottom can detect the transition.
@@ -262,6 +263,8 @@ pub(super) async fn setup_status_handler(
                     // on Reconnect is safe).
                     if status.is_connected() {
                         clear_credential_attempts_on_connect(&tray_for_status, &path);
+                        // Cancelling a leftover sign-in window would disconnect.
+                        crate::dialogs::close_credentials_dialog(&path);
                         killswitch_glue::on_connected(&conn, &path, &tray_for_status);
                     }
 
@@ -306,7 +309,7 @@ pub(super) async fn setup_status_handler(
                     // Remove terminal sessions from the tray (3s delayed so the
                     // notification chain completes with the correct profile name).
                     if is_now_disconnected {
-                        schedule_disconnected_removal(&tray_for_status, &path);
+                        schedule_disconnected_removal(&conn, &tray_for_status, &path);
                     }
 
                     // Connection timeout watcher — see `timeout_watcher` module.

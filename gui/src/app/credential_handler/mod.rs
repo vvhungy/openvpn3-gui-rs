@@ -25,12 +25,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use glib::object::Cast;
-use tracing::{error, info, warn};
-use zbus::zvariant::OwnedObjectPath;
+use tracing::{info, warn};
+use zbus::proxy::CacheProperties;
 
 use crate::credentials::policy::{display_label_for, is_storable_field};
 use crate::dbus::session::SessionProxy;
-use crate::dbus::types::ClientAttentionType;
+use crate::dbus::types::{ClientAttentionType, SessionStatus};
 
 use keyring::{open_and_unlock_keyring, resolve_keyring_values};
 use submit::{SubmitContext, handle_submit_outcome, submit_credentials};
@@ -38,41 +38,38 @@ use submit::{SubmitContext, handle_submit_outcome, submit_credentials};
 // Pure label/slot logic (field_specs, build_labels_to_try, slot_mask,
 // label_matches_category, keyring_label_variants) + its unit tests live in the
 // `slots` sibling module.
-use slots::{build_labels_to_try, field_specs, label_matches_category};
+use slots::{CredentialSlot, build_labels_to_try, field_specs, saved_value};
 
 /// Fetch credential input slots from D-Bus and show the credentials dialog.
 ///
-/// This queries the D-Bus queue **once** to discover slots, then delegates to
-/// `show_credentials_with_slots` for the dialog loop (which never re-queries).
+/// Reads the D-Bus queue to discover slots, and again once the keyring is unlocked
+/// ([`slots_still_open`]), then delegates to `show_credentials_with_slots` for the
+/// dialog loop (which never re-queries).
 ///
 /// `prefilled` carries previously entered values (e.g. after an `invalid-input`
 /// retry) so the user doesn't have to re-type everything.
+///
+/// An error means the session couldn't be asked what it wants, so no window was
+/// shown. One that ends after it was asked, while the keyring is being unlocked, is
+/// no error: its `SessDestroyed` is what offers to reconnect.
 pub(crate) async fn request_credentials(
     dbus: &zbus::Connection,
     session_path: &str,
     config_path: &str,
     config_name: &str,
     prefilled: HashMap<String, String>,
-) {
+) -> anyhow::Result<()> {
     let dbus = dbus.clone();
     let session_path = session_path.to_string();
     let config_path = config_path.to_string();
     let config_name = config_name.to_string();
 
-    let Some(session) = build_session_proxy(&dbus, &session_path).await else {
-        return;
-    };
-
-    // Fetch credential slots from the session — ONLY done once here
-    let type_groups = match session.UserInputQueueGetTypeGroup().await {
-        Ok(tg) => tg,
-        Err(e) => {
-            error!("Failed to get input type groups: {}", e);
-            return;
-        }
-    };
-
-    // Collect all credential slots: (type, group, id, label, mask)
+    let session = SessionProxy::builder(&dbus)
+        .path(session_path.as_str())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let type_groups = session.UserInputQueueGetTypeGroup().await?;
     let slots = collect_credential_slots(&session, &type_groups).await;
 
     if slots.is_empty() {
@@ -123,50 +120,69 @@ pub(crate) async fn request_credentials(
     )
     .await;
 
+    // The user may have taken long to unlock the keyring, and nothing takes down a
+    // window that opens after its session ended or connected.
+    let still_open = slots_still_open(&session, slots).await;
+    if still_open.is_err()
+        && super::leftover_sessions::is_registered(&dbus, &session_path).await == Some(false)
+    {
+        info!("Session {} ended before it was signed in to", session_path);
+        return Ok(());
+    }
+    let Some(slots) = still_open? else {
+        info!("Session {} was signed in to meanwhile", session_path);
+        return Ok(());
+    };
+
     // Delegate to the dialog loop — never re-queries D-Bus or keyring
     show_credentials_with_slots(
-        dbus,
-        session_path,
+        dbus.clone(),
+        session_path.clone(),
         config_path,
         config_name,
         &slots,
         &resolved,
     );
-}
-
-/// Build the session proxy for `session_path`, logging and returning `None`
-/// on any of the three setup failures (bad path, path-set, build).
-///
-/// Extracted from `request_credentials` so the nested error-guards reduce to a
-/// single `let-else` at the call site. Flattens the two-level `path`/`build`
-/// match into independent steps. Impure async glue — no unit surface.
-async fn build_session_proxy<'a>(
-    dbus: &'a zbus::Connection,
-    session_path: &str,
-) -> Option<SessionProxy<'a>> {
-    let path_obj = match OwnedObjectPath::try_from(session_path) {
-        Ok(p) => p,
-        Err(e) => {
-            error!("Invalid session path: {}", e);
-            return None;
-        }
-    };
-    match SessionProxy::builder(dbus).path(path_obj) {
-        Ok(builder) => match builder.build().await {
-            Ok(s) => Some(s),
-            Err(e) => {
-                error!("Failed to create session proxy: {}", e);
-                None
-            }
-        },
-        Err(e) => {
-            error!("Failed to set session path: {}", e);
-            None
-        }
+    // Connected just before the window was there to be taken down.
+    if is_connected(&session).await.unwrap_or(false) {
+        crate::dialogs::close_credentials_dialog(&session_path);
     }
+    Ok(())
 }
 
-/// Collect credential-type slots `(type, group, id, label, mask)` from the
+/// Whether the session itself says that it is up.
+async fn is_connected(session: &SessionProxy<'_>) -> zbus::Result<bool> {
+    let (major, minor, _) = session.status().await?;
+    Ok(SessionStatus::new(major, minor, String::new()).is_connected())
+}
+
+/// What `session` still waits for, asked again after `asked` was read and time has
+/// passed. `None` if nothing: all of it was entered meanwhile, through another
+/// window, or the session is up. Cancelling one more window would disconnect it.
+///
+/// OpenVPN3 lists only what has not been provided yet, but keeps listing a code
+/// when the sign-in was approved in another way. Hence the status. A session that
+/// asked for nothing to begin with gets the standard fields.
+async fn slots_still_open(
+    session: &SessionProxy<'_>,
+    asked: Vec<CredentialSlot>,
+) -> anyhow::Result<Option<Vec<CredentialSlot>>> {
+    let type_groups = session.UserInputQueueGetTypeGroup().await?;
+    // It may want something else by now, e.g. a code after the password.
+    let now = collect_credential_slots(session, &type_groups).await;
+    if is_connected(session).await? {
+        return Ok(None);
+    }
+    let open = type_groups
+        .iter()
+        .any(|(kind, _)| *kind == ClientAttentionType::Credentials as u32);
+    if !open {
+        return Ok(asked.is_empty().then_some(asked));
+    }
+    Ok(Some(if now.is_empty() { asked } else { now }))
+}
+
+/// Collect credential-type slots from the
 /// D-Bus input queue.
 ///
 /// Extracted from `request_credentials`'s nested loop. Only the `Credentials`
@@ -175,8 +191,8 @@ async fn build_session_proxy<'a>(
 async fn collect_credential_slots(
     session: &SessionProxy<'_>,
     type_groups: &[(u32, u32)],
-) -> Vec<(u32, u32, u32, String, bool)> {
-    let mut slots: Vec<(u32, u32, u32, String, bool)> = Vec::new();
+) -> Vec<CredentialSlot> {
+    let mut slots: Vec<CredentialSlot> = Vec::new();
     for (att_type, group) in type_groups {
         if *att_type != ClientAttentionType::Credentials as u32 {
             continue;
@@ -185,10 +201,17 @@ async fn collect_credential_slots(
             continue;
         };
         for id in ids {
-            if let Ok((_t, _g, _i, label, _desc, mask)) =
+            if let Ok((_t, _g, _i, label, description, masked)) =
                 session.UserInputQueueFetch(*att_type, *group, id).await
             {
-                slots.push((*att_type, *group, id, label, mask));
+                slots.push(CredentialSlot {
+                    att_type: *att_type,
+                    group: *group,
+                    id,
+                    label,
+                    description,
+                    masked,
+                });
             }
         }
     }
@@ -205,7 +228,7 @@ fn show_credentials_with_slots(
     session_path: String,
     config_path: String,
     config_name: String,
-    slots: &[(u32, u32, u32, String, bool)],
+    slots: &[CredentialSlot],
     prefilled: &HashMap<String, String>,
 ) {
     // Key the credential store on the config's unique D-Bus PATH, not its
@@ -218,18 +241,10 @@ fn show_credentials_with_slots(
     let fields: Vec<_> = field_specs(slots)
         .into_iter()
         .map(|spec| {
-            let saved = prefilled.get(&spec.label).cloned().or_else(|| {
-                // Fallback: keyring may have stored under a different label
-                // variant that still matches this field category (e.g.
-                // "Enter username" → Username field). Not when two fields share
-                // the category: the value could belong to the other one.
-                prefilled
-                    .iter()
-                    .find(|(k, _)| spec.sole && label_matches_category(k, spec.category))
-                    .map(|(_, v)| v.clone())
-            });
+            let saved = saved_value(&spec, prefilled);
             crate::dialogs::CredentialField {
                 label: display_label_for(&spec.label),
+                prompt: spec.prompt,
                 masked: spec.masked,
                 can_store: is_storable_field(&spec.label, spec.masked),
                 saved_value: saved,
@@ -305,4 +320,188 @@ fn show_credentials_with_slots(
         },
         on_cancel,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const PATH: &str = "/net/openvpn/v3/sessions/ask1";
+
+    /// An OpenVPN3 v27 session.
+    struct State {
+        /// Its input queue: every call covers only what has not been provided yet.
+        /// `None` if it can't be asked.
+        open: Option<Vec<(u32, &'static str)>>,
+        status: (u32, u32),
+        /// Whether the session manager lists it.
+        listed: bool,
+    }
+
+    const INPUT_REQUIRED: (u32, u32) = (2, 4);
+    const CONNECTED: (u32, u32) = (2, 7);
+
+    type Shared = Arc<Mutex<State>>;
+
+    struct FakeManager(Shared);
+
+    #[zbus::interface(name = "net.openvpn.v3.sessions")]
+    impl FakeManager {
+        #[zbus(name = "FetchAvailableSessions")]
+        fn fetch(&self) -> Vec<zbus::zvariant::OwnedObjectPath> {
+            let listed = self.0.lock().unwrap().listed;
+            listed
+                .then(|| PATH.try_into().unwrap())
+                .into_iter()
+                .collect()
+        }
+    }
+
+    struct FakeSession(Shared);
+
+    impl FakeSession {
+        fn open(&self) -> zbus::fdo::Result<Vec<(u32, &'static str)>> {
+            let gone = || zbus::fdo::Error::UnknownObject("No such session".into());
+            self.0.lock().unwrap().open.clone().ok_or_else(gone)
+        }
+    }
+
+    #[zbus::interface(name = "net.openvpn.v3.sessions")]
+    impl FakeSession {
+        #[zbus(property, name = "status")]
+        fn status(&self) -> (u32, u32, String) {
+            let (major, minor) = self.0.lock().unwrap().status;
+            (major, minor, String::new())
+        }
+
+        #[zbus(name = "UserInputQueueGetTypeGroup")]
+        fn type_groups(&self) -> zbus::fdo::Result<Vec<(u32, u32)>> {
+            let mut groups: Vec<_> = self.open()?.iter().map(|(g, _)| (1, *g)).collect();
+            groups.dedup();
+            Ok(groups)
+        }
+
+        #[zbus(name = "UserInputQueueCheck")]
+        fn check(&self, _kind: u32, group: u32) -> zbus::fdo::Result<Vec<u32>> {
+            let open = self.open()?;
+            let ids = (0u32..).zip(&open).filter(|(_, (g, _))| *g == group);
+            Ok(ids.map(|(id, _)| id).collect())
+        }
+
+        #[zbus(name = "UserInputQueueFetch")]
+        fn fetch(
+            &self,
+            kind: u32,
+            group: u32,
+            id: u32,
+        ) -> zbus::fdo::Result<(u32, u32, u32, String, String, bool)> {
+            let name = self.open()?[id as usize].1.to_string();
+            Ok((kind, group, id, name, String::new(), true))
+        }
+    }
+
+    /// Run `test` against a session that waits for `open`.
+    fn with_queue(
+        open: Option<Vec<(u32, &'static str)>>,
+        test: impl AsyncFnOnce(&zbus::Connection, SessionProxy<'_>, Shared),
+    ) {
+        let state: Shared = Arc::new(Mutex::new(State {
+            open,
+            status: INPUT_REQUIRED,
+            listed: true,
+        }));
+        crate::dbus::stand_in::with_service(
+            |bus| {
+                bus.serve_at("/net/openvpn/v3/sessions", FakeManager(state.clone()))?
+                    .serve_at(PATH, FakeSession(state.clone()))
+            },
+            |dbus| {
+                let state = state.clone();
+                async move {
+                    let session = SessionProxy::builder(&dbus)
+                        .path(PATH)
+                        .unwrap()
+                        .cache_properties(CacheProperties::No)
+                        .build()
+                        .await
+                        .unwrap();
+                    test(&dbus, session, state).await
+                }
+            },
+        );
+    }
+
+    fn names(slots: Option<Vec<CredentialSlot>>) -> Option<Vec<String>> {
+        slots.map(|s| s.into_iter().map(|slot| slot.label).collect())
+    }
+
+    async fn asked(session: &SessionProxy<'_>) -> Vec<CredentialSlot> {
+        let groups = session.UserInputQueueGetTypeGroup().await.unwrap();
+        collect_credential_slots(session, &groups).await
+    }
+
+    #[test]
+    fn what_was_entered_in_another_window_is_not_asked_for_again() {
+        let login = vec![(1, "username"), (1, "password")];
+        with_queue(Some(login), async |_, session, state| {
+            let first = asked(&session).await;
+            let still = slots_still_open(&session, first.clone()).await.unwrap();
+            assert_eq!(names(still).unwrap(), ["username", "password"]);
+            // Signed in, and the server wants a code on top.
+            state.lock().unwrap().open = Some(vec![(5, "dynamic_challenge")]);
+            let still = slots_still_open(&session, first.clone()).await.unwrap();
+            assert_eq!(names(still).unwrap(), ["dynamic_challenge"]);
+            state.lock().unwrap().open = Some(vec![]);
+            assert!(slots_still_open(&session, first).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_session_that_is_up_gets_no_window_though_a_code_was_never_entered() {
+        // Approved on a phone: v27 leaves the request in the queue.
+        with_queue(
+            Some(vec![(6, "auth_pending")]),
+            async |_, session, state| {
+                let first = asked(&session).await;
+                state.lock().unwrap().status = CONNECTED;
+                let still = slots_still_open(&session, first.clone()).await.unwrap();
+                assert!(still.is_none());
+                // Asked for something while connected, which changes its status.
+                state.lock().unwrap().status = INPUT_REQUIRED;
+                let still = slots_still_open(&session, first).await.unwrap();
+                assert_eq!(names(still).unwrap(), ["auth_pending"]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_session_that_never_said_what_it_wants_gets_a_window_unless_it_is_up() {
+        with_queue(Some(vec![]), async |_, session, state| {
+            let still = slots_still_open(&session, vec![]).await.unwrap();
+            assert_eq!(names(still), Some(vec![]));
+            state.lock().unwrap().status = CONNECTED;
+            assert!(slots_still_open(&session, vec![]).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_session_that_never_came_up_is_an_error() {
+        // OpenVPN3 failed to set it up: nothing else tells the user.
+        with_queue(None, async |dbus, _, state| {
+            state.lock().unwrap().listed = false;
+            let request = request_credentials(dbus, PATH, "/c/1", "VPN", HashMap::new());
+            assert!(request.await.is_err());
+        });
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_asked_is_an_error() {
+        with_queue(None, async |dbus, session, _| {
+            let asked = vec![CredentialSlot::named("password", true)];
+            assert!(slots_still_open(&session, asked).await.is_err());
+            let request = request_credentials(dbus, PATH, "/c/1", "VPN", HashMap::new());
+            assert!(request.await.is_err(), "reported, not swallowed");
+        });
+    }
 }

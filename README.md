@@ -19,7 +19,7 @@ A system tray GUI for [OpenVPN3 Linux](https://github.com/OpenVPN/openvpn3-linux
 - First-run help notification when the OpenVPN3 backend cannot be reached
 - Automatic recovery when the OpenVPN3 service restarts
 - Tabbed session log viewer — live tail of OpenVPN3 backend log messages, one tab per profile; per-tab search (case-insensitive substring), log-level filter (All / Warn+ / Error only), copy-to-clipboard (filter-aware), persistent window size
-- Tabbed Preferences dialog (General / Security / Routing): startup behaviour, notifications, menu update interval, connection timeout, stall threshold, kill-switch with nested warn-on-disconnect, split-tunneling bypass CIDR editor with per-entry enable/disable, credential management
+- Tabbed Preferences dialog (General / Security / Routing): startup behaviour, notifications, menu update interval, connection timeout, stall threshold, kill-switch with nested warn-on-disconnect, split-tunneling bypass CIDR editor with per-entry enable/disable, credential management, log level
 - DEB, RPM, and AUR packaging (separate `openvpn3-killswitch-helper` package for the privileged firewall helper)
 
 ## Requirements
@@ -95,7 +95,7 @@ menu.
 - **🌐 Split tunnel: Off / N networks / Apply failed** — always-visible state row (insensitive; configure in Preferences → Routing)
 - **View Logs** — tabbed log viewer with per-tab search, level filter, and copy (always visible)
 - **Import Config...** — pick a `.ovpn` file to import into OpenVPN3
-- **Preferences...** — tabbed dialog (General: startup, notifications, intervals, stall detection; Security: kill-switch, warn-on-disconnect, credentials; Routing: split-tunneling bypass CIDR editor with per-entry enable/disable)
+- **Preferences...** — tabbed dialog (General: startup, notifications, intervals, stall detection, log level; Security: kill-switch, warn-on-disconnect, credentials; Routing: split-tunneling bypass CIDR editor with per-entry enable/disable)
 - **About** / **Quit**
 
 ## Command-line options
@@ -107,11 +107,28 @@ Arguments:
   [FILE]...                   VPN profiles to import
 
 Options:
-  -v, --verbose               Show more info (stackable, e.g. -vv)
+  -v, --verbose               Show debug-level log output, same as --debug
   -d, --debug                 Show debug-level log output
   -s, --silent                Only show errors
   -c, --clear-secret-storage  Remove all stored credentials on startup
 ```
+
+## Logs
+
+The app logs what happens to each session (connect, pause, resume, status
+changes, disconnect) to standard output. Started from the application menu or at
+login, that goes to the system journal:
+
+```
+journalctl --user -b _COMM=openvpn3-gui-rs
+```
+
+How much is logged is set in **Preferences → General → Log level** and applies
+right away. `--debug` and `--silent` take its place for one run, and the
+`RUST_LOG` environment variable (e.g. `RUST_LOG=warn`) that of both.
+
+Passwords, codes and sign-in addresses are left out, but profile names are not:
+check the text before you share it. **View Logs** shows OpenVPN3's own messages.
 
 ## License
 

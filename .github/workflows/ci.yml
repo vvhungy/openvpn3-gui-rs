@@ -23,6 +23,7 @@ jobs:
           sudo apt-get install -y \
             libgtk-4-dev \
             libadwaita-1-dev \
+            libglib2.0-bin \
             dbus \
             pkg-config
 
@@ -55,3 +56,6 @@ jobs:
 
       - name: Smoke test
         run: bash tests/smoke_test.sh
+
+      - name: Settings schema test
+        run: bash tests/gsettings_schema_test.sh

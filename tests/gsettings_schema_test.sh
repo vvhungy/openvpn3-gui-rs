@@ -43,6 +43,7 @@ PASS=$((PASS + 1))
 
 # --- String keys ---
 assert_eq "startup-action default"        "'none'" "$(gsc_get startup-action)"
+assert_eq "log-level default"             "'info'" "$(gsc_get log-level)"
 assert_eq "most-recent-config-id default"  "''"       "$(gsc_get most-recent-config-id)"
 assert_eq "most-recent-config-name default" "''"      "$(gsc_get most-recent-config-name)"
 assert_eq "specific-config-path default"   "''"       "$(gsc_get specific-config-path)"

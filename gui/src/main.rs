@@ -2,9 +2,7 @@
 //!
 //! This is a Rust/GTK4 rewrite of the original Python/GTK3 implementation.
 //!
-//! No testable pure surface — CLI parsing + GTK application bootstrap.
-//! Log-level selector is a 4-branch if/else embedded in entry-point glue;
-//! extracting it would be more code than it saves.
+//! Command-line parsing and start-up; the pure parts are tested below.
 
 mod app;
 mod autostart;
@@ -12,17 +10,18 @@ mod config;
 mod credentials;
 mod dbus;
 mod dialogs;
+mod logging;
 mod settings;
 mod status;
 mod tray;
 
 use clap::Parser;
 use glib::ExitCode;
-use tracing::{Level, debug, error, info};
-use tracing_subscriber::EnvFilter;
+use tracing::{debug, error, info};
 
 use crate::app::{AppArgs, Application};
 use crate::config::{APPLICATION_NAME, APPLICATION_VERSION};
+use crate::logging::LogLevel;
 
 /// Command-line arguments
 #[derive(Parser, Debug)]
@@ -30,7 +29,7 @@ use crate::config::{APPLICATION_NAME, APPLICATION_VERSION};
 #[command(version = APPLICATION_VERSION)]
 #[command(about = "Simple indicator application for OpenVPN3")]
 struct Args {
-    /// Show more info (lower log level)
+    /// Show debug info, same as --debug
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 
@@ -38,7 +37,7 @@ struct Args {
     #[arg(short, long)]
     debug: bool,
 
-    /// Show less info (higher log level)
+    /// Only show errors
     #[arg(short, long)]
     silent: bool,
 
@@ -51,35 +50,18 @@ struct Args {
     files: Vec<String>,
 }
 
+impl Args {
+    fn log_level(&self) -> Option<LogLevel> {
+        LogLevel::from_flags(self.debug || self.verbose > 0, self.silent)
+    }
+}
+
 /// Arguments to hand to GTK: the program name plus files to open. GApplication
 /// exits on options it doesn't know, so our own flags must not reach it.
 fn gtk_argv(program: &str, files: &[String]) -> Vec<String> {
     std::iter::once(program.to_string())
         .chain(files.iter().cloned())
         .collect()
-}
-
-fn setup_logging(args: &Args) {
-    let level = if args.debug {
-        Level::DEBUG
-    } else if args.silent {
-        Level::ERROR
-    } else if args.verbose > 0 {
-        Level::INFO
-    } else {
-        Level::WARN
-    };
-
-    let filter = EnvFilter::builder()
-        .with_default_directive(level.into())
-        .from_env_lossy()
-        // Suppress noisy zbus internals (e.g. GTK4's ProvideXdgActivationToken on unsupported compositors)
-        .add_directive("zbus=warn".parse().unwrap());
-
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
 }
 
 fn main() -> ExitCode {
@@ -96,7 +78,7 @@ fn main() -> ExitCode {
         }
     };
 
-    setup_logging(&args);
+    logging::init(args.log_level());
 
     info!("Starting {APPLICATION_NAME} {APPLICATION_VERSION}");
     debug!("Arguments: {:?}", args);
@@ -130,6 +112,20 @@ mod tests {
         let args = Args::try_parse_from(["gui", "--debug", "a.ovpn", "-c"]).unwrap();
         assert!(args.debug && args.clear_secret_storage);
         assert_eq!(args.files, ["a.ovpn"]);
+    }
+
+    #[test]
+    fn verbose_means_debug_however_often_it_is_given() {
+        for (flags, level) in [
+            (&[][..], None),
+            (&["--silent"], Some(LogLevel::Errors)),
+            (&["-v"], Some(LogLevel::Debug)),
+            (&["-vv"], Some(LogLevel::Debug)),
+            (&["--debug"], Some(LogLevel::Debug)),
+        ] {
+            let args = std::iter::once(&"gui").chain(flags);
+            assert_eq!(Args::try_parse_from(args).unwrap().log_level(), level);
+        }
     }
 
     #[test]

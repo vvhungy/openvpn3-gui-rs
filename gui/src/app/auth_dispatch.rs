@@ -14,40 +14,19 @@ pub enum AuthDispatch {
     Credentials,
 }
 
+/// What the sign-in window can ask for, by `ClientAttentionGroup`: user and
+/// password, proxy login, key passphrase, static and dynamic challenge, pending
+/// authentication. It has a field for every value the session waits for.
+const SIGN_IN_GROUPS: std::ops::RangeInclusive<u32> = 1..=6;
+
 /// Determine which handler to dispatch to based on the (type, group) pairs
-/// returned by `UserInputQueueGetTypeGroup()`.
-///
-/// Group values from OpenVPN3:
-/// - 1 = USER_PASSWORD → credentials dialog
-/// - 4 = CHALLENGE_STATIC → challenge dialog
-/// - 5 = CHALLENGE_DYNAMIC → challenge dialog
-/// - 6 = CHALLENGE_AUTH_PENDING → challenge dialog
+/// returned by `UserInputQueueGetTypeGroup()`. Only type 1 (credentials) can be
+/// handled.
 pub fn dispatch_from_groups(type_groups: &[(u32, u32)]) -> Option<AuthDispatch> {
-    // Only handle CREDENTIALS type (1)
-    let groups: Vec<u32> = type_groups
+    type_groups
         .iter()
-        .filter(|(t, _)| *t == 1)
-        .map(|(_, g)| *g)
-        .collect();
-
-    if groups.is_empty() {
-        return None;
-    }
-
-    // Challenge groups: 4 (static), 5 (dynamic), 6 (auth pending)
-    let challenge_groups = [4u32, 5, 6];
-    let has_challenge = groups.iter().any(|g| challenge_groups.contains(g));
-    let has_credentials = groups.contains(&1);
-
-    // Always route to Credentials — the dialog always shows all 3 fields
-    // (username, password, authentication code) regardless of which slots
-    // are currently in the queue. Submit only provides values to actual
-    // queue slots; extra fields are silently ignored.
-    if has_credentials || has_challenge {
-        Some(AuthDispatch::Credentials)
-    } else {
-        None
-    }
+        .any(|(att_type, group)| *att_type == 1 && SIGN_IN_GROUPS.contains(group))
+        .then_some(AuthDispatch::Credentials)
 }
 
 /// Query the session's D-Bus input queue and determine which handler to dispatch to.
@@ -121,6 +100,18 @@ mod tests {
             dispatch_from_groups(&[(1, 6)]),
             Some(AuthDispatch::Credentials)
         );
+    }
+
+    #[test]
+    fn proxy_login_and_key_passphrase_are_asked_for_too() {
+        // On their own; without a window the session waits forever.
+        for group in [2, 3] {
+            assert_eq!(
+                dispatch_from_groups(&[(1, group)]),
+                Some(AuthDispatch::Credentials),
+                "group {group}"
+            );
+        }
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! No testable pure surface — GTK widget builders.
 
 use gtk4::prelude::*;
-use gtk4::{Application as GtkApplication, IconSize, Image};
 use gtk4::{Box as GtkBox, Orientation, Separator};
 use gtk4::{Entry, FileChooserAction, FileChooserDialog, Grid, Label, ResponseType};
-use tracing::info;
+use gtk4::{IconSize, Image};
+use tracing::debug;
 
 use super::layout::{
     BTN_MIN_WIDTH, CONTENT_MARGIN, GRID_SPACING, make_button_row, make_destructive_button_row,
@@ -48,7 +48,7 @@ where
                 && let Some(file) = dialog.file()
                 && let Some(path) = file.path()
             {
-                info!("Selected file: {:?}", path);
+                debug!("Selected file: {:?}", path);
                 on_select(path);
             }
             dialog.close();
@@ -160,7 +160,7 @@ where
             move || {
                 let name = name_entry.text().to_string();
                 if !name.is_empty() {
-                    info!("Importing config '{}' from {:?}", name, path);
+                    debug!("Importing config '{}' from {:?}", name, path);
                     on_import(name, path.clone());
                 }
                 window.close();
@@ -413,10 +413,18 @@ fn build_import_result_window(
     window
 }
 
-/// Show quit-while-kill-switch-active confirmation dialog.
-pub fn show_quit_confirmation_dialog(parent: Option<&gtk4::Window>, gtk_app: GtkApplication) {
+/// Ask before quitting with the kill-switch active. Replaces a question already
+/// open, whose text may be out of date, and is shown even if another window, such
+/// as the sign-in, is modal: the tray menu would seem dead otherwise.
+pub fn show_quit_confirmation_dialog(
+    parent: Option<&gtk4::Window>,
+    warning: &'static str,
+    on_agree: impl Fn() + 'static,
+) {
+    const KEY: &str = "quit_confirmation";
     let parent = parent.cloned();
-    super::singleton::present_global("quit_confirmation", move || {
+    super::singleton::dismiss_keyed(KEY);
+    super::singleton::present_keyed_system(KEY, move || {
         let window = gtk4::Window::builder()
             .title("Quit with kill-switch active?")
             .modal(true)
@@ -440,7 +448,7 @@ pub fn show_quit_confirmation_dialog(parent: Option<&gtk4::Window>, gtk_app: Gtk
         hbox.append(&icon);
 
         let body = Label::builder()
-            .label("Quitting will remove the kill-switch firewall rules.\nYour VPN session will stay connected, but traffic will\nno longer be blocked if the tunnel drops.")
+            .label(warning)
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::Center)
             .wrap(true)
@@ -460,7 +468,7 @@ pub fn show_quit_confirmation_dialog(parent: Option<&gtk4::Window>, gtk_app: Gtk
                 let window = window.clone();
                 move || {
                     window.close();
-                    gtk_app.quit();
+                    on_agree();
                 }
             },
         ));

@@ -27,6 +27,7 @@ produces. **Fixed in S24** marks issues closed this sprint.
 | 17 | Bad credentials | changes via signal | unchanged | "Authentication Failed" persistent | credential dialog shown first | — | — |
 | 18 | refresh_configs fails (config manager unreachable) | unchanged | stale config list | none | — | error | No (S25) |
 | 19 | Service restart re-init fails after 5 attempts | unchanged | stale state | none | — | warn | No (S25) |
+| 20 | Server ends the session (e.g. it expired while paused); OpenVPN3 keeps the dead session and refuses to connect the profile again | changes via signal | session removed after 3s | same as #14/#15 once the app has closed the dead session | — | info | **Yes** |
 
 ## Fixes applied Sprint 24
 
@@ -80,7 +81,7 @@ in the sprint that picks it up. Until then these are closed, not deferred.
 
 - **#6, #7** Version checks (manager + helper). Log-only mismatch is
   acceptable: app degrades gracefully, the version probe is informational
-  by design, and users running `--verbose` see the warning. Notification
+  by design, and the warning is in the journal. Notification
   would add UX noise without an actionable recovery step (users can't
   hot-upgrade openvpn3 from the tray).
 - **#12** Auth dispatch returns None on rare D-Bus proxy failure. Existing

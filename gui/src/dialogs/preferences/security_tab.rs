@@ -1,3 +1,7 @@
+//! Preferences tab for the kill-switch and saved credentials.
+//!
+//! No testable pure surface — GTK widget builder; `super` reads the values on Save.
+
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Button, CheckButton, Image, Label, Orientation, Separator};
 
@@ -83,11 +87,12 @@ pub(super) fn build(settings: &Settings, window: &gtk4::Window) -> (GtkBox, Secu
         let helper_hint = helper_hint.clone();
         glib::spawn_future_local(async move {
             let system_bus = zbus::Connection::system().await.ok();
-            let present = match system_bus {
-                Some(ref conn) => crate::dbus::killswitch::helper_present(conn).await,
+            let missing = match system_bus {
+                Some(ref conn) => crate::dbus::killswitch::helper_missing(conn).await,
+                // Can't tell, so don't claim it.
                 None => false,
             };
-            if !present {
+            if missing {
                 helper_hint.set_visible(true);
             }
         });

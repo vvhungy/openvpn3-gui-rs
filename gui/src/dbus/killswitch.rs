@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::OnceCell;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zbus::fdo;
 use zbus::proxy::CacheProperties;
 
@@ -107,17 +107,36 @@ async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwitchProxy<'_
         .await
 }
 
-/// True when dbus-daemon knows how to start the helper — i.e. a
+/// Whether the last [`helper_missing`] got no answer, which has been logged then.
+static LOOKUP_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// True only when dbus-daemon answers that it can't start the helper — i.e. no
 /// `.service` file is installed for `BUS_NAME`. We deliberately use
 /// `ListActivatableNames` rather than `NameHasOwner` because the helper
 /// is auto-activated on demand and is not running before the first call.
-pub async fn helper_present(conn: &zbus::Connection) -> bool {
-    let Ok(dbus) = fdo::DBusProxy::new(conn).await else {
-        return false;
+///
+/// If the daemon can't be asked the helper is not taken for missing (I3): the
+/// caller goes on, and the call to the helper succeeds or reports its own error.
+pub async fn helper_missing(conn: &zbus::Connection) -> bool {
+    let names = match fdo::DBusProxy::new(conn).await {
+        Ok(dbus) => dbus.list_activatable_names().await,
+        Err(e) => Err(e.into()),
     };
-    match dbus.list_activatable_names().await {
-        Ok(names) => names.iter().any(|n| n.as_str() == BUS_NAME),
-        Err(_) => false,
+    match names {
+        Ok(names) => {
+            LOOKUP_FAILED.store(false, Ordering::Relaxed);
+            !names.iter().any(|n| n.as_str() == BUS_NAME)
+        }
+        Err(e) => {
+            // Also asked with every poll: say it once, until it works again.
+            if !LOOKUP_FAILED.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "kill-switch: could not ask whether the helper is installed: {}",
+                    e
+                );
+            }
+            false
+        }
     }
 }
 
@@ -137,7 +156,7 @@ pub async fn add_rules(
     let conn = system_bus()
         .await
         .ok_or_else(|| anyhow::anyhow!("system bus unavailable"))?;
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         warn!(
             "kill-switch: helper not installed (bus name '{}' is not activatable; \
              check that the helper package is installed and `systemctl reload dbus` \
@@ -197,7 +216,7 @@ pub fn rules_active() -> bool {
 /// fails. Informational — never blocks GUI startup.
 pub async fn probe_version() -> Option<String> {
     let conn = system_bus().await?;
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         return None;
     }
     let proxy = build_proxy(conn).await.ok()?;
@@ -211,7 +230,7 @@ pub async fn remove_rules() -> bool {
     let Some(conn) = system_bus().await else {
         return !rules_active();
     };
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         return !rules_active();
     }
     let reply = match build_proxy(conn).await {
@@ -242,7 +261,7 @@ pub async fn set_bypass_cidrs(cidrs: Vec<String>) -> bool {
     let Some(conn) = system_bus().await else {
         return false;
     };
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         warn!("kill-switch: helper not installed — bypass CIDR list NOT applied");
         return false;
     }
@@ -282,7 +301,7 @@ pub async fn validate_bypass_cidrs(cidrs: Vec<String>) -> Result<Vec<String>, St
     let Some(conn) = system_bus().await else {
         return Err("system bus unavailable".to_string());
     };
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         return Err("helper not installed".to_string());
     }
     let proxy = build_proxy(conn)
@@ -311,7 +330,7 @@ pub async fn clear_bypass_cidrs() {
     let Some(conn) = system_bus().await else {
         return;
     };
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         return;
     }
     let proxy = match build_proxy(conn).await {
@@ -348,7 +367,7 @@ pub struct BypassApplyOutcome {
 /// granularity for partial-success cases.
 pub async fn apply_bypass_routes() -> Option<BypassApplyOutcome> {
     let conn = system_bus().await?;
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         warn!("kill-switch: helper not installed — bypass routes NOT applied");
         return None;
     }
@@ -393,6 +412,9 @@ impl BypassDriftReport {
     }
 }
 
+/// Whether the last `VerifyBypassSet` failed, which has been logged then.
+static VERIFY_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Ask the helper to diff the live nft bypass sets against the desired lists
 /// and return the drift. Read-only — does not re-apply or mutate state.
 ///
@@ -401,25 +423,27 @@ impl BypassDriftReport {
 /// The GUI polls this periodically while connected + bypass-on; a `Some`
 /// report with `missing_count() > 0` surfaces drift to the tray + a
 /// persistent notification. Old helpers pre-S38 lack the method → the call
-/// errors → we log once and stop polling for the session (graceful no-op).
+/// errors → we log once (graceful no-op).
 pub async fn verify_bypass_set(
     desired_v4: Vec<String>,
     desired_v6: Vec<String>,
 ) -> Option<BypassDriftReport> {
     let conn = system_bus().await?;
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         return None;
     }
     let proxy = build_proxy(conn).await.ok()?;
     match proxy.VerifyBypassSet(desired_v4, desired_v6).await {
         Ok((v4_missing, v6_missing, extra)) => {
+            VERIFY_FAILED.store(false, Ordering::Relaxed);
             let report = BypassDriftReport {
                 v4_missing,
                 v6_missing,
                 extra,
             };
             if !report.is_clean() {
-                info!(
+                // Repeats with every poll; the poller reports the change.
+                debug!(
                     v4_missing = report.v4_missing.len(),
                     v6_missing = report.v6_missing.len(),
                     extra = report.extra.len(),
@@ -429,7 +453,10 @@ pub async fn verify_bypass_set(
             Some(report)
         }
         Err(e) => {
-            warn!("kill-switch: VerifyBypassSet failed: {}", e);
+            // Asked with every poll: say it once, until it works again.
+            if !VERIFY_FAILED.swap(true, Ordering::Relaxed) {
+                warn!("kill-switch: VerifyBypassSet failed: {}", e);
+            }
             None
         }
     }
@@ -442,7 +469,7 @@ pub async fn remove_bypass_routes() {
     let Some(conn) = system_bus().await else {
         return;
     };
-    if !helper_present(conn).await {
+    if helper_missing(conn).await {
         return;
     }
     let proxy = match build_proxy(conn).await {
@@ -461,6 +488,35 @@ pub async fn remove_bypass_routes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stands in for dbus-daemon; `None` makes it fail.
+    struct FakeDaemon(Option<Vec<String>>);
+
+    #[zbus::interface(name = "org.freedesktop.DBus")]
+    impl FakeDaemon {
+        fn list_activatable_names(&self) -> fdo::Result<Vec<String>> {
+            self.0
+                .clone()
+                .ok_or_else(|| fdo::Error::LimitsExceeded("busy".into()))
+        }
+    }
+
+    fn missing_according_to(daemon: FakeDaemon) -> bool {
+        crate::dbus::stand_in::with_service(
+            |bus| bus.serve_at("/org/freedesktop/DBus", daemon),
+            |conn| async move { helper_missing(&conn).await },
+        )
+    }
+
+    #[test]
+    fn helper_is_missing_only_if_the_bus_says_so() {
+        let names = |n: &[&str]| FakeDaemon(Some(n.iter().map(|s| s.to_string()).collect()));
+        assert!(!missing_according_to(names(&["org.a", BUS_NAME])));
+        assert!(missing_according_to(names(&["org.a"])));
+        assert!(missing_according_to(names(&[])));
+        // No answer is not "missing": the rules must still be tried.
+        assert!(!missing_according_to(FakeDaemon(None)));
+    }
 
     /// Compile-time sanity: const strings match the helper's published interface.
     /// (Helper-side definitions live in helper/src/main.rs.)

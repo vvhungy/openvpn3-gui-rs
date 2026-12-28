@@ -49,7 +49,7 @@ pub(super) fn show_export_dialog(
             // metadata (server names, timestamps, connection errors); on a
             // shared host a world-readable file leaks that to other users.
             match write_private(&path, &text) {
-                Ok(()) => tracing::info!("Exported logs to {:?}", path),
+                Ok(()) => tracing::debug!("Exported logs to {:?}", path),
                 Err(e) => {
                     tracing::warn!("Log export to {:?} failed: {}", path, e);
                     crate::dialogs::show_error_notification(

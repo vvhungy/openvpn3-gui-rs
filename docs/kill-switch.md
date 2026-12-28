@@ -172,7 +172,8 @@ ones replace them in one step.
    Internet**, which does the same as Dismiss, for as long as the rules are up and
    no VPN is connected. A notification can be closed or dropped by the desktop.
 
-Until then nothing but turning the kill-switch off or quitting lifts the block.
+Until then nothing but turning the kill-switch off or quitting lifts the block, and
+quitting asks first.
 Closing the sign-in window of a reconnect only ends that attempt, and asks again
 with Reconnect/Dismiss. So does a reconnect that fails to start. The OpenVPN3
 sessions service exits by itself after a few idle minutes; that changes nothing.
@@ -226,6 +227,7 @@ firewall enforcement.
 | `openvpn3-service` crashed | `SessDestroyed` signal, no prior `StatusChange` | `SessDestroyed` handler |
 | Backend process killed (OOM, signal) | `StatusChange` → `ProcStopped`/`ProcKilled` then `SessDestroyed` | `status_handler/handlers.rs` error path → `disconnect_failed_session()` |
 | Sessions service gone | Name owner lost on bus, all sessions with it (or none: idle exit) | `watch_service_restart()` in `app/service_watcher.rs` |
+| Server ends the session (e.g. `SESSION_EXPIRED` on resume) | `StatusChange` → `ConnDisconnected`, then nothing: the backend exits, the session manager keeps the session | `app/leftover_sessions.rs` closes it after 3s, which brings on `SessDestroyed` |
 | Network interface removed | `StatusChange` → `ConnDisconnected` with error message | `status_handler/mod.rs` disconnected path |
 | User clicks Disconnect | `SessDestroyed` after explicit `Disconnect()` D-Bus call | `USER_DISCONNECTED` flag |
 
@@ -241,11 +243,12 @@ classifies disconnects:
 - Tray "Disconnect" click → `disconnect_by_user()` in `session_ops.rs`
 
 Two other markers cover sessions the app itself ends:
-- `AUTH_RETRY_SESSIONS` — replaced by a new tunnel (wrong password, or the tray's
-  Reconnect); the firewall is left alone.
+- `AUTH_RETRY_SESSIONS` — replaced by a new tunnel (wrong password, or connecting
+  again while OpenVPN3 still holds the ended session); the firewall is left alone.
 - `FAILED_SESSIONS` — the backend reported an error (connection failed, process
-  killed/stopped, config error, too many auth failures), or the user closed the
-  sign-in window (`cancel_sign_in()`). Never treated as a user disconnect.
+  killed/stopped, config error, too many auth failures), the user closed the
+  sign-in window (`cancel_sign_in()`), or the app closed an ended session that
+  OpenVPN3 kept. Never treated as a user disconnect.
 
 **Consumed (checked + removed) in:**
 - `SessDestroyed` handler → `signal_handlers.rs` (`classify_drop`)

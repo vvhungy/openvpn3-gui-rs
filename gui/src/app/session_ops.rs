@@ -9,7 +9,7 @@ pub(crate) static USER_DISCONNECTED: std::sync::LazyLock<std::sync::Mutex<HashSe
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
 /// Session paths being replaced by a new tunnel for the same config: by the
-/// auth-retry loop (wrong password) or the tray's Reconnect. Like
+/// auth-retry loop (wrong password) or by connecting again. Like
 /// `USER_DISCONNECTED` these suppress the SessDestroyed reconnect prompt, but
 /// they are NOT a user request to drop protection: a replacement session is coming, so the kill-switch teardown
 /// path must skip them. Keeping this separate from `USER_DISCONNECTED` is what
@@ -93,6 +93,8 @@ use crate::dbus::types::SessionStatus;
 use crate::settings::Settings;
 use crate::tray::{SessionInfo, VpnTray};
 
+use super::connecting::{ConnectGuard, OpenSession};
+
 /// D-Bus error names that indicate cold-start activation race — first
 /// `NewTunnel` after fresh login can fire before openvpn3-sessionmgr has
 /// spawned; the service activates on demand and subsequent attempts succeed.
@@ -138,7 +140,8 @@ async fn new_tunnel_with_retry(
 /// Connect to a VPN configuration. No-op if its tunnel is already up or coming
 /// up: a delayed auto-reconnect or an old Reconnect notification can fire after
 /// the user has reconnected, and a second tunnel would push the first out of
-/// the tray with no way to disconnect it.
+/// the tray with no way to disconnect it. A session waiting for the user gets its
+/// sign-in window back instead.
 pub(crate) async fn connect_to_config(
     dbus: &zbus::Connection,
     config_path_str: &str,
@@ -152,6 +155,10 @@ pub(crate) async fn connect_to_config(
         info!("Connect skipped: {} already has a tunnel", config_path_str);
         return Ok(());
     }
+    let Some(guard) = ConnectGuard::acquire(config_path_str) else {
+        info!("Connect skipped: {} is being connected", config_path_str);
+        return Ok(());
+    };
 
     // Get config name (canonical VpnTray lookup). Fallback is FALLBACK_NAME
     // ("VPN Connection"), NOT UNKNOWN_CONFIG_NAME: this name is persisted as
@@ -164,15 +171,30 @@ pub(crate) async fn connect_to_config(
     // Save as most recent
     settings.set_most_recent_config(config_path_str, &config_name);
 
+    match super::connecting::continue_open_session(dbus, tray, config_path_str, &config_name)
+        .await?
+    {
+        OpenSession::None => {}
+        OpenSession::Settled => return Ok(()),
+        OpenSession::NeedsCredentials(path) => {
+            drop(guard);
+            ask_for_credentials(dbus, &path, config_path_str, &config_name).await?;
+            return Ok(());
+        }
+    }
+
     // Remove any stale sessions for this config before creating a new one.
     // Sessions linger in the tray for 3-5s after disconnect (delayed removal);
-    // without cleanup, reconnecting would leave duplicate entries.
+    // without cleanup, reconnecting would leave duplicate entries. OpenVPN3 may
+    // still hold them too, and allows only one session per config.
+    let leftovers = super::leftover_sessions::collect(tray, config_path_str);
     {
         let cp = config_path_str.to_string();
         tray.update(move |t| {
             t.sessions.retain(|_, s| s.config_path != cp);
         });
     }
+    super::leftover_sessions::close_replaced(dbus, leftovers).await;
 
     // Create session
     let session_manager = SessionManagerProxy::builder(dbus)
@@ -182,6 +204,10 @@ pub(crate) async fn connect_to_config(
     let obj_path = zbus::zvariant::ObjectPath::try_from(config_path_str)?;
     let session_path = new_tunnel_with_retry(&session_manager, obj_path).await?;
     info!("Session created: {}", session_path);
+    if has_ended(tray, session_path.as_str()) {
+        info!("Session {} has ended already", session_path);
+        return Ok(());
+    }
 
     // Add session to tray immediately
     let sp = session_path.as_str().to_string();
@@ -207,33 +233,80 @@ pub(crate) async fn connect_to_config(
         );
     });
 
-    // Try Ready() — will fail if credentials are needed
-    let session = SessionProxy::builder(dbus)
-        .path(session_path.clone())?
-        .build()
-        .await?;
-
-    // Try Ready() — will fail if credentials are needed
-    match session.Ready().await {
-        Ok(()) => {
-            session.Connect().await?;
-            info!("Session connected: {}", session_path);
+    let path = session_path.as_str();
+    let result = start_new_session(dbus, path, config_path_str, &config_name, guard).await;
+    if let Err(e) = &result {
+        if has_ended(tray, path) {
+            info!("Session {} ended while it was started: {}", path, e);
+            return Ok(());
         }
-        Err(e) => {
-            info!("Session not ready (needs credentials): {}", e);
-            let sp = session_path.as_str().to_string();
-            super::credential_handler::request_credentials(
-                dbus,
-                &sp,
-                config_path_str,
-                &config_name,
-                HashMap::new(),
-            )
-            .await;
+        // OpenVPN3 couldn't set it up, so no signal will take the entry away.
+        if super::leftover_sessions::is_registered(dbus, path).await == Some(false) {
+            let path = path.to_string();
+            tray.update(move |t| t.sessions.remove(&path));
         }
     }
+    result
+}
 
+/// Whether the app has seen the session end. Then that has been dealt with: by the
+/// user, who disconnected it, or by offering to reconnect. A session that merely
+/// can't be found may never have been set up, which nobody has heard of.
+fn has_ended(tray: &ksni::blocking::Handle<VpnTray>, session_path: &str) -> bool {
+    tray.update(|t| t.has_ended(session_path)).unwrap_or(false)
+}
+
+/// Start a session just created, or show its sign-in window. Lets go of `guard`
+/// before waiting for the user.
+async fn start_new_session(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    config_path: &str,
+    config_name: &str,
+    guard: ConnectGuard,
+) -> anyhow::Result<()> {
+    let session = SessionProxy::builder(dbus)
+        .path(session_path)?
+        .build()
+        .await?;
+    let started = start_session(&session).await?;
+    drop(guard);
+    if !started {
+        ask_for_credentials(dbus, session_path, config_path, config_name).await?;
+    }
     Ok(())
+}
+
+/// Tell a session that isn't running to connect. Returns `false` if it needs
+/// credentials first.
+pub(super) async fn start_session(session: &SessionProxy<'_>) -> anyhow::Result<bool> {
+    let path = session.inner().path().as_str();
+    // Ready() fails if credentials are needed
+    if let Err(e) = session.Ready().await {
+        info!("Session not ready (needs credentials): {}", e);
+        return Ok(false);
+    }
+    session.Connect().await?;
+    info!("Session connected: {}", path);
+    Ok(true)
+}
+
+/// Show the sign-in window for a session without anything filled in but what the
+/// keyring holds. Waits for the keyring to be unlocked, i.e. for the user.
+async fn ask_for_credentials(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    config_path: &str,
+    config_name: &str,
+) -> anyhow::Result<()> {
+    super::credential_handler::request_credentials(
+        dbus,
+        session_path,
+        config_path,
+        config_name,
+        HashMap::new(),
+    )
+    .await
 }
 
 /// Perform a session action (disconnect, pause, resume, restart)
@@ -287,15 +360,7 @@ pub(crate) async fn resume_session(
             info!("Session not ready after resume (needs credentials): {}", e);
             let (config_name, config_path) =
                 crate::tray::session_config_identity(tray, session_path_str);
-            let sp = session_path_str.to_string();
-            super::credential_handler::request_credentials(
-                dbus,
-                &sp,
-                &config_path,
-                &config_name,
-                HashMap::new(),
-            )
-            .await;
+            ask_for_credentials(dbus, session_path_str, &config_path, &config_name).await?;
         }
     }
 
@@ -303,14 +368,20 @@ pub(crate) async fn resume_session(
 }
 
 /// Disconnect a session at the user's request, marked as such so SessDestroyed
-/// releases the firewall and shows no reconnect prompt.
+/// releases the firewall and shows no reconnect prompt. An error for a session
+/// that is gone is no failure: OpenVPN3 returns one when it closes a session
+/// whose backend has died.
 pub(crate) async fn disconnect_by_user(
     dbus: &zbus::Connection,
     session_path: &str,
 ) -> anyhow::Result<()> {
     let marked = mark_user_disconnect(session_path);
     let result = session_action(dbus, session_path, "disconnect").await;
-    if result.is_err() {
+    if let Err(e) = &result {
+        if super::leftover_sessions::is_registered(dbus, session_path).await == Some(false) {
+            info!("Session {} is gone: {}", session_path, e);
+            return Ok(());
+        }
         let still_alive = session_is_alive(dbus, session_path).await;
         settle_failed_disconnect(session_path, marked, still_alive);
     }

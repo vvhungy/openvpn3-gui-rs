@@ -138,6 +138,20 @@ async fn poll_connected_sessions(
     }
 }
 
+/// Show split tunneling as it was before the drift, if there was one. Returns
+/// whether there was. Impure tray glue around [`recover_from_drift`].
+pub(crate) fn clear_drift(tray: &ksni::blocking::Handle<VpnTray>) -> bool {
+    tray.update(|t| {
+        let restored = recover_from_drift(&t.bypass_state);
+        let drifted = restored.is_some();
+        if let Some(state) = restored {
+            t.bypass_state = state;
+        }
+        drifted
+    })
+    .unwrap_or(false)
+}
+
 /// Periodic bypass-set reconciliation (S38 T2).
 ///
 /// While at least one session is connected AND bypass is `Active` or
@@ -167,6 +181,11 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
     if !(bypass_live && any_connected) {
         return;
     }
+    // The live sets are part of the kill-switch rules. Without those the routes
+    // work alone (D4) and there is nothing to compare.
+    if !crate::dbus::killswitch::rules_active() {
+        return;
+    }
 
     // Must keep verifying while Drifted, not just Active, so the `is_clean()`
     // recovery path stays reachable once the missing element is restored
@@ -179,6 +198,10 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
     else {
         return;
     };
+    // They may have been released during the call.
+    if !crate::dbus::killswitch::rules_active() {
+        return;
+    }
 
     if report.is_clean() {
         // Recovery: restore the apply-outcome counts captured when we entered
@@ -186,17 +209,7 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
         // *membership*, a different measurement than route apply-outcome — a
         // partial apply that then matched the (enabled) desired set must not
         // be silently upgraded to failed=0.
-        let was_drifted = tray
-            .update(|t| {
-                if let Some(restored) = recover_from_drift(&t.bypass_state) {
-                    t.bypass_state = restored;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if was_drifted {
+        if clear_drift(tray) {
             tracing::info!("bypass drift cleared — live sets match desired again");
             crate::dialogs::show_bypass_recovered_notification();
         }
@@ -211,11 +224,6 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
         .collect();
     let missing_count = missing.len();
     let extra_count = report.extra.len();
-    tracing::warn!(
-        missing_count,
-        extra = extra_count,
-        "bypass drift detected by periodic verify"
-    );
     // Re-arm guard: the gate was captured before the verify await. A disconnect
     // / split-tunnel toggle during that window can have moved bypass_state to
     // Off/Failed on the single-threaded main loop; only transition into Drifted
@@ -235,6 +243,11 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
         })
         .unwrap_or(false);
     if transitioned {
+        tracing::warn!(
+            missing_count,
+            extra = extra_count,
+            "bypass drift detected by periodic verify"
+        );
         crate::dialogs::show_bypass_drift_notification(&missing, extra_count);
     }
 }

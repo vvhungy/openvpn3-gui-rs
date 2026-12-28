@@ -1,6 +1,6 @@
 [package]
 name = "openvpn3-gui-rs"
-version = "0.4.8"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["HungVV <vvhung@yahoo.com>"]
@@ -32,9 +32,6 @@ oo7 = "0.4"
 # so the (unencrypted, searchable) attribute leaks no path metadata.
 sha2 = "0.10"
 
-# Best-effort zeroization of credential strings held in memory after submit.
-zeroize = { version = "1", features = ["alloc"] }
-
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -50,6 +47,11 @@ futures = "0.3"
 
 # Time formatting for log viewer
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+# Peer-to-peer connections, to test D-Bus calls against a stand-in service.
+zbus = { version = "5", features = ["p2p"] }
+tokio = { version = "1", features = ["net"] }
 
 [build-dependencies]
 glib-build-tools = "0.20"

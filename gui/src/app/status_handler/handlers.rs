@@ -172,10 +172,13 @@ pub(super) async fn backfill_session_identity(
 }
 
 /// Cache a dying session's identity for the `SessDestroyed` reconnect hook,
-/// then remove it from the tray after 3s so the notification chain
-/// (Disconnecting → Disconnected → Done) completes with the correct profile
-/// name. Impure (spawned future + global map).
-pub(super) fn schedule_disconnected_removal(tray: &ksni::blocking::Handle<VpnTray>, path: &str) {
+/// then have it removed from the tray, and closed if OpenVPN3 doesn't do so.
+/// Impure (spawned future + global map).
+pub(super) fn schedule_disconnected_removal(
+    conn: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    path: &str,
+) {
     // Cache (config_path, config_name) so the SessDestroyed handler can still
     // fire its reconnect notification after removal (SessDestroyed can arrive
     // several seconds after the 3s removal below).
@@ -194,14 +197,7 @@ pub(super) fn schedule_disconnected_removal(tray: &ksni::blocking::Handle<VpnTra
         map.insert(path_for_cache, (cp, cn));
     }
 
-    let path_for_removal = path.to_string();
-    let tray_for_removal = tray.clone();
-    glib::spawn_future_local(async move {
-        glib::timeout_future_seconds(3).await;
-        tray_for_removal.update(move |t| {
-            t.sessions.remove(&path_for_removal);
-        });
-    });
+    crate::app::leftover_sessions::schedule_removal(conn, tray, path);
 }
 
 /// Show a desktop notification for the status transition, comparing the

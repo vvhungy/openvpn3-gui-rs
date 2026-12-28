@@ -45,23 +45,19 @@ Server sends:  StatusChange(major=2/Connection, minor=4/CfgRequireUser, "Dynamic
     status_handler checks needs_user_input()
     │
     ├─► UserInputQueueGetTypeGroup() → check (type, group) pairs
-    │   ├─ group=1/USER_PASSWORD → dispatch to request_credentials() (more creds needed)
-    │   ├─ group=4/CHALLENGE_STATIC → dispatch to request_challenge()
-    │   ├─ group=5/CHALLENGE_DYNAMIC → dispatch to request_challenge()
-    │   └─ group=6/CHALLENGE_AUTH_PENDING → dispatch to request_challenge()
+    │   └─ type=1, any group from 1 to 6 → request_credentials()
     │
-    └─► request_challenge()
-          ├─► UserInputQueueGetTypeGroup() → collect challenge slots
-          ├─► Show challenge dialog with server's challenge text
+    └─► request_credentials() — the same window as in flow A
+          ├─► Reads the slots, unlocks the keyring, then reads the slots again
+          │   └─ all filled in meanwhile, or connected → no window
+          ├─► Show the sign-in window with the server's challenge text
           └─► On submit:
-                ├─► UserInputProvide()
-                │   ├─ OK → continue
-                │   └─ ERROR "invalid-input" → show error, re-show dialog
+                ├─► A field left empty → re-show the window, nothing sent
+                ├─► UserInputProvide() for each slot
+                │   └─ ERROR "User input not required" → request_credentials() again
                 ├─► Ready()
                 │   ├─ OK → Connect() → done
-                │   └─ ERROR → UserInputQueueGetTypeGroup()
-                │       ├─ more slots → loop back to request_challenge()
-                │       └─ no slots → wait for server signal
+                │   └─ ERROR → wait for server signal
                 └─► server sends one of:
                     ├─ StatusChange(2, 7/ConnConnected) → ✅ connected
                     ├─ StatusChange(2, 11/ConnAuthFailed) → ❌ auth failed
@@ -108,8 +104,8 @@ Server sends:  StatusChange(major=3/Session, minor=22/SessAuthUrl, "https://..."
 | CHALLENGE_DYNAMIC | 5 | Dynamic challenge (post-connect, from VPN server) |
 | CHALLENGE_AUTH_PENDING | 6 | CR_TEXT auth pending (modern OpenVPN protocol) |
 
-> **Note:** Groups 2 (HTTP_PROXY_CREDS) and 3 (PK_PASSPHRASE) are not handled by the
-> current auth dispatch logic. If they appear, `dispatch_for_session()` returns `None`.
+> **Note:** All six groups open the same sign-in window, which has a field for every
+> value the session waits for.
 
 ---
 

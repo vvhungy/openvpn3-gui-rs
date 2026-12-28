@@ -16,7 +16,7 @@ use tracing::warn;
 
 use crate::credentials::policy::is_storable_field;
 
-use super::slots::slot_mask;
+use super::slots::{CredentialSlot, slot_mask};
 
 /// Open the default keyring and unlock it once, returning a usable handle or
 /// `None` (after a single user-facing notification) if either step fails.
@@ -81,7 +81,7 @@ fn keyring_unlock_hint(locked: bool) -> &'static str {
 /// to store (#14). Now both sides agree through [`slot_mask`].
 pub(super) async fn resolve_keyring_values(
     labels: &[String],
-    slots: &[(u32, u32, u32, String, bool)],
+    slots: &[CredentialSlot],
     keyring: Option<&oo7::Keyring>,
     cred_store: &crate::credentials::CredentialStore,
     cred_key: &str,
@@ -135,7 +135,7 @@ fn save_failure_hint(locked: bool) -> &'static str {
 /// glue — no unit surface.
 pub(super) async fn save_remembered_credentials(
     values: &[(String, String)],
-    slots: &[(u32, u32, u32, String, bool)],
+    slots: &[CredentialSlot],
     cred_key: &str,
     store: &crate::credentials::CredentialStore,
 ) {
@@ -166,7 +166,7 @@ pub(super) async fn save_remembered_credentials(
 /// logs. Impure async glue — no unit surface.
 pub(super) async fn delete_remembered_credentials(
     values: &[(String, String)],
-    slots: &[(u32, u32, u32, String, bool)],
+    slots: &[CredentialSlot],
     cred_key: &str,
     store: &crate::credentials::CredentialStore,
 ) {
