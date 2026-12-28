@@ -135,6 +135,7 @@ check:
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
 	bash tests/smoke_test.sh
+	bash tests/gsettings_schema_test.sh
 	@echo "All checks passed."
 
 # Install for the current user only (no sudo). Same steps as the system-wide
