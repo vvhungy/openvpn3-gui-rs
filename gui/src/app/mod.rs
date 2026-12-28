@@ -29,6 +29,7 @@ pub(crate) mod bypass_apply;
 mod config_ops;
 mod credential_handler;
 mod dbus_init;
+mod leftover_sessions;
 pub(crate) mod log_buffer;
 mod service_watcher;
 mod session_ops;

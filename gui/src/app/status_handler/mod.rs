@@ -306,7 +306,7 @@ pub(super) async fn setup_status_handler(
                     // Remove terminal sessions from the tray (3s delayed so the
                     // notification chain completes with the correct profile name).
                     if is_now_disconnected {
-                        schedule_disconnected_removal(&tray_for_status, &path);
+                        schedule_disconnected_removal(&conn, &tray_for_status, &path);
                     }
 
                     // Connection timeout watcher — see `timeout_watcher` module.

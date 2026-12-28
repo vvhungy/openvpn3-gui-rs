@@ -9,7 +9,7 @@ pub(crate) static USER_DISCONNECTED: std::sync::LazyLock<std::sync::Mutex<HashSe
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
 /// Session paths being replaced by a new tunnel for the same config: by the
-/// auth-retry loop (wrong password) or the tray's Reconnect. Like
+/// auth-retry loop (wrong password) or by connecting again. Like
 /// `USER_DISCONNECTED` these suppress the SessDestroyed reconnect prompt, but
 /// they are NOT a user request to drop protection: a replacement session is coming, so the kill-switch teardown
 /// path must skip them. Keeping this separate from `USER_DISCONNECTED` is what
@@ -166,13 +166,16 @@ pub(crate) async fn connect_to_config(
 
     // Remove any stale sessions for this config before creating a new one.
     // Sessions linger in the tray for 3-5s after disconnect (delayed removal);
-    // without cleanup, reconnecting would leave duplicate entries.
+    // without cleanup, reconnecting would leave duplicate entries. OpenVPN3 may
+    // still hold them too, and allows only one session per config.
+    let leftovers = super::leftover_sessions::collect(tray, config_path_str);
     {
         let cp = config_path_str.to_string();
         tray.update(move |t| {
             t.sessions.retain(|_, s| s.config_path != cp);
         });
     }
+    super::leftover_sessions::close_replaced(dbus, leftovers).await;
 
     // Create session
     let session_manager = SessionManagerProxy::builder(dbus)
@@ -303,14 +306,20 @@ pub(crate) async fn resume_session(
 }
 
 /// Disconnect a session at the user's request, marked as such so SessDestroyed
-/// releases the firewall and shows no reconnect prompt.
+/// releases the firewall and shows no reconnect prompt. An error for a session
+/// that is gone is no failure: OpenVPN3 returns one when it closes a session
+/// whose backend has died.
 pub(crate) async fn disconnect_by_user(
     dbus: &zbus::Connection,
     session_path: &str,
 ) -> anyhow::Result<()> {
     let marked = mark_user_disconnect(session_path);
     let result = session_action(dbus, session_path, "disconnect").await;
-    if result.is_err() {
+    if let Err(e) = &result {
+        if super::leftover_sessions::is_registered(dbus, session_path).await == Some(false) {
+            info!("Session {} is gone: {}", session_path, e);
+            return Ok(());
+        }
         let still_alive = session_is_alive(dbus, session_path).await;
         settle_failed_disconnect(session_path, marked, still_alive);
     }

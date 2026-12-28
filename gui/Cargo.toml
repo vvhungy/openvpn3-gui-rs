@@ -51,6 +51,11 @@ futures = "0.3"
 # Time formatting for log viewer
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
+[dev-dependencies]
+# Peer-to-peer connections, to test D-Bus calls against a stand-in service.
+zbus = { version = "5", features = ["p2p"] }
+tokio = { version = "1", features = ["net"] }
+
 [build-dependencies]
 glib-build-tools = "0.20"
 

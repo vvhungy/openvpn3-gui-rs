@@ -207,6 +207,15 @@ async fn scan_initial_sessions(
             .await
         {
             Ok(session) => {
+                // OpenVPN3 drops a session whose backend has died as soon as it
+                // is read. Its SessDestroyed may come before anyone listens, so
+                // an entry for it would never leave the tray.
+                if session.status().await.is_err()
+                    && super::leftover_sessions::is_registered(dbus, path).await == Some(false)
+                {
+                    info!("Session {} was dead, skipped", path);
+                    continue;
+                }
                 let scanned = build_session_entry(&session, path).await;
                 if let Some(p) = scanned.connected_path {
                     connected_paths.push(p);

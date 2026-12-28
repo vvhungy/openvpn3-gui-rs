@@ -159,11 +159,7 @@ fn handle_reconnect(
         "Tray action: Reconnect {} via {}",
         session_path, config_path
     );
-    // A replacement is coming, so the old session's end must leave the firewall
-    // alone — it is not a request to disconnect.
-    if let Ok(mut set) = super::session_ops::AUTH_RETRY_SESSIONS.lock() {
-        set.insert(session_path.to_string());
-    }
+    // Connecting closes the old session and marks it as replaced.
     let dbus = dbus.clone();
     let config_path = config_path.to_string();
     let tray = tray.clone();
