@@ -2,6 +2,8 @@
 //!
 //! Apply and remove share a dedup key so they replace each other rather than
 //! stacking when the user toggles state quickly.
+//!
+//! No testable pure surface — fixed texts handed to [`super::core`].
 
 use tracing::warn;
 

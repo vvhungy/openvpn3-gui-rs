@@ -32,9 +32,6 @@ oo7 = "0.4"
 # so the (unencrypted, searchable) attribute leaks no path metadata.
 sha2 = "0.10"
 
-# Best-effort zeroization of credential strings held in memory after submit.
-zeroize = { version = "1", features = ["alloc"] }
-
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

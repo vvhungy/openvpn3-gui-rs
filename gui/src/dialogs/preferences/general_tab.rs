@@ -1,3 +1,7 @@
+//! Preferences tab for startup, notifications, intervals and the log level.
+//!
+//! No testable pure surface — GTK widget builder; `super` reads the values on Save.
+
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, CheckButton, ComboBoxText, Label, Orientation, Separator, SpinButton};
 

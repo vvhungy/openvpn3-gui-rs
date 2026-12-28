@@ -1,3 +1,7 @@
+//! Preferences tab for the kill-switch and saved credentials.
+//!
+//! No testable pure surface — GTK widget builder; `super` reads the values on Save.
+
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Button, CheckButton, Image, Label, Orientation, Separator};
 
