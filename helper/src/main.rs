@@ -1,5 +1,6 @@
 mod bypass;
 mod nft;
+mod routes;
 mod service;
 mod validation;
 mod watcher;

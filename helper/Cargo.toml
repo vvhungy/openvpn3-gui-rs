@@ -8,7 +8,7 @@ description = "Kill-switch helper for openvpn3-gui-rs"
 
 [dependencies]
 # Async runtime — service loop, signal handling, nft subprocess
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "io-util", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "io-util", "process", "sync", "time"] }
 
 # D-Bus — system bus service + NameOwnerChanged subscription
 zbus = { version = "5", features = ["tokio"] }

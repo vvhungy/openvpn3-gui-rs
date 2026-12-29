@@ -205,7 +205,9 @@ via priority-space analysis. Range **100–101** reserved for split-tunnel
    split-tunneling.* Default `rp_filter=1` (strict) drops bypass replies
    whose return path differs from arrival interface. Helper sets
    `rp_filter=2` (loose) on physical bypass iface during apply, captures
-   original value, restores on remove. **Signal:** `nstat | grep -i martian`
+   original value, restores on remove. Calls that change routes run one at a
+   time (`helper/src/routes.rs`): two at once would record the loose value as
+   the original. **Signal:** `nstat | grep -i martian`
    rises; outbound visible in `mtr` but no reply.
 4. **Conntrack stale entries.** New rule applies to new flows only —
    existing tun0-flows persist. Helper invokes `conntrack -D -d <cidr>`
