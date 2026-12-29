@@ -107,7 +107,10 @@ impl KillSwitch {
     /// each change, as [`Installed::clean_up_after`] asks for.
     fn watch_client(&self, conn: &Connection, client: &str) {
         let (conn, name) = (conn.clone(), client.to_string());
-        let gone = async move { watcher::wait_for_disappearance(&conn, &name).await };
+        let gone = move || {
+            let (conn, name) = (conn.clone(), name.clone());
+            async move { watcher::wait_for_disappearance(&conn, &name).await }
+        };
         if let Some(cleanup) = self.installed.clean_up_after(client, Kernel, gone) {
             tokio::spawn(cleanup);
         }

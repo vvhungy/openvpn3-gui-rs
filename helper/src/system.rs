@@ -1,6 +1,8 @@
 //! What the helper does to the system, one step at a time. [`Kernel`] is the real
 //! thing; `order_tests` has a stand-in.
 
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 use tokio::process::Command;
 
@@ -16,6 +18,9 @@ pub const NFT_BIN: &str = "/usr/sbin/nft";
 pub type Applied = (Vec<String>, Vec<(String, String)>);
 
 pub trait System {
+    /// Wait before trying again something that has failed this often before.
+    async fn wait_after(&self, failures: u32);
+
     /// Run an nft script, which takes effect as a whole or not at all. After an
     /// error it may still have: nft can be stopped just as it is done.
     async fn run_nft(&self, script: &str) -> Result<()>;
@@ -34,6 +39,9 @@ pub trait System {
 pub struct Kernel;
 
 impl System for Kernel {
+    async fn wait_after(&self, failures: u32) {
+        tokio::time::sleep(retry_delay(failures)).await;
+    }
     async fn run_nft(&self, script: &str) -> Result<()> {
         let mut cmd = Command::new(NFT_BIN);
         cmd.args(["-f", "-"]);
@@ -67,5 +75,21 @@ impl System for Kernel {
     }
     async fn flush_conntrack_scoped(&self, cidrs: &[String]) {
         bypass::flush_conntrack_scoped(cidrs).await;
+    }
+}
+
+/// Soon at first, as the user may be offline until then; at most a minute.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(5 << failures.min(4)).min(Duration::from_secs(60))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_slow_down_but_never_stop() {
+        let delays = [0, 1, 2, 3, 4, 5, u32::MAX].map(|n| retry_delay(n).as_secs());
+        assert_eq!(delays, [5, 10, 20, 40, 60, 60, 60]);
     }
 }

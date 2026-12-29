@@ -261,49 +261,157 @@ pub async fn flush_conntrack_scoped(cidrs: &[String]) {
 /// We match on `priority <RULE_PRIORITY>` + `lookup <TABLE_ID>` (structural
 /// identifiers) rather than the CIDR text, per CLAUDE.md — `ip rule show`
 /// strips `/32` on v4 host routes which would break string matching.
+///
+/// A step that fails doesn't keep the others from being tried, unless `ip` hangs.
+/// The first error is returned.
 pub async fn teardown_routing() -> Result<()> {
-    for v6 in [false, true] {
-        // Repeated `ip rule del` removes one rule at a time; loop until exit
-        // status is non-zero ("No such rule"). Cap at MAX_BYPASS_CIDRS*2 so
-        // we don't spin forever if `ip` ever changes its semantics.
-        //
-        // Cap invariant: `install_rules` emits exactly one rule per bypass
-        // CIDR (classified v4 or v6 via `cidr_is_v6`, never both), so the max
-        // rules per family is MAX_BYPASS_CIDRS. The per-family cap here is
-        // MAX_BYPASS_CIDRS*2 (2× headroom) — always ≥ the most rules any apply
-        // could have created, so teardown never truncates and leaves orphans.
-        // If a future change makes one CIDR create >1 rule per family, raise
-        // this cap to match.
-        for _ in 0..(MAX_BYPASS_CIDRS * 2) {
-            let mut cmd = Command::new(IP_BIN);
-            if v6 {
-                cmd.arg("-6");
-            }
-            cmd.args([
-                "rule",
-                "del",
-                "priority",
-                &RULE_PRIORITY.to_string(),
-                "lookup",
-                &TABLE_ID.to_string(),
-            ]);
-            let output = tool::run(cmd, "ip rule del", "", TOOL_TIMEOUT).await?;
-            if !output.status.success() {
-                break;
-            }
+    // Rules first: without them nothing uses the table.
+    let steps = [(true, false), (true, true), (false, false), (false, true)];
+    try_all(steps, async |(rules, v6)| {
+        if rules {
+            delete_rules(v6).await
+        } else {
+            flush_table(v6).await
+        }
+    })
+    .await
+}
+
+/// Run `step` for each item even if one fails, and return the first error. Stops at
+/// one that hangs, as the others would too.
+async fn try_all<T>(
+    items: impl IntoIterator<Item = T>,
+    step: impl AsyncFn(T) -> Result<()>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for item in items {
+        let done = step(item).await;
+        let hangs = done.as_ref().is_err_and(|e| e.is::<Elapsed>());
+        result = result.and(done);
+        if hangs {
+            break;
         }
     }
-    // Flush both families' default routes from table 100. A failure exit is
-    // expected on a clean system (table already empty).
-    for v6 in [false, true] {
-        let mut cmd = Command::new(IP_BIN);
-        if v6 {
-            cmd.arg("-6");
+    result
+}
+
+/// Delete all our rules of one address family.
+async fn delete_rules(v6: bool) -> Result<()> {
+    // Repeated `ip rule del` removes one rule at a time; loop until exit
+    // status is non-zero ("No such rule"). Cap at MAX_BYPASS_CIDRS*2 so
+    // we don't spin forever if `ip` ever changes its semantics.
+    //
+    // Cap invariant: `install_rules` emits exactly one rule per bypass
+    // CIDR (classified v4 or v6 via `cidr_is_v6`, never both), so the max
+    // rules per family is MAX_BYPASS_CIDRS. The per-family cap here is
+    // MAX_BYPASS_CIDRS*2 (2× headroom) — always ≥ the most rules any apply
+    // could have created, so teardown never truncates and leaves orphans.
+    // If a future change makes one CIDR create >1 rule per family, raise
+    // this cap to match.
+    for _ in 0..(MAX_BYPASS_CIDRS * 2) {
+        let mut cmd = ip(v6);
+        cmd.args([
+            "rule",
+            "del",
+            "priority",
+            &RULE_PRIORITY.to_string(),
+            "lookup",
+            &TABLE_ID.to_string(),
+        ]);
+        let output = tool::run(cmd, "ip rule del", "", TOOL_TIMEOUT).await?;
+        if !output.status.success() {
+            break;
         }
-        cmd.args(["route", "flush", "table", &TABLE_ID.to_string()]);
-        tool::run(cmd, "ip route flush", "", TOOL_TIMEOUT).await?;
     }
-    Ok(())
+    // The failure can also mean that a rule is there and couldn't be deleted.
+    if v6 && !std::path::Path::new(IPV6_PRESENT).exists() {
+        return Ok(());
+    }
+    match rules_left(v6).await? {
+        0 => Ok(()),
+        left => bail!("{left} bypass rule(s) could not be deleted (IPv6: {v6})"),
+    }
+}
+
+/// Empty our table for one address family.
+async fn flush_table(v6: bool) -> Result<()> {
+    let table = TABLE_ID.to_string();
+    let mut cmd = ip(v6);
+    cmd.args(["route", "flush", "table", &table]);
+    // Fails on a clean system too: there is no such table then.
+    tool::run(cmd, "ip route flush", "", TOOL_TIMEOUT).await?;
+
+    let mut cmd = ip(v6);
+    cmd.args(["-j", "route", "show", "table", &table]);
+    let output = tool::run(cmd, "ip route show", "", TOOL_TIMEOUT).await?;
+    match routes_left(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+    ) {
+        Ok(0) => Ok(()),
+        Ok(left) => bail!("{left} bypass route(s) could not be deleted (IPv6: {v6})"),
+        // Not worth failing an apply for: without rules nothing uses the table, and
+        // adding a route that is still there fails by itself.
+        Err(e) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(v6, err = ?e, stderr = %stderr.trim(), "can't tell whether the bypass table is empty");
+            Ok(())
+        }
+    }
+}
+
+/// How many routes `ip -j route show table` lists. It also fails if there is no such
+/// table, but prints an empty list then. Pure (I6).
+fn routes_left(success: bool, stdout: &str) -> Result<usize> {
+    if !success && stdout.trim().is_empty() {
+        bail!("ip route show failed");
+    }
+    Ok(json_list(stdout)?.len())
+}
+
+fn ip(v6: bool) -> Command {
+    let mut cmd = Command::new(IP_BIN);
+    if v6 {
+        cmd.arg("-6");
+    }
+    cmd
+}
+
+/// The entries of a list printed by `ip -j`; none if it printed nothing.
+fn json_list(json: &str) -> Result<Vec<serde_json::Value>> {
+    if json.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(json).context("parse the output of ip -j")
+}
+
+/// Missing if the kernel runs without IPv6. Then there are no rules either, and `ip`
+/// can't list any.
+const IPV6_PRESENT: &str = "/proc/net/if_inet6";
+
+/// How many of our rules the kernel still has.
+async fn rules_left(v6: bool) -> Result<usize> {
+    let mut cmd = ip(v6);
+    cmd.args(["-j", "rule", "show", "priority", &RULE_PRIORITY.to_string()]);
+    let output = tool::run(cmd, "ip rule show", "", TOOL_TIMEOUT).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ip rule show failed: {}", stderr.trim());
+    }
+    count_our_rules(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Count the rules for our table in `ip -j rule show`. Others may use the same
+/// priority. Pure (I6).
+fn count_our_rules(json: &str) -> Result<usize> {
+    let rules = json_list(json)?;
+    // By name if rt_tables.d has it, as `ensure_rt_tables_entry` sees to.
+    let number = TABLE_ID.to_string();
+    let ours = |rule: &&serde_json::Value| {
+        let table = rule.get("table").and_then(|t| t.as_str());
+        table == Some(TABLE_NAME) || table == Some(number.as_str())
+    };
+    Ok(rules.iter().filter(ours).count())
 }
 
 /// Classify a canonical CIDR by family. Parses locally (only the address
@@ -353,6 +461,72 @@ async fn run_ip(cmd: Command, ctx: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Printed by iproute2 6.19.0.
+    const RULES_V4: &str = r#"[{"priority":100,"src":"all","dst":"10.9.0.0","dstlen":16,"table":"openvpn3-bypass"},{"priority":100,"src":"all","dst":"1.2.3.4","table":"200"}]"#;
+    const RULES_V6: &str = r#"[{"priority":100,"src":"all","dst":"2001:db8::","dstlen":32,"table":"openvpn3-bypass"}]"#;
+    const RULES_OF_OTHERS: &str = r#"[{"priority":100,"src":"all","dst":"1.2.3.4","table":"200"}]"#;
+
+    #[test]
+    fn rules_left_behind_are_seen() {
+        assert_eq!(count_our_rules(RULES_V4).unwrap(), 1);
+        assert_eq!(count_our_rules(RULES_V6).unwrap(), 1);
+        // As it prints a table that has no name.
+        let unnamed = RULES_V6.replace(TABLE_NAME, "100");
+        assert_eq!(count_our_rules(&unnamed).unwrap(), 1);
+    }
+
+    #[test]
+    fn no_rules_or_only_those_of_others_are_none_of_ours() {
+        assert_eq!(count_our_rules("[]\n").unwrap(), 0);
+        assert_eq!(count_our_rules("").unwrap(), 0);
+        assert_eq!(count_our_rules(RULES_OF_OTHERS).unwrap(), 0);
+    }
+
+    #[test]
+    fn routes_left_behind_are_seen() {
+        let left = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"wifi0","flags":[]}]"#;
+        assert_eq!(routes_left(true, left).unwrap(), 1);
+        assert_eq!(routes_left(true, "[]\n").unwrap(), 0, "empty table");
+        assert_eq!(routes_left(false, "[]\n").unwrap(), 0, "no such table");
+        assert!(routes_left(false, "").is_err(), "no answer at all");
+    }
+
+    /// Which steps `try_all` runs, and what it returns, if they end like this.
+    async fn tried(ends: &[&str]) -> (usize, String) {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let result = try_all(ends, async |end| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match *end {
+                "ok" => Ok(()),
+                "hangs" => {
+                    let never = std::future::pending::<()>();
+                    let limit = std::time::Duration::from_millis(1);
+                    tokio::time::timeout(limit, never).await.context("hangs")
+                }
+                other => bail!("{other}"),
+            }
+        });
+        let result = result
+            .await
+            .map_or_else(|e| e.to_string(), |()| "ok".into());
+        (count.into_inner(), result)
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fails_does_not_stop_the_others_unless_it_hangs() {
+        assert_eq!(tried(&["ok", "ok", "ok"]).await, (3, "ok".into()));
+        assert_eq!(tried(&["v4", "v6", "ok"]).await, (3, "v4".into()));
+        assert_eq!(tried(&["hangs", "ok"]).await, (1, "hangs".into()));
+        // Also after another error, which is still the one returned.
+        assert_eq!(tried(&["v4", "hangs", "ok"]).await, (2, "v4".into()));
+    }
+
+    #[test]
+    fn an_answer_that_makes_no_sense_is_not_none() {
+        assert!(count_our_rules("RTNETLINK answers: ...").is_err());
+        assert!(count_our_rules("{}").is_err());
+    }
 
     #[test]
     fn split_by_family_partitions_v4_and_v6() {

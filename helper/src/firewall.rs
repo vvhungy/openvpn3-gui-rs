@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::nft;
 use crate::system::System;
@@ -38,7 +38,7 @@ impl Firewall {
         if self.record().shutting_down {
             bail!("the helper is shutting down");
         }
-        let loaded = sys.run_nft(script).await;
+        let loaded = run_nft(sys, script, || !self.record().shutting_down).await;
         let mut record = self.record();
         if loaded.is_ok() || record.client.is_none() {
             // Also after an error: nft may have been stopped just as it was done.
@@ -77,10 +77,24 @@ impl Firewall {
     }
 
     async fn tear_down(&self, sys: &impl System) -> Result<()> {
-        sys.run_nft(nft::remove_rules_script()).await?;
+        run_nft(sys, nft::remove_rules_script(), || true).await?;
         self.record().client = None;
         Ok(())
     }
+}
+
+/// Run `script`, and once more if that fails and it is still `wanted`. Each script replaces or removes the
+/// table as a whole, so running it twice does no harm, and after a timeout, which
+/// leaves open what is up, a second run that works settles it.
+async fn run_nft(sys: &impl System, script: &str, wanted: impl Fn() -> bool) -> Result<()> {
+    let Err(e) = sys.run_nft(script).await else {
+        return Ok(());
+    };
+    if !wanted() {
+        return Err(e);
+    }
+    warn!(err = ?e, "nft failed; trying again");
+    sys.run_nft(script).await
 }
 
 #[cfg(test)]

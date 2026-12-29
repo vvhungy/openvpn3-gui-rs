@@ -280,6 +280,9 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
 - **Rule leakage on crash:** If the GUI crashes without removing rules,
   the user is locked out of the internet. Mitigation: the helper watches
   the GUI's D-Bus name and auto-removes rules if the name disappears.
+- **The system bus restarts:** the helper loses its connection for good, so nothing
+  reaches it any more. The rules stay: only the user ends the protection. To get back
+  online, `sudo nft delete table inet openvpn3_killswitch`, or restart the computer.
 - **Race condition on reconnect:** Old tunnel down, new tunnel not yet up.
   Rules from old tunnel may block the new connection attempt. Partial
   mitigation: the address of the server that was connected stays allowed. Other

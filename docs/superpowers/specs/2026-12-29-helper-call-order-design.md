@@ -138,3 +138,20 @@ routes together, and the firewall was removed without asking whose it was.
 each end as in some order of whole calls; a cleanup never removes what another client
 installed; nothing stays up once its client is gone; once every client has left, or the helper
 has shut down, nothing is left.
+
+## T5: when the cleanup itself fails (2026-12-29)
+
+A step that failed was logged and forgotten; at worst the user stayed offline.
+
+- Waiting for a client to leave, and the cleanup after it, are tried again until they
+  work: after 5 seconds, then less often, at least once a minute.
+- nft is run a second time after a failure. Its scripts replace or remove the table as
+  a whole, so that does no harm, and if it works it is clear what is up.
+- An original `rp_filter` that can't be written back stays on record, unless the
+  interface is gone.
+- Deleted rules and routes are read back. `ip` fails the same way for "nothing there"
+  and "couldn't delete it".
+- A step that fails doesn't keep the others from being tried, unless `ip` hangs.
+
+If the helper loses the system bus for good, the firewall stays up. The user decided so
+on 2026-12-29: protection ends only when the user ends it.

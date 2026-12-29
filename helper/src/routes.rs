@@ -11,7 +11,7 @@
 //! `order_tests` runs the sequences below in every order against a stand-in for
 //! [`System`].
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +36,7 @@ struct Record {
     /// The `rp_filter` each touched interface had before the first apply. By
     /// interface, as the network may change (Wi-Fi to cable) while the VPN is up.
     /// The first value counts: a later apply reads the one written here.
-    rp_filter_original: HashMap<String, String>,
+    rp_filter_original: BTreeMap<String, String>,
     /// The helper is on its way out: nothing may be installed any more.
     shutting_down: bool,
 }
@@ -109,11 +109,11 @@ impl Routes {
             Err(e) => {
                 let undone = sys.teardown_routing().await;
                 if first_touch {
-                    restore_rp_filter(sys, &net.iface, &current).await;
-                    self.record().rp_filter_original.remove(&net.iface);
+                    let _ = self.restore_rp_filter(sys, &net.iface, &current).await;
                 }
                 match undone {
-                    // An earlier apply may have left another interface to restore.
+                    // Unless there is still an interface to restore: this one, or
+                    // another from an earlier apply.
                     Ok(()) if self.record().rp_filter_original.is_empty() => {
                         self.record().client = None;
                     }
@@ -177,14 +177,42 @@ impl Routes {
 
     /// `rp_filter` first: removing the routes doesn't restore it.
     async fn tear_down(&self, sys: &impl System) -> Result<()> {
-        let originals = std::mem::take(&mut self.record().rp_filter_original);
+        let originals = self.record().rp_filter_original.clone();
+        let mut restored = Ok(());
         for (iface, value) in originals {
-            restore_rp_filter(sys, &iface, &value).await;
+            // One that fails must not stop the rest.
+            restored = self
+                .restore_rp_filter(sys, &iface, &value)
+                .await
+                .and(restored);
         }
         sys.teardown_routing().await?;
+        restored?;
         self.record().client = None;
         Ok(())
     }
+
+    /// Give `iface` its original `rp_filter` back. That is forgotten once it is done,
+    /// or if the interface is gone. After another error it stays recorded: the next
+    /// apply would otherwise take the loose value for the original.
+    async fn restore_rp_filter(&self, sys: &impl System, iface: &str, value: &str) -> Result<()> {
+        match sys.write_rp_filter(iface, value).await {
+            Ok(()) => info!(iface, restored = %value, "rp_filter restored"),
+            Err(e) if is_not_found(&e) => info!(iface, "interface gone, no rp_filter to restore"),
+            Err(e) => {
+                warn!(iface, err = ?e, "rp_filter restore failed");
+                return Err(e.context(format!("restore rp_filter of {iface}")));
+            }
+        }
+        self.record().rp_filter_original.remove(iface);
+        Ok(())
+    }
+}
+
+/// Whether the file, and with it the interface it belongs to, doesn't exist.
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The steps of an apply that have to be undone if a later one fails.
@@ -208,14 +236,6 @@ async fn install(
     Ok(applied)
 }
 
-/// Best effort: the interface may be gone, which must not stop the rest.
-async fn restore_rp_filter(sys: &impl System, iface: &str, value: &str) {
-    match sys.write_rp_filter(iface, value).await {
-        Ok(()) => info!(iface, restored = %value, "rp_filter restored"),
-        Err(e) => warn!(iface, err = ?e, "rp_filter restore failed (iface gone?)"),
-    }
-}
-
 #[cfg(test)]
 impl Routes {
     /// The same routes for a caller that ignores the others' lock.
@@ -230,7 +250,7 @@ impl Routes {
         self.record().client.clone()
     }
 
-    pub fn originals(&self) -> HashMap<String, String> {
+    pub fn originals(&self) -> BTreeMap<String, String> {
         self.record().rp_filter_original.clone()
     }
 }

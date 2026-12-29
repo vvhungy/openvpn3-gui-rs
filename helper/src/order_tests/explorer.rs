@@ -5,7 +5,8 @@
 //! starts over until it has tried every choice.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -70,8 +71,8 @@ pub struct Sys {
     world: Rc<RefCell<World>>,
     log: Rc<RefCell<Vec<String>>>,
     steps: Cell<usize>,
-    /// The step of this call that fails, counted from 0.
-    fails_at: Option<usize>,
+    /// The steps of this call that fail, counted from 0.
+    fails: Range<usize>,
     nft_cut_short: bool,
     /// The client the call comes from, or the cleanup is for.
     client: Option<&'static str>,
@@ -89,7 +90,9 @@ impl Sys {
     /// One step: `effect` happens at once, but others may run before and after it.
     async fn step<T>(&self, name: &str, effect: impl FnOnce(&mut World) -> T) -> Result<T> {
         pause().await;
-        let fails = self.fails_at == Some(self.steps.replace(self.steps.get() + 1));
+        let fails = self
+            .fails
+            .contains(&self.steps.replace(self.steps.get() + 1));
         let outcome = if fails { "failed" } else { "done" };
         self.log
             .borrow_mut()
@@ -104,6 +107,9 @@ impl Sys {
 }
 
 impl System for Sys {
+    async fn wait_after(&self, _failures: u32) {
+        pause().await;
+    }
     async fn run_nft(&self, script: &str) -> Result<()> {
         let table = (script != nft::remove_rules_script()).then(|| script.to_string());
         self.step(&format!("firewall {table:?}"), |w| {
@@ -144,9 +150,13 @@ impl System for Sys {
     }
     async fn write_rp_filter(&self, iface: &str, value: &str) -> Result<()> {
         self.step(&format!("write rp_filter {iface}={value}"), |w| {
-            w.rp_filter.insert(iface.into(), value.into());
+            let Some(current) = w.rp_filter.get_mut(iface) else {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+            };
+            *current = value.into();
+            Ok(())
         })
-        .await
+        .await?
     }
     async fn install_rules(&self, cidrs: &[String]) -> Applied {
         let added = self.step("rules", |w| {
@@ -228,24 +238,48 @@ pub enum Call {
     LoadFails(&'static str),
     /// The same, but nft is stopped just after the rules took effect.
     LoadCutShort(&'static str),
+    /// The same, but the first cleanup after it fails.
+    LoadCleanupFails(&'static str),
+    /// The same, but the bus fails the first time the helper asks for the client.
+    LoadUnwatched(&'static str),
     /// `RemoveRules`.
     Unload,
     /// `ApplyBypassRoutes` from this client.
     Apply(&'static str),
     /// The same, but this step fails.
     ApplyFails(&'static str, usize),
+    /// The same, but the route can't be added and nothing can be undone. Only on a
+    /// clean system, where these are the steps.
+    ApplyUndoFails(&'static str),
+    /// The same, but this step of the cleanup after it fails.
+    ApplyCleanupFails(&'static str, usize),
     /// `RemoveBypassRoutes`.
     Remove,
+    /// The same, but this step fails.
+    RemoveFails(usize),
     /// The client leaves the bus. The cleanup is up to the helper.
     Leave(&'static str),
     /// SIGTERM.
     ShutDown,
-    /// The same, but nft fails the first time.
-    ShutDownFails,
+    /// The same, but this step fails. The first one is nft, which is run again.
+    ShutDownFailsAt(usize),
     /// The default route moves to the cable.
     NetworkChange,
 }
 use Call::*;
+
+impl Call {
+    /// The client whose rules or routes the call installs.
+    fn client(self) -> Option<&'static str> {
+        match self {
+            Load(c) | LoadFails(c) | LoadCutShort(c) | LoadCleanupFails(c) | LoadUnwatched(c) => {
+                Some(c)
+            }
+            Apply(c) | ApplyFails(c, _) | ApplyUndoFails(c) | ApplyCleanupFails(c, _) => Some(c),
+            _ => None,
+        }
+    }
+}
 
 pub struct Setup {
     /// Done before the others come in.
@@ -278,7 +312,7 @@ pub struct Run {
 /// Who has what, for the firewall and for the routes. The two have separate locks,
 /// so calls may take effect in a different order on each.
 pub type FirewallState = (Option<String>, Option<String>);
-pub type RouteState = (World, Option<String>, HashMap<String, String>);
+pub type RouteState = (World, Option<String>, BTreeMap<String, String>);
 
 impl Run {
     pub fn new(setup: &Setup) -> Self {
@@ -303,13 +337,13 @@ impl Run {
         run
     }
 
-    pub fn sys(&self, call: String, fails_at: Option<usize>) -> Sys {
+    pub fn sys(&self, call: String, fails: Range<usize>) -> Sys {
         Sys {
             call,
             world: Rc::clone(&self.world),
             log: Rc::clone(&self.log),
             steps: Cell::new(0),
-            fails_at,
+            fails,
             nft_cut_short: false,
             client: None,
             is_cleanup: false,
@@ -322,36 +356,48 @@ impl Run {
         } else {
             Arc::new(self.installed.with_own_locks())
         };
-        let fails_at = match call {
-            ApplyFails(_, step) => Some(step),
-            LoadFails(_) | ShutDownFails => Some(0),
-            _ => None,
+        let fails = match call {
+            ApplyFails(_, step) => step..step + 1,
+            ApplyUndoFails(_) => 6..9,
+            // The helper tries it twice.
+            LoadFails(_) => 0..2,
+            ShutDownFailsAt(step) | RemoveFails(step) => step..step + 1,
+            _ => 0..0,
         };
-        let mut sys = self.sys(format!("{n} {call:?}"), fails_at);
+        let cleanup_fails = match call {
+            LoadCleanupFails(_) => 0..2,
+            ApplyCleanupFails(_, step) => step..step + 1,
+            _ => 0..0,
+        };
+        let mut sys = self.sys(format!("{n} {call:?}"), fails);
         sys.nft_cut_short = matches!(call, LoadCutShort(_));
-        sys.client = match call {
-            Load(client) | LoadFails(client) | LoadCutShort(client) => Some(client),
-            Apply(client) | ApplyFails(client, _) => Some(client),
-            _ => None,
-        };
-        let mut cleanup_sys = self.sys(format!("{n} cleanup after {call:?}"), None);
+        sys.client = call.client();
+        let mut cleanup_sys = self.sys(format!("{n} cleanup after {call:?}"), cleanup_fails);
         cleanup_sys.client = sys.client;
         cleanup_sys.is_cleanup = true;
         let bus = Rc::clone(&self.bus);
         Task::new(async move {
             // Only an injected failure is one; the state afterwards is what counts.
             let client = match call {
-                Load(client) | LoadFails(client) | LoadCutShort(client) => {
+                Load(client)
+                | LoadFails(client)
+                | LoadCutShort(client)
+                | LoadCleanupFails(client)
+                | LoadUnwatched(client) => {
                     let _ = installed.firewall.load(&sys, client, client).await;
                     client
                 }
-                Apply(client) | ApplyFails(client, _) => {
+                Apply(client)
+                | ApplyFails(client, _)
+                | ApplyUndoFails(client)
+                | ApplyCleanupFails(client, _) => {
                     let _ = installed.routes.apply(&sys, client).await;
                     client
                 }
                 Unload => return installed.firewall.remove(&sys).await.unwrap(),
                 Remove => return installed.routes.remove(&sys).await.unwrap(),
-                ShutDown | ShutDownFails => {
+                RemoveFails(_) => return drop(installed.routes.remove(&sys).await),
+                ShutDown | ShutDownFailsAt(_) => {
                     return installed.shut_down(&sys, std::future::pending()).await;
                 }
                 // No pauses of their own: the others' already put them anywhere.
@@ -367,9 +413,16 @@ impl Run {
             };
             // As the service does. It runs the cleanup in a task of its own; here
             // the call is done, so its own can go on with it.
-            let gone = async move {
-                bus.gone(client).await;
-                Ok(())
+            let unwatched = Cell::new(matches!(call, LoadUnwatched(_)));
+            let gone = move || {
+                let (bus, unwatched) = (Rc::clone(&bus), unwatched.take());
+                async move {
+                    if unwatched {
+                        bail!("the bus doesn't answer");
+                    }
+                    bus.gone(client).await;
+                    Ok(())
+                }
             };
             if let Some(cleanup) = installed.clean_up_after(client, cleanup_sys, gone) {
                 cleanup.await;

@@ -71,7 +71,7 @@ fn all_rules(
     if setup
         .calls
         .iter()
-        .any(|c| matches!(c, ShutDown | ShutDownFails))
+        .any(|c| matches!(c, ShutDown | ShutDownFailsAt(_)))
     {
         // The process is gone then, and no cleanup comes after it.
         nothing_left(run)?;
@@ -170,6 +170,40 @@ fn a_client_leaves_during_its_own_calls() {
     }
 }
 
+/// The step that fails is tried again, or the user stays offline. The new client
+/// comes in between.
+#[test]
+fn a_cleanup_that_fails_is_tried_again() {
+    let load = LoadCleanupFails("A");
+    holds(case(&[load], &[Leave("A"), Load("B")]));
+    holds(case(&[load], &[Leave("A"), LoadFails("B")]));
+    holds(case(&[load], &[Leave("A"), Unload]));
+    holds(case(&[LoadUnwatched("A")], &[Load("A"), Leave("A")]));
+    // Restoring rp_filter, and removing the routes.
+    for step in 0..2 {
+        let apply = ApplyCleanupFails("A", step);
+        holds(case(&[apply], &[Leave("A"), Apply("B")]));
+        holds(case(&[apply], &[Leave("A"), Remove]));
+        // Nothing else comes along that would finish the job.
+        holds(case(&[apply], &[Leave("A"), NetworkChange]));
+    }
+}
+
+/// An original that can't be written back isn't forgotten.
+#[test]
+fn a_removal_that_fails_loses_nothing() {
+    for step in 0..2 {
+        holds(case(ROUTES_UP, &[RemoveFails(step), Apply("A")]));
+        holds(case(ROUTES_UP, &[RemoveFails(step), Leave("A")]));
+        holds(case(
+            ROUTES_UP,
+            &[NetworkChange, Apply("A"), RemoveFails(step)],
+        ));
+    }
+    holds(case(&[ApplyUndoFails("A")], &[Apply("A"), Leave("A")]));
+    holds(case(&[ApplyUndoFails("A")], &[Apply("B"), Leave("A")]));
+}
+
 /// The app was restarted: what the new one has loaded stays, whenever the cleanup
 /// after the old one comes.
 #[test]
@@ -246,7 +280,7 @@ fn shutdown_during_calls() {
     for before in [&[], FIREWALL_UP] {
         holds(case(before, &[Load("A"), ShutDown]));
         holds(case(before, &[Load("A"), Unload, ShutDown]));
-        holds(case(before, &[Load("A"), ShutDownFails]));
+        holds(case(before, &[Load("A"), ShutDownFailsAt(0)]));
     }
     holds(case(&[Load("A"), Apply("A")], &[Leave("A"), ShutDown]));
 }
@@ -323,7 +357,7 @@ fn shutdown_does_not_wait_for_a_stuck_route_call() {
         let mut waiting = run.start(Apply("A"), 2, true);
         waiting.poll();
         let installed = run.installed.clone();
-        let sys = run.sys("shutdown".into(), None);
+        let sys = run.sys("shutdown".into(), 0..0);
         let mut shutdown = Task::new(async move {
             installed.shut_down(&sys, std::future::ready(())).await;
         });
@@ -356,9 +390,10 @@ fn a_failed_apply_is_undone_at_once() {
 fn failed_removal_stays_recorded() {
     let run = Run::new(&case(&[Load("A"), Apply("A")], &[]));
     let installed = run.installed.clone();
-    let firewall = run.sys("unload".into(), Some(0));
+    // The helper tries it twice.
+    let firewall = run.sys("unload".into(), 0..2);
     // After restoring rp_filter.
-    let routes = run.sys("remove".into(), Some(1));
+    let routes = run.sys("remove".into(), 1..2);
     let failed = Rc::new(std::cell::Cell::new(false));
     let seen = Rc::clone(&failed);
     Task::new(async move {
@@ -371,4 +406,55 @@ fn failed_removal_stays_recorded() {
     assert_eq!(run.firewall_state(), (Some("A".into()), Some("A".into())));
     let (world, client, _) = run.route_state();
     assert!(world.routes_up() && client.as_deref() == Some("A"));
+}
+
+/// What one removal does, before any later cleanup can make up for it.
+#[test]
+fn an_original_that_cannot_be_restored_does_not_stop_the_rest() {
+    let two_interfaces = [Apply("A"), NetworkChange, Apply("A")];
+    for removal in [RemoveFails(0), ShutDownFailsAt(1)] {
+        let run = Run::new(&case(&two_interfaces, &[]));
+        run.start(removal, 1, true).run_until_blocked();
+        let (world, client, originals) = run.route_state();
+        assert!(!world.routes_up(), "{removal:?}");
+        assert_eq!(
+            world.rp_filter[CABLE], "2",
+            "{removal:?}: the one that fails"
+        );
+        assert_eq!(world.rp_filter[WIFI], "1", "{removal:?}: the other one");
+        assert_eq!(originals.into_keys().collect::<Vec<_>>(), [CABLE]);
+        assert_eq!(client.as_deref(), Some("A"), "to be tried again");
+    }
+}
+
+#[test]
+fn a_cleanup_ends_if_the_interface_is_gone() {
+    let mut run = Run::new(&case(&[Apply("A"), Leave("A")], &[]));
+    run.world.borrow_mut().rp_filter.remove(WIFI);
+    // Enough to finish; it would go on for ever if it kept trying.
+    for _ in 0..100 {
+        run.tasks[0].poll();
+    }
+    assert!(run.tasks[0].future.is_none());
+    let (world, client, originals) = run.route_state();
+    assert!(!world.routes_up() && client.is_none() && originals.is_empty());
+}
+
+#[test]
+fn a_load_is_not_repeated_once_the_helper_ends() {
+    let run = Run::new(&case(&[], &[]));
+    let mut load = run.start(LoadFails("A"), 1, true);
+    load.poll();
+    run.installed.firewall.close();
+    load.run_until_blocked();
+    assert_eq!(run.log.borrow().len(), 1, "{:?}", run.log.borrow());
+}
+
+#[test]
+fn a_missing_file_is_told_from_other_errors() {
+    use anyhow::Context;
+    let not_there = std::fs::read("/nonexistent/rp_filter").context("write rp_filter");
+    assert!(crate::routes::is_not_found(&not_there.unwrap_err()));
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(!crate::routes::is_not_found(&denied.into()));
 }
