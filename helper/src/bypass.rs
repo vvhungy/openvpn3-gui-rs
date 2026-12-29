@@ -9,11 +9,10 @@
 //! Single steps only: their order, and what is undone when one fails, is up to
 //! [`crate::routes`]. All commands are spawned via `tokio::process::Command`.
 
+use crate::tool::{self, TOOL_TIMEOUT};
 use crate::validation::MAX_BYPASS_CIDRS;
 use anyhow::{Context, Result, bail};
 use std::net::IpAddr;
-use std::process::{Output, Stdio};
-use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::error::Elapsed;
 use tracing::{info, warn};
@@ -24,7 +23,7 @@ pub const RULE_PRIORITY: u32 = 100;
 pub const RT_TABLES_FILE: &str = "/etc/iproute2/rt_tables.d/openvpn3-bypass.conf";
 
 // Absolute tool paths — a root service must not trust ambient `PATH` (matches
-// `NFT_BIN` in service.rs). `/usr/sbin` is the install location on all target
+// `NFT_BIN` in system.rs). `/usr/sbin` is the install location on all target
 // distros (Debian ≥bookworm, Fedora, Arch): under usr-merge `/sbin` is a
 // symlink to `/usr/sbin`, so `/usr/sbin/{ip,conntrack}` resolves everywhere
 // supported. Debian bullseye (non-usr-merge) keeps `ip` at `/sbin/ip` and is
@@ -32,20 +31,6 @@ pub const RT_TABLES_FILE: &str = "/etc/iproute2/rt_tables.d/openvpn3-bypass.conf
 // constants need a runtime path probe — do not hardcode a second path.
 const IP_BIN: &str = "/usr/sbin/ip";
 const CONNTRACK_BIN: &str = "/usr/sbin/conntrack";
-
-/// How long one `ip` or `conntrack` may take; normally it is milliseconds. Route
-/// changes wait for each other, and the app loads the kill-switch only after its
-/// own, so one that hangs would leave later VPNs without it.
-const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Run `cmd` to its end, or kill it after `limit`. A timeout is an [`Elapsed`].
-async fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Output> {
-    cmd.kill_on_drop(true);
-    tokio::time::timeout(limit, cmd.output())
-        .await
-        .with_context(|| format!("{what} did not finish in time"))?
-        .with_context(|| format!("spawn {what}"))
-}
 
 /// Captured pre-VPN network attachment. v6 fields are optional — many
 /// networks are v4-only, in which case `gateway_v6` is `None` and the v6
@@ -105,7 +90,7 @@ async fn capture_default_one_family(v6: bool) -> Result<Option<(String, String)>
         cmd.arg("-6");
     }
     cmd.args(["-j", "route", "show", "default"]);
-    let output = output_within(cmd, "ip route show default", TOOL_TIMEOUT).await?;
+    let output = tool::run(cmd, "ip route show default", "", TOOL_TIMEOUT).await?;
     if !output.status.success() {
         // ip prints to stderr only when the syntax is wrong; an empty
         // default-route set returns success with `[]` stdout.
@@ -255,7 +240,7 @@ pub async fn flush_conntrack_scoped(cidrs: &[String]) {
     for cidr in cidrs {
         let mut cmd = Command::new(CONNTRACK_BIN);
         cmd.args(["-D", "-d", cidr]);
-        match output_within(cmd, "conntrack -D", TOOL_TIMEOUT).await {
+        match tool::run(cmd, "conntrack -D", "", TOOL_TIMEOUT).await {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr);
@@ -267,7 +252,7 @@ pub async fn flush_conntrack_scoped(cidrs: &[String]) {
                 warn!(cidr, err = %e, "conntrack hangs; skipping the rest");
                 return;
             }
-            Err(e) => warn!(cidr, err = %e, "conntrack spawn failed (tool missing?)"),
+            Err(e) => warn!(cidr, err = ?e, "conntrack failed (tool missing?)"),
         }
     }
 }
@@ -302,7 +287,7 @@ pub async fn teardown_routing() -> Result<()> {
                 "lookup",
                 &TABLE_ID.to_string(),
             ]);
-            let output = output_within(cmd, "ip rule del", TOOL_TIMEOUT).await?;
+            let output = tool::run(cmd, "ip rule del", "", TOOL_TIMEOUT).await?;
             if !output.status.success() {
                 break;
             }
@@ -316,7 +301,7 @@ pub async fn teardown_routing() -> Result<()> {
             cmd.arg("-6");
         }
         cmd.args(["route", "flush", "table", &TABLE_ID.to_string()]);
-        output_within(cmd, "ip route flush", TOOL_TIMEOUT).await?;
+        tool::run(cmd, "ip route flush", "", TOOL_TIMEOUT).await?;
     }
     Ok(())
 }
@@ -356,11 +341,8 @@ pub fn split_by_family(cidrs: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     Ok((v4, v6))
 }
 
-async fn run_ip(mut cmd: Command, ctx: &str) -> Result<()> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = output_within(cmd, ctx, TOOL_TIMEOUT).await?;
+async fn run_ip(cmd: Command, ctx: &str) -> Result<()> {
+    let output = tool::run(cmd, ctx, "", TOOL_TIMEOUT).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("{ctx} failed ({}): {}", output.status, stderr.trim());
@@ -371,19 +353,6 @@ async fn run_ip(mut cmd: Command, ctx: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn a_command_that_hangs_is_given_up() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
-        let limit = Duration::from_millis(20);
-        let err = output_within(cmd, "sleep", limit).await.unwrap_err();
-        // Callers that wrap it still have to recognise it.
-        assert!(err.context("outer").is::<Elapsed>());
-        let missing = Command::new("/nonexistent/tool");
-        let err = output_within(missing, "tool", TOOL_TIMEOUT).await;
-        assert!(!err.unwrap_err().is::<Elapsed>());
-    }
 
     #[test]
     fn split_by_family_partitions_v4_and_v6() {

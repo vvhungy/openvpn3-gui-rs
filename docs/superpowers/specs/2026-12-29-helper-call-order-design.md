@@ -57,7 +57,7 @@ step to the last by:
 without waiting, so stuck route calls can't keep the user offline. The app already
 orders its own firewall calls (`RULES_LOCK`).
 
-**Cleanup isn't cut short.** A new client's call aborts the old client's watcher,
+**Cleanup isn't cut short** (replaced by T4, below). A new client's call aborts the old client's watcher,
 even halfway through its cleanup, when the originals are already forgotten but not
 yet restored. Once it holds the lock, the cleanup checks that no other client has
 taken over, and gives up its watcher entry so that nobody can abort it any more.
@@ -112,8 +112,29 @@ and each step of an Apply failing once.
 Names, how the trait is split, and the limit on the number of orders. `tokio`
 needs its `sync` and `time` features in the helper; no new crate.
 
-## Seen on the way, not part of this
+## T4: the firewall of a restarted app (2026-12-29)
 
-If the app is restarted while the helper is still cleaning up after the old one,
-that cleanup's firewall removal could land after the new app has loaded its rules.
-By reading only; to be checked separately.
+**The gap.** When the app restarts quickly, the helper's cleanup after the old one
+can remove the firewall the new one has just loaded. The new app goes on showing the
+kill-switch as on. By reading only; the lock-less test reproduces it on the stand-in.
+
+**The cause.** One "current client" and one watcher stood for the firewall and the
+routes together, and the firewall was removed without asking whose it was.
+
+**The change**
+
+- The firewall gets a lock of its own, so a hung route call still can't delay it.
+- The firewall and the routes each record the client they were installed for. The
+  record is also made after an error, as the change may have taken effect. But a
+  failed load never takes the firewall from the client that had it before: that one
+  still counts on it, and the new one has been told that it has none.
+- Each client gets one cleanup, which nobody aborts. It removes only what is still
+  that client's; the check and the removal happen under the same lock.
+- The cleanup is set up after each change, never before. A client can leave during
+  its call, and a cleanup that ran first would find nothing.
+- Loading rules is refused once shutdown has begun. nft is stopped after 5 seconds.
+
+**Rules added to the tests:** a firewall that is up is recorded; firewall and routes
+each end as in some order of whole calls; a cleanup never removes what another client
+installed; nothing stays up once its client is gone; once every client has left, or the helper
+has shut down, nothing is left.

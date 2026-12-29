@@ -30,9 +30,14 @@ A system D-Bus service running as root, activated on first call.
   Validates all inputs before generating nft rules.
 - **`nft.rs`** — Pure nft rule generator. Produces nft scripts for a
   dedicated `inet openvpn3_killswitch` table.
-- **`watcher.rs`** — Monitors the GUI's D-Bus bus name. Auto-removes rules
-  and bypass routes if the GUI disappears (quit, crash, force-kill), whichever
-  of the two is active.
+- **`firewall.rs`**, **`routes.rs`** — Load and remove the rules and the bypass
+  routes. Each makes one change at a time, and records which client it was for.
+- **`watcher.rs`**, **`installed.rs`** — Wait for the GUI's D-Bus bus name to
+  disappear (quit, crash, force-kill), then remove what is still installed for it.
+  Rules or routes that a restarted GUI has replaced by then stay.
+- **`system.rs`**, **`tool.rs`** — What the helper does to the system, and the time
+  limit on every command. `order_tests.rs` puts a stand-in
+  in its place and runs overlapping calls in every order.
 
 ### GUI proxy (`gui/src/dbus/killswitch.rs`)
 

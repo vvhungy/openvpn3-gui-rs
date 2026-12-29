@@ -1,9 +1,16 @@
 mod bypass;
+mod firewall;
+mod installed;
 mod nft;
 mod routes;
 mod service;
+mod system;
+mod tool;
 mod validation;
 mod watcher;
+
+#[cfg(test)]
+mod order_tests;
 
 use anyhow::{Context, Result};
 use service::KillSwitch;

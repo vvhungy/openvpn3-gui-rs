@@ -1,0 +1,71 @@
+//! What the helper does to the system, one step at a time. [`Kernel`] is the real
+//! thing; `order_tests` has a stand-in.
+
+use anyhow::{Result, bail};
+use tokio::process::Command;
+
+use crate::bypass::{self, CapturedNet};
+use crate::tool::{self, TOOL_TIMEOUT};
+
+// Absolute path — a root system service must not trust ambient `PATH`.
+// `/usr/sbin/nft` is the install location on all target distros (Debian,
+// Fedora/RPM, Arch); `/sbin` is a symlink to `/usr/sbin` under usr-merge.
+pub const NFT_BIN: &str = "/usr/sbin/nft";
+
+/// CIDRs whose rule was installed, and `(cidr, reason)` for the others.
+pub type Applied = (Vec<String>, Vec<(String, String)>);
+
+pub trait System {
+    /// Run an nft script, which takes effect as a whole or not at all. After an
+    /// error it may still have: nft can be stopped just as it is done.
+    async fn run_nft(&self, script: &str) -> Result<()>;
+
+    async fn teardown_routing(&self) -> Result<()>;
+    async fn ensure_rt_tables_entry(&self) -> Result<()>;
+    async fn capture_default_gateway(&self) -> Result<CapturedNet>;
+    async fn read_rp_filter(&self, iface: &str) -> Result<String>;
+    async fn write_rp_filter(&self, iface: &str, value: &str) -> Result<()>;
+    async fn install_rules(&self, cidrs: &[String]) -> Applied;
+    async fn populate_table(&self, net: &CapturedNet) -> Result<()>;
+    async fn flush_conntrack_scoped(&self, cidrs: &[String]);
+}
+
+/// The running system, by way of `nft` and [`crate::bypass`].
+pub struct Kernel;
+
+impl System for Kernel {
+    async fn run_nft(&self, script: &str) -> Result<()> {
+        let mut cmd = Command::new(NFT_BIN);
+        cmd.args(["-f", "-"]);
+        let output = tool::run(cmd, "nft", script, TOOL_TIMEOUT).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("nft exit {}: {}", output.status, stderr.trim());
+        }
+        Ok(())
+    }
+    async fn teardown_routing(&self) -> Result<()> {
+        bypass::teardown_routing().await
+    }
+    async fn ensure_rt_tables_entry(&self) -> Result<()> {
+        bypass::ensure_rt_tables_entry().await
+    }
+    async fn capture_default_gateway(&self) -> Result<CapturedNet> {
+        bypass::capture_default_gateway().await
+    }
+    async fn read_rp_filter(&self, iface: &str) -> Result<String> {
+        bypass::read_rp_filter(iface).await
+    }
+    async fn write_rp_filter(&self, iface: &str, value: &str) -> Result<()> {
+        bypass::write_rp_filter(iface, value).await
+    }
+    async fn install_rules(&self, cidrs: &[String]) -> Applied {
+        bypass::install_rules(cidrs).await
+    }
+    async fn populate_table(&self, net: &CapturedNet) -> Result<()> {
+        bypass::populate_table(net).await
+    }
+    async fn flush_conntrack_scoped(&self, cidrs: &[String]) {
+        bypass::flush_conntrack_scoped(cidrs).await;
+    }
+}
