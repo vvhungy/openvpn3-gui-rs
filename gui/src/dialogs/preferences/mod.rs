@@ -14,6 +14,7 @@ use gtk4::{Box as GtkBox, Label, Notebook, Orientation};
 
 use super::layout::make_button_row;
 use crate::app::KillSwitchSync;
+use crate::app::bypass_apply::{apply_bypass, may_have_routes};
 use crate::settings::Settings;
 use crate::tray::ConfigInfo;
 
@@ -194,6 +195,14 @@ fn firewall_change(was_on: bool, now_on: bool, inputs_changed: bool) -> Firewall
     }
 }
 
+/// Whether a new bypass list is applied right away, or by the next connect. Routes stay
+/// while the VPN is paused or has dropped, so turning split tunneling off must reach them.
+/// But the firewall, if it is still up then, can't take in another list without a tunnel:
+/// a new network would be reported as bypassed and be blocked. Pure (I6).
+fn takes_effect_now(connected: bool, routes_up: bool, enabled: &[String]) -> bool {
+    connected || (routes_up && enabled.is_empty())
+}
+
 /// Bring the live routes and firewall in line with the saved preferences.
 ///
 /// One ordered future: the helper writes its stored bypass list into the rules
@@ -204,11 +213,16 @@ async fn apply_live_changes(
     bypass: Option<Vec<String>>,
     firewall: FirewallChange,
 ) {
-    let any_connected = tray
-        .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
-        .unwrap_or(false);
-    if any_connected && let Some(enabled) = bypass {
-        crate::app::bypass_apply::apply_bypass(&tray, enabled, "preferences save").await;
+    let (connected, routes_up) = tray
+        .update(|t| {
+            let connected = t.sessions.values().any(|s| s.status.is_connected());
+            (connected, may_have_routes(&t.bypass_state))
+        })
+        .unwrap_or_default();
+    if let Some(enabled) = bypass
+        && takes_effect_now(connected, routes_up, &enabled)
+    {
+        apply_bypass(&tray, enabled, "preferences save").await;
     }
     match firewall {
         FirewallChange::Keep => return,
@@ -235,7 +249,7 @@ async fn apply_live_changes(
 
 /// Persist the Routing tab's bypass CIDR list if it changed, returning the
 /// enabled entries then. Disabled entries are GUI-side state and never reach
-/// the helper. With no VPN connected, the next connect pushes the list.
+/// the helper. Without a VPN, the next connect pushes the list.
 fn persist_bypass_changes(settings: &Settings, rw: &RoutingWidgets) -> Option<Vec<String>> {
     let new_cidrs = rw.entries.borrow().clone();
     let new_disabled = rw.disabled.borrow().clone();
@@ -253,7 +267,19 @@ fn persist_bypass_changes(settings: &Settings, rw: &RoutingWidgets) -> Option<Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{FirewallChange, firewall_change, resolve_startup_action};
+    use super::{FirewallChange, firewall_change, resolve_startup_action, takes_effect_now};
+
+    #[test]
+    fn without_a_vpn_split_tunneling_can_only_be_turned_off() {
+        let list = ["10.0.0.0/8".to_string()];
+        for routes_up in [true, false] {
+            assert!(takes_effect_now(true, routes_up, &list));
+            assert!(takes_effect_now(true, routes_up, &[]));
+            assert!(!takes_effect_now(false, routes_up, &list));
+        }
+        assert!(takes_effect_now(false, true, &[]));
+        assert!(!takes_effect_now(false, false, &[]));
+    }
 
     #[test]
     fn toggling_the_kill_switch_wins_over_other_changes() {

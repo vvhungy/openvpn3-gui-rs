@@ -1,5 +1,7 @@
 //! Shared post-apply tray + notification handling for `apply_bypass_routes`.
 //!
+//! After that the routes are kept right by [`refresh_bypass`].
+//!
 //! Three sites call the helper to install bypass routes (cold-start re-apply,
 //! mid-session preferences toggle, status-change connect glue). Each must:
 //!   1. translate the `Option<BypassApplyOutcome>` to a `BypassState`,
@@ -11,7 +13,7 @@
 
 use tracing::{info, warn};
 
-use crate::dbus::killswitch::BypassApplyOutcome;
+use crate::dbus::killswitch::{BypassApplyOutcome, BypassRefresh};
 use crate::tray::{BypassState, VpnTray};
 
 /// Map a bypass-apply outcome to the tray state.
@@ -45,24 +47,22 @@ pub(crate) fn apply_bypass_outcome_to_tray(
     outcome: Option<BypassApplyOutcome>,
     context: &str,
 ) {
-    // Compute the tray state once via the pure mapping; the match below only
-    // owns the side effects (notification + log line).
     let state = outcome_to_state(&outcome);
+    tray.update(move |t| t.bypass_state = state);
+    report_outcome(outcome, context);
+}
+
+/// The log line and the notification for a bypass-apply outcome.
+fn report_outcome(outcome: Option<BypassApplyOutcome>, context: &str) {
     match outcome {
         Some(out) if out.failed.is_empty() => {
             let applied = out.applied.len();
-            tray.update(move |t| {
-                t.bypass_state = state;
-            });
             info!(applied, context, "bypass routing: all applied");
             crate::dialogs::show_bypass_active_notification(applied);
         }
         Some(out) => {
             let applied = out.applied.len();
             let failed_count = out.failed.len();
-            tray.update(move |t| {
-                t.bypass_state = state;
-            });
             warn!(
                 applied,
                 failed = failed_count,
@@ -72,11 +72,85 @@ pub(crate) fn apply_bypass_outcome_to_tray(
             crate::dialogs::show_bypass_partial_notification(applied, out.failed);
         }
         None => {
-            tray.update(move |t| t.bypass_state = state);
             warn!(context, "bypass routing: system-wide apply failed");
             crate::dialogs::show_bypass_failed_notification();
         }
     }
+}
+
+/// Have the helper renew the bypass routes if the network has changed or they are gone,
+/// and show it if that made a difference. Also without a connected VPN: the routes stay
+/// while it is paused, or after a drop.
+pub(crate) async fn refresh_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
+    let in_use = |t: &VpnTray| may_have_routes(&t.bypass_state);
+    if !tray.update(|t| in_use(t)).unwrap_or(false) {
+        return;
+    }
+    let outcome = match crate::dbus::killswitch::refresh_bypass_routes().await {
+        BypassRefresh::Nothing => return,
+        BypassRefresh::Renewed(outcome) => Some(outcome),
+        BypassRefresh::Failed => None,
+        BypassRefresh::Forgotten => {
+            let again = tray.update(|t| {
+                let connected = t.sessions.values().any(|s| s.status.is_connected());
+                needs_apply_again(&t.bypass_state, connected)
+            });
+            if again.unwrap_or(false) {
+                let settings = crate::settings::Settings::new();
+                let cidrs = crate::settings::enabled_cidrs(
+                    &settings.bypass_cidrs(),
+                    &settings.bypass_cidrs_disabled(),
+                );
+                apply_bypass(tray, cidrs, "helper restarted").await;
+            }
+            return;
+        }
+    };
+    let new = outcome_to_state(&outcome);
+    let news = tray.update(move |t| {
+        // Split tunneling may have been turned off during the call.
+        if !in_use(t) {
+            return false;
+        }
+        let (state, news) = after_refresh(&t.bypass_state, new);
+        t.bypass_state = state;
+        news
+    });
+    if news.unwrap_or(false) {
+        report_outcome(outcome, "network change");
+    }
+}
+
+/// The tray state after the routes were made again with the result `new`, and whether
+/// that is news to the user. Pure (I6).
+fn after_refresh(current: &BypassState, new: BypassState) -> (BypassState, bool) {
+    match (current, new) {
+        // Still true, as it is about the firewall. The rest shows once that is over.
+        (BypassState::Drifted { missing, extra, .. }, BypassState::Active { applied, failed }) => {
+            let drifted = BypassState::Drifted {
+                missing: *missing,
+                extra: *extra,
+                prev_applied: applied,
+                prev_failed: failed,
+            };
+            (drifted, false)
+        }
+        (current, new) => {
+            let news = *current != new;
+            (new, news)
+        }
+    }
+}
+
+/// Whether to apply the routes again that the helper has forgotten. Without a connected
+/// VPN they are just being removed, or not needed. After a failure it would fail with
+/// every poll, and tell the user each time. Pure (I6).
+fn needs_apply_again(state: &BypassState, connected: bool) -> bool {
+    connected
+        && matches!(
+            state,
+            BypassState::Active { .. } | BypassState::Drifted { .. }
+        )
 }
 
 /// Show split tunneling as off: the tray row, and no toast left over from
@@ -89,7 +163,7 @@ pub(crate) fn set_bypass_off(tray: &ksni::blocking::Handle<VpnTray>) {
 /// Whether this app may have routes in place for `state`. Removing them flushes
 /// routing table 100, which other tools may also use, so don't do it on spec.
 /// Pure (I6).
-fn may_have_routes(state: &BypassState) -> bool {
+pub(crate) fn may_have_routes(state: &BypassState) -> bool {
     !matches!(state, BypassState::Off)
 }
 
@@ -159,6 +233,53 @@ mod tests {
             prev_applied: 1,
             prev_failed: 0
         }));
+    }
+
+    #[test]
+    fn only_a_different_result_is_news() {
+        let active = |applied, failed| BypassState::Active { applied, failed };
+        let same = after_refresh(&active(1, 1), active(1, 1));
+        assert_eq!(same, (active(1, 1), false));
+        // IPv6 came, went, and the routes failed and came back.
+        for (from, to) in [
+            (active(1, 1), active(2, 0)),
+            (active(2, 0), active(1, 1)),
+            (active(2, 0), BypassState::Failed),
+            (BypassState::Failed, active(2, 0)),
+        ] {
+            assert_eq!(after_refresh(&from, to.clone()), (to, true));
+        }
+        let still_failed = after_refresh(&BypassState::Failed, BypassState::Failed);
+        assert_eq!(still_failed, (BypassState::Failed, false));
+    }
+
+    #[test]
+    fn forgotten_routes_are_applied_again_only_if_they_should_be_up() {
+        let active = BypassState::Active {
+            applied: 1,
+            failed: 0,
+        };
+        assert!(needs_apply_again(&active, true));
+        assert!(!needs_apply_again(&active, false));
+        assert!(!needs_apply_again(&BypassState::Off, true));
+        assert!(!needs_apply_again(&BypassState::Failed, true));
+    }
+
+    #[test]
+    fn a_drift_of_the_firewall_outlasts_new_routes() {
+        let drifted = |prev_applied, prev_failed| BypassState::Drifted {
+            missing: 1,
+            extra: 0,
+            prev_applied,
+            prev_failed,
+        };
+        let new = BypassState::Active {
+            applied: 2,
+            failed: 0,
+        };
+        assert_eq!(after_refresh(&drifted(1, 1), new), (drifted(2, 0), false));
+        let failed = after_refresh(&drifted(1, 1), BypassState::Failed);
+        assert_eq!(failed, (BypassState::Failed, true));
     }
 
     #[test]

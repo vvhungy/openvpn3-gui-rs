@@ -1,11 +1,13 @@
 mod bypass;
 mod firewall;
 mod installed;
+mod ip;
 mod nft;
 mod routes;
 mod service;
 mod system;
 mod tool;
+mod uplink;
 mod validation;
 mod watcher;
 

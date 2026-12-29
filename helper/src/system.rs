@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use tokio::process::Command;
 
-use crate::bypass::{self, CapturedNet};
+use crate::bypass::{self, Routing};
 use crate::tool::{self, TOOL_TIMEOUT};
+use crate::uplink::{self, CapturedNet};
 
 // Absolute path — a root system service must not trust ambient `PATH`.
 // `/usr/sbin/nft` is the install location on all target distros (Debian,
@@ -33,6 +34,8 @@ pub trait System {
     async fn install_rules(&self, cidrs: &[String]) -> Applied;
     async fn populate_table(&self, net: &mut CapturedNet) -> Result<()>;
     async fn flush_conntrack_scoped(&self, cidrs: &[String]);
+    /// What is there of our routes and rules.
+    async fn routing(&self) -> Result<Routing>;
 }
 
 /// The running system, by way of `nft` and [`crate::bypass`].
@@ -59,7 +62,7 @@ impl System for Kernel {
         bypass::ensure_rt_tables_entry().await
     }
     async fn capture_default_gateway(&self) -> Result<CapturedNet> {
-        bypass::capture_default_gateway().await
+        uplink::capture().await
     }
     async fn read_rp_filter(&self, iface: &str) -> Result<String> {
         bypass::read_rp_filter(iface).await
@@ -75,6 +78,9 @@ impl System for Kernel {
     }
     async fn flush_conntrack_scoped(&self, cidrs: &[String]) {
         bypass::flush_conntrack_scoped(cidrs).await;
+    }
+    async fn routing(&self) -> Result<Routing> {
+        bypass::routing().await
     }
 }
 

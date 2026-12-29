@@ -10,12 +10,13 @@ use anyhow::{Result, bail};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zbus::Connection;
 use zbus::fdo;
 use zbus::interface;
 
 use crate::installed::Installed;
+use crate::routes::Refreshed;
 use crate::system::{Kernel, NFT_BIN};
 use crate::tool::{self, TOOL_TIMEOUT};
 use crate::validation::{
@@ -276,6 +277,36 @@ impl KillSwitch {
         let applied = self.installed.routes.apply(&Kernel, &sender).await;
         self.watch_client(conn, &sender);
         applied.map_err(|e| fdo::Error::Failed(format!("{e:#}")))
+    }
+
+    /// Renew the caller's bypass routes if the network has changed or they are gone.
+    /// Meant to be called often: it changes nothing if they are right, or if the
+    /// caller has none. Returns the outcome and, if they were renewed, the same as
+    /// `ApplyBypassRoutes`:
+    ///   - `unchanged`
+    ///   - `none`: nobody has asked this helper for routes, so there are none
+    ///   - `unknown`: the network or the routes can't be read; nothing was changed
+    ///   - `renewed`
+    async fn refresh_bypass_routes(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<(&'static str, Vec<String>, Vec<(String, String)>)> {
+        let sender = caller(&hdr)?;
+        let refreshed = self.installed.routes.refresh(&Kernel, &sender).await;
+        // Otherwise there is nothing new to clean up after.
+        if matches!(refreshed, Ok(Refreshed::Renewed(_)) | Err(_)) {
+            self.watch_client(conn, &sender);
+        }
+        match refreshed.map_err(|e| fdo::Error::Failed(format!("{e:#}")))? {
+            Refreshed::Unchanged => Ok(("unchanged", vec![], vec![])),
+            Refreshed::NoneWanted => Ok(("none", vec![], vec![])),
+            Refreshed::Unknown(reason) => {
+                debug!(reason, "can't tell whether the bypass routes are right");
+                Ok(("unknown", vec![], vec![]))
+            }
+            Refreshed::Renewed((applied, failed)) => Ok(("renewed", applied, failed)),
+        }
     }
 
     /// Tear down the routing-layer split-tunnel: delete every ip-rule at our

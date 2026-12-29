@@ -36,6 +36,7 @@ pub(super) fn setup_stats_poller(dbus: &zbus::Connection, tray: &ksni::blocking:
     let tray_for_timer = tray.clone();
     let dbus_for_stats = dbus.clone();
     glib::spawn_future_local(async move {
+        let mut skipped = false;
         loop {
             let settings = Settings::new();
             let secs = settings.stats_refresh_interval();
@@ -58,6 +59,13 @@ pub(super) fn setup_stats_poller(dbus: &zbus::Connection, tray: &ksni::blocking:
             // session stats changed (idle/stall flags may have flipped).
             tray_for_timer.update(|_| {});
 
+            // Not every change of the network is reported, e.g. not a new gateway on
+            // the same subnet. While one is under way, `network_watch` asks once it is
+            // over; but if there is no end to it, at least every other poll does.
+            skipped = !skipped && super::network_watch::is_settling();
+            if !skipped {
+                super::bypass_apply::refresh_bypass(&tray_for_timer).await;
+            }
             check_bypass_drift(&tray_for_timer, &settings).await;
         }
     });

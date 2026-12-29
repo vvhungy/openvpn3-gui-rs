@@ -19,8 +19,9 @@ use anyhow::{Context, Result, bail};
 use futures::future::{Either, select};
 use tracing::{info, warn};
 
-use crate::bypass::{self, CapturedNet};
+use crate::bypass::{self, Routing};
 use crate::system::{Applied, System};
+use crate::uplink::{CapturedNet, NoHop};
 
 /// The value of `rp_filter` that lets replies in on another interface than the
 /// main routing table expects.
@@ -37,8 +38,37 @@ struct Record {
     /// interface, as the network may change (Wi-Fi to cable) while the VPN is up.
     /// The first value counts: a later apply reads the one written here.
     rp_filter_original: BTreeMap<String, String>,
+    /// The client that asked for routes last and still wants them, though they may
+    /// have failed.
+    wanted_by: Option<String>,
+    /// The routes made last. `None` if that failed.
+    made: Option<Made>,
+    /// What was read back right after that, if it wasn't as expected.
+    odd: Option<Routing>,
     /// The helper is on its way out: nothing may be installed any more.
     shutting_down: bool,
+}
+
+#[derive(Debug)]
+struct Made {
+    /// The network they are for.
+    net: CapturedNet,
+    /// What they look like as long as they are right.
+    routing: Routing,
+}
+
+/// What came of [`Routes::refresh`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refreshed {
+    /// The routes are right, or they are another client's.
+    Unchanged,
+    /// Nobody has asked for routes, so there are none. A client that thinks it has some
+    /// talks to a helper that has started since.
+    NoneWanted,
+    /// The network or the routes couldn't be read, e.g. between two networks. Nothing
+    /// was changed.
+    Unknown(String),
+    Renewed(Applied),
 }
 
 /// The split-tunnel routes and the lock that orders changes to them.
@@ -76,7 +106,58 @@ impl Routes {
             info!("ApplyBypassRoutes: bypass list empty — no routing changes");
             return Ok(Applied::default());
         }
+        self.record().wanted_by = Some(client.to_string());
+        self.replace(sys, client, &cidrs).await
+    }
 
+    /// Make the routes of `client` right again if the network has changed, or if they
+    /// are gone: the kernel drops them along with the address they were made for. Does
+    /// nothing if they aren't this client's.
+    pub async fn refresh(&self, sys: &impl System, client: &str) -> Result<Refreshed> {
+        let _turn = self.turn.lock().await;
+        let cidrs = self.cidrs();
+        {
+            let record = self.record();
+            match record.wanted_by.as_deref() {
+                _ if record.shutting_down => return Ok(Refreshed::Unchanged),
+                None => return Ok(Refreshed::NoneWanted),
+                Some(by) if by == client && !cidrs.is_empty() => {}
+                Some(_) => return Ok(Refreshed::Unchanged),
+            }
+        }
+        match self.are_right(sys).await {
+            Ok(true) => return Ok(Refreshed::Unchanged),
+            Ok(false) => info!(client, "network or bypass routes changed; renewing them"),
+            Err(e) => return Ok(Refreshed::Unknown(format!("{e:#}"))),
+        }
+        self.replace(sys, client, &cidrs)
+            .await
+            .map(Refreshed::Renewed)
+    }
+
+    /// Whether the routes are there, and for the network there is now.
+    async fn are_right(&self, sys: &impl System) -> Result<bool> {
+        let net = sys.capture_default_gateway().await?;
+        let v6_unreadable = match &net.v6 {
+            Err(NoHop::Unreadable(reason)) => Some(reason.clone()),
+            _ => None,
+        };
+        let expected = match &self.record().made {
+            Some(made) if made.net == net => made.routing.clone(),
+            Some(made) if made.net.v4 == net.v4 && v6_unreadable.is_some() => made.routing.clone(),
+            _ => return Ok(false),
+        };
+        let found = sys.routing().await?;
+        match v6_unreadable {
+            // IPv4 can be told all the same.
+            Some(reason) if found.v4 == expected.v4 => bail!(reason),
+            _ => Ok(found == expected),
+        }
+    }
+
+    /// Take away what routes there are and make new ones. The caller holds `turn`.
+    async fn replace(&self, sys: &impl System, client: &str, cidrs: &[String]) -> Result<Applied> {
+        self.record().made = None;
         sys.teardown_routing().await.context("bypass teardown")?;
         sys.ensure_rt_tables_entry()
             .await
@@ -105,8 +186,15 @@ impl Routes {
             }
             first
         };
-        let applied = match install(sys, net.clone(), &current, &cidrs).await {
-            Ok(applied) => applied,
+        let applied = match install(sys, net.clone(), &current, cidrs).await {
+            Ok((applied, expected)) => {
+                let routing = self.read_back(sys, expected).await;
+                self.record().made = Some(Made {
+                    net: net.clone(),
+                    routing,
+                });
+                applied
+            }
             Err(e) => {
                 let undone = sys.teardown_routing().await;
                 if first_touch {
@@ -134,10 +222,39 @@ impl Routes {
         Ok(applied)
     }
 
+    /// What the routes just made look like: as `expected`, unless something else is read
+    /// back twice in a row. Once can mean that a step failed or that the network is
+    /// changing right now, and then the next refresh makes them again. Twice it is the
+    /// best there is here, and they would be made again every time. But it is never
+    /// right without the IPv4 route: nothing is bypassed then.
+    async fn read_back(&self, sys: &impl System, expected: Routing) -> Routing {
+        let found = match sys.routing().await {
+            Ok(found) => found,
+            Err(e) => {
+                warn!(err = ?e, "bypass routes can't be read back");
+                return expected;
+            }
+        };
+        let odd = (found != expected).then(|| found.clone());
+        let before = std::mem::replace(&mut self.record().odd, odd.clone());
+        match odd {
+            None => expected,
+            Some(odd) => {
+                warn!(?expected, found = ?odd, "bypass routes read back differently");
+                if before.as_ref() == Some(&odd) && odd.v4.is_some() {
+                    odd
+                } else {
+                    expected
+                }
+            }
+        }
+    }
+
     /// Remove the routes, whoever they are for, and restore every `rp_filter`.
     /// Harmless if there are none. On an error the routes stay recorded.
     pub async fn remove(&self, sys: &impl System) -> Result<()> {
         let _turn = self.turn.lock().await;
+        self.record().wanted_by = None;
         self.tear_down(sys).await
     }
 
@@ -145,8 +262,12 @@ impl Routes {
     /// client may have replaced them since.
     pub async fn remove_for(&self, sys: &impl System, gone: &str) -> Result<()> {
         let _turn = self.turn.lock().await;
-        if self.record().client.as_deref() != Some(gone) {
-            return Ok(());
+        {
+            let mut record = self.record();
+            record.wanted_by.take_if(|client| client == gone);
+            if record.client.as_deref() != Some(gone) {
+                return Ok(());
+            }
         }
         self.tear_down(sys).await?;
         info!(client = gone, "bypass routes of a client that left removed");
@@ -216,13 +337,14 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// The steps of an apply that have to be undone if a later one fails.
+/// The steps of an apply that have to be undone if a later one fails. Also returns what
+/// should be there now.
 async fn install(
     sys: &impl System,
     mut net: CapturedNet,
     rp_filter: &str,
     cidrs: &[String],
-) -> Result<Applied> {
+) -> Result<(Applied, Routing)> {
     // Strict mode drops the replies to bypassed traffic.
     if rp_filter != LOOSE {
         sys.write_rp_filter(&net.v4.iface, LOOSE)
@@ -230,6 +352,8 @@ async fn install(
             .context("rp_filter set")?;
         info!(iface = %net.v4.iface, original = %rp_filter, "rp_filter switched to loose (2)");
     }
+    // As if all of it worked, so that a refresh tries again what doesn't.
+    let expected = Routing::expected(&bypass::without_route(cidrs, &net).0, &net);
     // The routes first: a rule must not lead to an empty table.
     sys.populate_table(&mut net)
         .await
@@ -245,7 +369,7 @@ async fn install(
     applied.1.extend(without_route);
     // Only for CIDRs that got a rule. Failures are logged there.
     sys.flush_conntrack_scoped(&applied.0).await;
-    Ok(applied)
+    Ok((applied, expected))
 }
 
 #[cfg(test)]

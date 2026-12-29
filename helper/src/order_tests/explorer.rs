@@ -15,13 +15,17 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use anyhow::{Result, bail};
 
-use crate::bypass::{CapturedNet, Hop};
+use crate::bypass::Routing;
 use crate::installed::Installed;
 use crate::nft;
 use crate::system::{Applied, System};
+use crate::uplink::{CapturedNet, Hop, NoHop};
 
 pub const WIFI: &str = "wlan0";
 pub const CABLE: &str = "eth0";
+
+/// The bypass list.
+pub const LIST: [&str; 2] = ["10.9.0.0/16", "2001:db8:9::/48"];
 
 /// Reaching this many orders is a failure: the rest was never looked at.
 const MAX_ORDERS: usize = 200_000;
@@ -30,16 +34,30 @@ const MAX_ORDERS: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct World {
-    default_iface: &'static str,
+    pub default_iface: &'static str,
+    /// The IPv4 router.
+    pub router: &'static str,
+    /// Asking for the IPv6 default route fails.
+    pub v6_unreadable: bool,
     pub rp_filter: BTreeMap<String, String>,
-    rules: Vec<String>,
-    table: Option<String>,
+    pub rules: Vec<String>,
+    /// The interface the default route in our table uses, for each family.
+    pub table: Option<String>,
+    pub table_v6: Option<String>,
+    /// The router the IPv4 one uses.
+    pub table_router: &'static str,
     /// The client that installed the rules and the table.
     routes_of: Option<&'static str>,
     /// The script last loaded, which names the client here.
     pub firewall: Option<String>,
     /// Its client was told that loading it failed, and doesn't count on it.
     unconfirmed: bool,
+    /// The kernel shows one rule more than there is.
+    pub miscounts: bool,
+    /// A route is gone again as soon as it has been added.
+    pub loses_route: bool,
+    /// Interfaces without an address: no route can use them.
+    lost: Vec<&'static str>,
     /// A cleanup removed what another client had installed.
     pub wronged: Option<String>,
 }
@@ -49,18 +67,30 @@ impl World {
         let rp_filter = [(WIFI, "1"), (CABLE, "0")];
         Self {
             default_iface: WIFI,
+            router: "192.168.1.1",
+            v6_unreadable: false,
             rp_filter: rp_filter.map(|(i, v)| (i.into(), v.into())).into(),
             rules: vec![],
             table: None,
+            table_v6: None,
+            table_router: "",
             routes_of: None,
             firewall: None,
             unconfirmed: false,
+            miscounts: false,
+            loses_route: false,
+            lost: vec![],
             wronged: None,
         }
     }
 
     pub fn routes_up(&self) -> bool {
-        !self.rules.is_empty() || self.table.is_some()
+        !self.rules.is_empty() || self.table.is_some() || self.table_v6.is_some()
+    }
+
+    /// The network by cable has no IPv6.
+    pub fn default_iface_v6(&self) -> Option<&'static str> {
+        (self.default_iface == WIFI).then_some(WIFI)
     }
 }
 
@@ -130,6 +160,7 @@ impl System for Sys {
             self.check_owner(w.routes_of.take(), w);
             w.rules.clear();
             w.table = None;
+            w.table_v6 = None;
         })
         .await
     }
@@ -138,12 +169,12 @@ impl System for Sys {
     }
     async fn capture_default_gateway(&self) -> Result<CapturedNet> {
         self.step("gateway", |w| CapturedNet {
-            v4: Hop {
-                gateway: Some("192.168.1.1".into()),
-                iface: w.default_iface.into(),
-                onlink: false,
+            v4: hop(w.router, w.default_iface),
+            v6: if w.v6_unreadable {
+                Err(NoHop::Unreadable("ip hangs".into()))
+            } else {
+                Ok(w.default_iface_v6().map(|iface| hop("fe80::1", iface)))
             },
-            v6: Ok(None),
         })
         .await
     }
@@ -179,10 +210,15 @@ impl System for Sys {
     async fn populate_table(&self, net: &mut CapturedNet) -> Result<()> {
         self.step("route", |w| {
             // As does `ip route add`.
-            if w.table.is_some() {
+            if w.table.is_some() || w.table_v6.is_some() {
                 bail!("File exists");
             }
-            w.table = Some(net.v4.iface.clone());
+            if w.lost.contains(&net.v4.iface.as_str()) {
+                bail!("Network is unreachable");
+            }
+            w.table = (!w.loses_route).then(|| net.v4.iface.clone());
+            w.table_router = w.router;
+            w.table_v6 = net.v6.clone().ok().flatten().map(|hop| hop.iface);
             w.routes_of = self.client;
             Ok(())
         })
@@ -190,6 +226,25 @@ impl System for Sys {
     }
     async fn flush_conntrack_scoped(&self, _cidrs: &[String]) {
         let _ = self.step("flush", |_| ()).await;
+    }
+    async fn routing(&self) -> Result<Routing> {
+        self.step("read back", |w| {
+            let v6 = w.rules.iter().filter(|c| c.contains("::")).count();
+            Routing {
+                v4: w.table.as_ref().map(|iface| hop(w.table_router, iface)),
+                v6: w.table_v6.as_ref().map(|iface| hop("fe80::1", iface)),
+                rules: [w.rules.len() - v6 + usize::from(w.miscounts), v6],
+            }
+        })
+        .await
+    }
+}
+
+fn hop(gateway: &str, iface: &str) -> Hop {
+    Hop {
+        gateway: Some(gateway.into()),
+        iface: iface.into(),
+        onlink: false,
     }
 }
 
@@ -266,8 +321,19 @@ pub enum Call {
     ShutDown,
     /// The same, but this step fails. The first one is nft, which is run again.
     ShutDownFailsAt(usize),
-    /// The default route moves to the cable.
+    /// The default route moves to the cable. Wi-Fi stays connected.
     NetworkChange,
+    /// Another router on the same network.
+    NewRouter,
+    /// The default route moves, too, but Wi-Fi loses its address, and with it the IPv4 route in our table.
+    /// The kernel leaves the IPv6 one, which leads nowhere now.
+    WifiLost,
+    /// Wi-Fi was away for a moment, which costs the IPv4 route in our table.
+    WifiBlinks,
+    /// `RefreshBypassRoutes` from this client.
+    Refresh(&'static str),
+    /// The same, but this step fails.
+    RefreshFails(&'static str, usize),
 }
 use Call::*;
 
@@ -278,6 +344,7 @@ impl Call {
             Load(c) | LoadFails(c) | LoadCutShort(c) | LoadCleanupFails(c) | LoadUnwatched(c) => {
                 Some(c)
             }
+            Refresh(c) | RefreshFails(c, _) => Some(c),
             Apply(c) | ApplyFails(c, _) | ApplyUndoFails(c) | ApplyCleanupFails(c, _) => Some(c),
             _ => None,
         }
@@ -327,7 +394,9 @@ impl Run {
             tasks: vec![],
             before: setup.before.len(),
         };
-        run.installed.routes.set_cidrs(vec!["10.9.0.0/16".into()]);
+        run.installed
+            .routes
+            .set_cidrs(LIST.map(Into::into).to_vec());
         for call in &setup.before {
             let mut task = run.start(*call, 0, true);
             task.run_until_blocked();
@@ -364,7 +433,7 @@ impl Run {
             ApplyUndoFails(_) => 5..8,
             // The helper tries it twice.
             LoadFails(_) => 0..2,
-            ShutDownFailsAt(step) | RemoveFails(step) => step..step + 1,
+            ShutDownFailsAt(step) | RemoveFails(step) | RefreshFails(_, step) => step..step + 1,
             _ => 0..0,
         };
         let cleanup_fails = match call {
@@ -397,6 +466,10 @@ impl Run {
                     let _ = installed.routes.apply(&sys, client).await;
                     client
                 }
+                Refresh(client) | RefreshFails(client, _) => {
+                    let _ = installed.routes.refresh(&sys, client).await;
+                    client
+                }
                 Unload => return installed.firewall.remove(&sys).await.unwrap(),
                 Remove => return installed.routes.remove(&sys).await.unwrap(),
                 RemoveFails(_) => return drop(installed.routes.remove(&sys).await),
@@ -411,6 +484,25 @@ impl Run {
                 NetworkChange => {
                     sys.log.borrow_mut().push("network changes".into());
                     sys.world.borrow_mut().default_iface = CABLE;
+                    return;
+                }
+                NewRouter => {
+                    sys.log.borrow_mut().push("new router".into());
+                    sys.world.borrow_mut().router = "192.168.1.2";
+                    return;
+                }
+                WifiLost => {
+                    sys.log.borrow_mut().push("wifi is lost".into());
+                    let mut world = sys.world.borrow_mut();
+                    world.default_iface = CABLE;
+                    world.lost.push(WIFI);
+                    world.table.take_if(|iface| iface == WIFI);
+                    return;
+                }
+                WifiBlinks => {
+                    sys.log.borrow_mut().push("wifi blinks".into());
+                    let mut world = sys.world.borrow_mut();
+                    world.table.take_if(|iface| iface == WIFI);
                     return;
                 }
             };

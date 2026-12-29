@@ -46,6 +46,9 @@ async fn system_bus() -> Option<&'static zbus::Connection> {
     }
 }
 
+/// What the helper did, the networks bypassed, and `(network, reason)` for the others.
+type RefreshReply = (String, Vec<String>, Vec<(String, String)>);
+
 #[zbus::proxy(
     interface = "net.openvpn.v3.killswitch",
     default_service = "net.openvpn.v3.killswitch",
@@ -80,6 +83,10 @@ pub trait KillSwitch {
     // contract, so the clippy lint is silenced intentionally here.
     #[allow(clippy::type_complexity)]
     fn ApplyBypassRoutes(&self) -> zbus::Result<(Vec<String>, Vec<(String, String)>)>;
+
+    /// Returns what it did and, if that was `renewed`, the same as
+    /// `ApplyBypassRoutes`. Helpers before 0.5.1 lack it.
+    fn RefreshBypassRoutes(&self) -> zbus::Result<RefreshReply>;
 
     fn RemoveBypassRoutes(&self) -> zbus::Result<()>;
 
@@ -394,6 +401,71 @@ pub async fn apply_bypass_routes() -> Option<BypassApplyOutcome> {
     }
 }
 
+/// What came of [`refresh_bypass_routes`].
+#[derive(Debug, Clone)]
+pub enum BypassRefresh {
+    /// Nothing was done: the routes are right, or it can't be told right now.
+    Nothing,
+    /// The routes were made again.
+    Renewed(BypassApplyOutcome),
+    /// They had to be made again, but that failed: there may be none now.
+    Failed,
+    /// The helper knows of no routes: it has started since they were applied.
+    Forgotten,
+}
+
+/// Whether the last `RefreshBypassRoutes` failed, which has been logged then.
+static REFRESH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the helper to renew the bypass routes if the network has changed or if they
+/// are gone. Harmless at any time.
+pub async fn refresh_bypass_routes() -> BypassRefresh {
+    let Some(conn) = system_bus().await else {
+        return BypassRefresh::Nothing;
+    };
+    if helper_missing(conn).await {
+        return BypassRefresh::Nothing;
+    }
+    let reply = match build_proxy(conn).await {
+        Ok(proxy) => proxy.RefreshBypassRoutes().await,
+        Err(e) => Err(e),
+    };
+    // Asked with every poll: say it once, until it works again.
+    let first = reply.is_err() && !REFRESH_FAILED.load(Ordering::Relaxed);
+    REFRESH_FAILED.store(reply.is_err(), Ordering::Relaxed);
+    if let Err(e) = &reply
+        && first
+    {
+        warn!("kill-switch: RefreshBypassRoutes failed: {}", e);
+    }
+    refresh_outcome(reply)
+}
+
+/// Pure (I6).
+fn refresh_outcome(reply: zbus::Result<RefreshReply>) -> BypassRefresh {
+    match reply {
+        Ok((what, applied, failed)) if what == "renewed" => {
+            BypassRefresh::Renewed(BypassApplyOutcome { applied, failed })
+        }
+        Ok((what, _, _)) if what == "none" => BypassRefresh::Forgotten,
+        // `unchanged`, `unknown`, or a word this app doesn't know.
+        Ok(_) => BypassRefresh::Nothing,
+        // The helper's own error for a renewal that failed. Any other, e.g. from a
+        // helper that is too old or gone, says nothing about the routes.
+        Err(e) if is_helper_failure(&e) => BypassRefresh::Failed,
+        Err(_) => BypassRefresh::Nothing,
+    }
+}
+
+/// True for the error the helper itself returns if it couldn't do what was asked.
+fn is_helper_failure(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => *name == "org.freedesktop.DBus.Error.Failed",
+        zbus::Error::FDO(e) => matches!(**e, fdo::Error::Failed(_)),
+        _ => false,
+    }
+}
+
 /// Drift between the desired bypass CIDR list and the live nft sets, as
 /// reported by `VerifyBypassSet`. `v4_missing`/`v6_missing` = desired-but-
 /// not-live (the leak); `extra` = live-but-not-desired (tamper-add). Empty
@@ -539,6 +611,64 @@ mod tests {
         assert!(!is_unknown_method(&zbus::Error::Failure(
             "UnknownMethod".into()
         )));
+    }
+
+    /// Stands in for the helper.
+    struct FakeHelper(fdo::Result<RefreshReply>);
+
+    #[zbus::interface(name = "net.openvpn.v3.killswitch")]
+    impl FakeHelper {
+        #[zbus(name = "RefreshBypassRoutes")]
+        fn refresh(&self) -> fdo::Result<RefreshReply> {
+            self.0.clone()
+        }
+    }
+
+    struct OldHelper;
+
+    #[zbus::interface(name = "net.openvpn.v3.killswitch")]
+    impl OldHelper {
+        #[zbus(name = "RemoveBypassRoutes")]
+        fn remove(&self) {}
+    }
+
+    fn refreshed_by(helper: impl zbus::object_server::Interface) -> BypassRefresh {
+        crate::dbus::stand_in::with_service(
+            |bus| bus.serve_at(OBJECT_PATH, helper),
+            |conn| async move {
+                let proxy = build_proxy(&conn).await.unwrap();
+                refresh_outcome(proxy.RefreshBypassRoutes().await)
+            },
+        )
+    }
+
+    #[test]
+    fn only_a_failed_renewal_means_that_the_routes_are_gone() {
+        let answer = |what: &str| FakeHelper(Ok((what.into(), vec![], vec![])));
+        for nothing in ["unchanged", "unknown", "something new"] {
+            assert!(matches!(
+                refreshed_by(answer(nothing)),
+                BypassRefresh::Nothing
+            ));
+        }
+        let none = refreshed_by(answer("none"));
+        assert!(matches!(none, BypassRefresh::Forgotten));
+        let failed = FakeHelper(Err(fdo::Error::Failed("gateway capture".into())));
+        assert!(matches!(refreshed_by(failed), BypassRefresh::Failed));
+        assert!(matches!(refreshed_by(OldHelper), BypassRefresh::Nothing));
+        let denied = FakeHelper(Err(fdo::Error::AccessDenied("no".into())));
+        assert!(matches!(refreshed_by(denied), BypassRefresh::Nothing));
+    }
+
+    #[test]
+    fn a_renewal_says_what_is_bypassed_and_what_is_not() {
+        let failed = vec![("2001:db8::/32".to_string(), "no IPv6".to_string())];
+        let reply = ("renewed".into(), vec!["10.0.0.0/8".into()], failed.clone());
+        let BypassRefresh::Renewed(outcome) = refreshed_by(FakeHelper(Ok(reply))) else {
+            panic!("not renewed");
+        };
+        assert_eq!(outcome.applied, ["10.0.0.0/8"]);
+        assert_eq!(outcome.failed, failed);
     }
 
     #[test]

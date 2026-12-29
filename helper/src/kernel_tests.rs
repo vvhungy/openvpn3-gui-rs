@@ -7,9 +7,10 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpStream, UdpSocket};
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use crate::bypass::{self, Hop};
+use crate::bypass::{self, Routing};
 use crate::nft;
 use crate::system::{Kernel, System};
+use crate::uplink::{self, Hop};
 
 /// Stop rather than change the real network.
 fn private_network() {
@@ -71,7 +72,7 @@ async fn bypassed_networks_leave_by_the_interface_of_their_family() {
     goes_through("10.9.0.1", "tun0");
     goes_through("2001:db8:9::1", "tun0");
 
-    let mut net = bypass::capture_default_gateway().await.unwrap();
+    let mut net = uplink::capture().await.unwrap();
     let (applied, failed) =
         bypass::install_rules(&cidrs(&["10.9.0.0/16", "2001:db8:9::/48"])).await;
     assert_eq!((applied.len(), failed), (2, vec![]));
@@ -120,7 +121,7 @@ async fn a_vpn_is_not_taken_for_the_uplink() {
         ip route add default via 192.168.1.1 dev wifi0 metric 600
         ip -6 route add default dev tun0 metric 50
     ");
-    let net = bypass::capture_default_gateway().await.unwrap();
+    let net = uplink::capture().await.unwrap();
     assert_eq!(net.v4.iface, "wifi0");
     assert_eq!(net.v6, Ok(None));
 }
@@ -136,7 +137,7 @@ async fn a_gateway_outside_the_network_of_its_interface_works() {
         ip -6 route del default
         ip -6 route add default via 2001:db8:ffff::1 dev link6 onlink
     ");
-    let mut net = bypass::capture_default_gateway().await.unwrap();
+    let mut net = uplink::capture().await.unwrap();
     bypass::populate_table(&mut net).await.unwrap();
     assert!(matches!(net.v6, Ok(Some(_))), "{:?}", net.v6);
     bypass::install_rules(&cidrs(&["10.9.0.0/16", "2001:db8:9::/48"])).await;
@@ -148,7 +149,7 @@ async fn a_gateway_outside_the_network_of_its_interface_works() {
 #[ignore = "needs a private network: tests/helper_kernel_test.sh"]
 async fn an_ipv6_route_that_is_refused_leaves_ipv4_alone() {
     two_uplinks_and_a_vpn();
-    let mut net = bypass::capture_default_gateway().await.unwrap();
+    let mut net = uplink::capture().await.unwrap();
     // Or the gateway below could be reached.
     sh("ip -6 route del default");
     net.v6 = Ok(Some(Hop {
@@ -170,7 +171,7 @@ async fn an_ipv6_route_that_is_refused_leaves_ipv4_alone() {
 async fn without_ipv6_only_the_ipv4_networks_are_bypassed() {
     two_uplinks_and_a_vpn();
     sh("ip -6 route del default");
-    let mut net = bypass::capture_default_gateway().await.unwrap();
+    let mut net = uplink::capture().await.unwrap();
     bypass::populate_table(&mut net).await.unwrap();
     let list = cidrs(&["10.9.0.0/16", "2001:db8:9::/48"]);
     let (usable, failed) = bypass::without_route(&list, &net);
@@ -180,6 +181,67 @@ async fn without_ipv6_only_the_ipv4_networks_are_bypassed() {
     goes_through("10.9.0.1", "wifi0");
     // Why it is a failure: it goes through the VPN all the same.
     goes_through("2001:db8:9::1", "tun0");
+}
+
+/// What is read back is what was asked for, or every refresh would renew the routes.
+#[tokio::test]
+#[ignore = "needs a private network: tests/helper_kernel_test.sh"]
+async fn routes_read_back_as_they_were_made() {
+    two_uplinks_and_a_vpn();
+    // IPv6 without a gateway, as set up; then both with one; then not on the link.
+    for change in [
+        "true",
+        "ip -6 route del default; ip -6 route add default via fe80::1 dev link6 metric 600",
+        "ip route replace default via 203.0.113.1 dev wifi0 onlink
+         ip -6 route del default; ip -6 route add default via 2001:db8:ffff::1 dev link6 onlink",
+        "ip -6 route del default",
+    ] {
+        sh(change);
+        let mut net = uplink::capture().await.unwrap();
+        bypass::populate_table(&mut net).await.unwrap();
+        let list = cidrs(&["10.9.0.0/16", "10.7.0.1/32", "2001:db8:9::/48"]);
+        let (usable, _) = bypass::without_route(&list, &net);
+        let (applied, failed) = bypass::install_rules(&usable).await;
+        assert_eq!(failed, vec![]);
+        let expected = Routing::expected(&applied, &net);
+        assert_eq!(bypass::routing().await.unwrap(), expected, "{change}");
+        assert_eq!(expected.rules[0], 2);
+
+        bypass::teardown_routing().await.unwrap();
+        let none = Routing {
+            v4: None,
+            v6: None,
+            rules: [0, 0],
+        };
+        assert_eq!(bypass::routing().await.unwrap(), none, "{change}");
+    }
+}
+
+/// Another Wi-Fi, or the same after a while: the kernel takes our route away with the
+/// address, and says nothing.
+#[tokio::test]
+#[ignore = "needs a private network: tests/helper_kernel_test.sh"]
+async fn a_lost_address_takes_the_route_along_and_that_is_seen() {
+    two_uplinks_and_a_vpn();
+    let mut net = uplink::capture().await.unwrap();
+    bypass::populate_table(&mut net).await.unwrap();
+    let (applied, _) = bypass::install_rules(&cidrs(&["10.9.0.0/16"])).await;
+    let expected = Routing::expected(&applied, &net);
+    goes_through("10.9.0.1", "wifi0");
+
+    // Between two networks.
+    sh("ip addr flush dev wifi0");
+    assert!(uplink::capture().await.is_err());
+    goes_through("10.9.0.1", "tun0");
+    // Back as it was, except for our route.
+    sh("
+        ip addr add 192.168.1.5/24 dev wifi0
+        ip route add default via 192.168.1.1 dev wifi0
+    ");
+    assert_eq!(uplink::capture().await.unwrap(), net);
+    let left = bypass::routing().await.unwrap();
+    assert_ne!(left, expected);
+    assert_eq!((left.v4, left.rules), (None, [1, 0]));
 }
 
 /// `ip` is asked for numbers, as another file may give table 100 another name.
@@ -196,7 +258,7 @@ fn ip_prints_the_number_of_a_table() {
 #[ignore = "needs a private network: tests/helper_kernel_test.sh"]
 async fn default_routes_are_read_as_the_kernel_has_them() {
     two_uplinks_and_a_vpn();
-    let net = bypass::capture_default_gateway().await.unwrap();
+    let net = uplink::capture().await.unwrap();
     let hop = |gateway: Option<&str>, iface: &str| Hop {
         gateway: gateway.map(Into::into),
         iface: iface.into(),
@@ -206,7 +268,7 @@ async fn default_routes_are_read_as_the_kernel_has_them() {
     assert_eq!(net.v6, Ok(Some(hop(None, "link6"))));
 
     sh("ip -6 route del default; ip -6 route add unreachable default");
-    let net = bypass::capture_default_gateway().await.unwrap();
+    let net = uplink::capture().await.unwrap();
     assert_eq!(net.v6, Ok(None));
 
     // Several gateways: not supported, and no reason to give up on IPv4.
@@ -215,7 +277,7 @@ async fn default_routes_are_read_as_the_kernel_has_them() {
         ip -6 route add default nexthop via 2001:db8:1::1 dev link6 \
             nexthop via 2001:db8:1::2 dev link6
     ");
-    let net = bypass::capture_default_gateway().await.unwrap();
+    let net = uplink::capture().await.unwrap();
     assert_eq!(net.v4, hop(Some("192.168.1.1"), "wifi0"));
     assert!(net.v6.is_err(), "{:?}", net.v6);
 }
