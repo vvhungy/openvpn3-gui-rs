@@ -125,6 +125,7 @@ mod tests {
                 minor: StatusMinor::ConnConnected,
             },
             connected_at: None,
+            up_since: None,
             bytes_in: 1000,
             bytes_out: 500,
             last_bytes_in: 1000,

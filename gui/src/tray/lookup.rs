@@ -268,6 +268,7 @@ mod tests {
             config_name: name.to_string(),
             status: SessionStatus::new(0, 0, String::new()),
             connected_at: None,
+            up_since: None,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,

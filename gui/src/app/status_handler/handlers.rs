@@ -58,6 +58,7 @@ pub(super) fn build_unseen_session(path: &str, status: SessionStatus) -> Session
         config_name: crate::tray::FALLBACK_NAME.to_string(),
         status,
         connected_at,
+        up_since: connected_at,
         bytes_in: 0,
         bytes_out: 0,
         last_bytes_in: 0,

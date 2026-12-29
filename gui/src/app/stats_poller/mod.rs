@@ -64,7 +64,7 @@ pub(super) fn setup_stats_poller(dbus: &zbus::Connection, tray: &ksni::blocking:
             // over; but if there is no end to it, at least every other poll does.
             skipped = !skipped && super::network_watch::is_settling();
             if !skipped {
-                super::bypass_apply::refresh_bypass(&tray_for_timer).await;
+                super::network_watch::check(&dbus_for_stats, &tray_for_timer).await;
             }
             check_bypass_drift(&tray_for_timer, &settings).await;
         }

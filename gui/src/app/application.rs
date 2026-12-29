@@ -176,7 +176,7 @@ impl Application {
 
             // Periodic stats poller — doubles as the tooltip-refresh tick.
             super::stats_poller::setup_stats_poller(&dbus_conn, &tray_handle_clone);
-            super::network_watch::setup(&tray_handle_clone);
+            super::network_watch::setup(&dbus_conn, &tray_handle_clone);
 
             // Initialize D-Bus and populate tray, with retry until the service is up
             let dbus = dbus_conn.clone();

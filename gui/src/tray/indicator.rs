@@ -85,6 +85,9 @@ pub struct SessionInfo {
     pub config_name: String,
     pub status: SessionStatus,
     pub connected_at: Option<std::time::Instant>,
+    /// When it last became connected: unlike `connected_at`, also after a pause, a
+    /// restart or a reconnect.
+    pub up_since: Option<std::time::Instant>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     /// Previous poll cycle byte counts — used for stall detection
@@ -324,6 +327,7 @@ mod tests {
             config_name: name.into(),
             status: SessionStatus { major, minor },
             connected_at: None,
+            up_since: None,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,

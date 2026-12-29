@@ -161,6 +161,7 @@ fn persist_preferences(
     });
     settings.set_auto_reconnect(gw.auto_reconnect_check.is_active());
     settings.set_auto_reconnect_delay_seconds(gw.auto_reconnect_spin.value() as u32);
+    settings.set_restart_on_network_change(gw.restart_on_change_check.is_active());
     if let Some(id) = gw.log_level_combo.active_id() {
         settings.set_log_level(&id);
     }

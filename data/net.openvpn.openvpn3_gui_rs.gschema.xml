@@ -114,6 +114,18 @@
       </description>
     </key>
 
+    <key name="restart-on-network-change" type="b">
+      <default>false</default>
+      <summary>Restart the VPN when the network changes</summary>
+      <description>
+        When the network a VPN was connected over is lost, the VPN is restarted
+        as soon as there is a network again, be it another one or the same. It
+        would otherwise keep trying to reach its server by the old way until it
+        times out. The sign-in is reused; a server that wants a new one-time code
+        asks again.
+      </description>
+    </key>
+
     <key name="enable-kill-switch" type="b">
       <default>false</default>
       <summary>Enable kill-switch firewall enforcement</summary>

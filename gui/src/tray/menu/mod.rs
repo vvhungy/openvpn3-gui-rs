@@ -243,6 +243,7 @@ mod tests {
                 minor,
             },
             connected_at: None,
+            up_since: None,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,

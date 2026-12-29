@@ -190,6 +190,7 @@ mod tests {
             config_name: "VPN".into(),
             status: SessionStatus::new(2, minor, String::new()),
             connected_at: None,
+            up_since: None,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,

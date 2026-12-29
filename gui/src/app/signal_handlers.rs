@@ -66,6 +66,7 @@ async fn handle_session_created(
                 config_name,
                 status,
                 connected_at,
+                up_since: connected_at,
                 bytes_in: 0,
                 bytes_out: 0,
                 last_bytes_in: 0,
@@ -367,6 +368,7 @@ async fn run_teardown(
 /// persistent, so decide from the sessions that are up now: a tunnel connected
 /// since then keeps its protection.
 pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
+    info!("The user goes on without the lost VPN");
     // Answered. Prompts still up are closed once the block is really lifted.
     if let Ok(mut last) = LAST_LOST.lock() {
         *last = None;
@@ -601,6 +603,7 @@ mod tests {
             config_name: "Work".to_string(),
             status: crate::dbus::types::SessionStatus::new(major, minor, String::new()),
             connected_at: None,
+            up_since: None,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,
