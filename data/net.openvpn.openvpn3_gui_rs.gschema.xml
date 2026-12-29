@@ -131,9 +131,10 @@
       <default>true</default>
       <summary>Allow LAN access while kill-switch is active</summary>
       <description>
-        When the kill-switch is engaged, also permit traffic to RFC1918
-        private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) so
-        local devices like printers and NAS keep working. Disable for
+        When the kill-switch is engaged, also permit traffic to private
+        addresses (IPv4: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16; IPv6:
+        fe80::/10, fc00::/7) so local devices like printers and NAS keep
+        working. Disable for
         strictest isolation.
       </description>
     </key>

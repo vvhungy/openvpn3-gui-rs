@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use futures::future::{Either, select};
 use tracing::{info, warn};
 
-use crate::bypass::CapturedNet;
+use crate::bypass::{self, CapturedNet};
 use crate::system::{Applied, System};
 
 /// The value of `rp_filter` that lets replies in on another interface than the
@@ -86,8 +86,9 @@ impl Routes {
             .capture_default_gateway()
             .await
             .context("gateway capture")?;
+        // Only IPv4 has this setting.
         let current = sys
-            .read_rp_filter(&net.iface)
+            .read_rp_filter(&net.v4.iface)
             .await
             .context("rp_filter read")?;
 
@@ -96,20 +97,20 @@ impl Routes {
         let first_touch = {
             let mut record = self.record();
             record.client = Some(client.to_string());
-            let first = !record.rp_filter_original.contains_key(&net.iface);
+            let first = !record.rp_filter_original.contains_key(&net.v4.iface);
             if first {
                 record
                     .rp_filter_original
-                    .insert(net.iface.clone(), current.clone());
+                    .insert(net.v4.iface.clone(), current.clone());
             }
             first
         };
-        let applied = match install(sys, &net, &current, &cidrs).await {
+        let applied = match install(sys, net.clone(), &current, &cidrs).await {
             Ok(applied) => applied,
             Err(e) => {
                 let undone = sys.teardown_routing().await;
                 if first_touch {
-                    let _ = self.restore_rp_filter(sys, &net.iface, &current).await;
+                    let _ = self.restore_rp_filter(sys, &net.v4.iface, &current).await;
                 }
                 match undone {
                     // Unless there is still an interface to restore: this one, or
@@ -127,7 +128,7 @@ impl Routes {
         info!(
             applied = applied.0.len(),
             failed = applied.1.len(),
-            iface = %net.iface,
+            iface = %net.v4.iface,
             "bypass routes applied"
         );
         Ok(applied)
@@ -218,19 +219,30 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
 /// The steps of an apply that have to be undone if a later one fails.
 async fn install(
     sys: &impl System,
-    net: &CapturedNet,
+    mut net: CapturedNet,
     rp_filter: &str,
     cidrs: &[String],
 ) -> Result<Applied> {
     // Strict mode drops the replies to bypassed traffic.
     if rp_filter != LOOSE {
-        sys.write_rp_filter(&net.iface, LOOSE)
+        sys.write_rp_filter(&net.v4.iface, LOOSE)
             .await
             .context("rp_filter set")?;
-        info!(iface = %net.iface, original = %rp_filter, "rp_filter switched to loose (2)");
+        info!(iface = %net.v4.iface, original = %rp_filter, "rp_filter switched to loose (2)");
     }
-    let applied = sys.install_rules(cidrs).await;
-    sys.populate_table(net).await.context("populate table")?;
+    // The routes first: a rule must not lead to an empty table.
+    sys.populate_table(&mut net)
+        .await
+        .context("populate table")?;
+    let (cidrs, without_route) = bypass::without_route(cidrs, &net);
+    if let Some((_, reason)) = without_route.first() {
+        warn!(
+            count = without_route.len(),
+            reason, "IPv6 networks can't be bypassed"
+        );
+    }
+    let mut applied = sys.install_rules(&cidrs).await;
+    applied.1.extend(without_route);
     // Only for CIDRs that got a rule. Failures are logged there.
     sys.flush_conntrack_scoped(&applied.0).await;
     Ok(applied)

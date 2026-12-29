@@ -31,7 +31,7 @@ pub trait System {
     async fn read_rp_filter(&self, iface: &str) -> Result<String>;
     async fn write_rp_filter(&self, iface: &str, value: &str) -> Result<()>;
     async fn install_rules(&self, cidrs: &[String]) -> Applied;
-    async fn populate_table(&self, net: &CapturedNet) -> Result<()>;
+    async fn populate_table(&self, net: &mut CapturedNet) -> Result<()>;
     async fn flush_conntrack_scoped(&self, cidrs: &[String]);
 }
 
@@ -70,7 +70,7 @@ impl System for Kernel {
     async fn install_rules(&self, cidrs: &[String]) -> Applied {
         bypass::install_rules(cidrs).await
     }
-    async fn populate_table(&self, net: &CapturedNet) -> Result<()> {
+    async fn populate_table(&self, net: &mut CapturedNet) -> Result<()> {
         bypass::populate_table(net).await
     }
     async fn flush_conntrack_scoped(&self, cidrs: &[String]) {

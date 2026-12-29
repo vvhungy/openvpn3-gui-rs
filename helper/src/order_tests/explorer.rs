@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use anyhow::{Result, bail};
 
-use crate::bypass::CapturedNet;
+use crate::bypass::{CapturedNet, Hop};
 use crate::installed::Installed;
 use crate::nft;
 use crate::system::{Applied, System};
@@ -138,9 +138,12 @@ impl System for Sys {
     }
     async fn capture_default_gateway(&self) -> Result<CapturedNet> {
         self.step("gateway", |w| CapturedNet {
-            gateway_v4: Some("192.168.1.1".into()),
-            gateway_v6: None,
-            iface: w.default_iface.into(),
+            v4: Hop {
+                gateway: Some("192.168.1.1".into()),
+                iface: w.default_iface.into(),
+                onlink: false,
+            },
+            v6: Ok(None),
         })
         .await
     }
@@ -173,13 +176,13 @@ impl System for Sys {
             (vec![], failed.collect())
         })
     }
-    async fn populate_table(&self, net: &CapturedNet) -> Result<()> {
+    async fn populate_table(&self, net: &mut CapturedNet) -> Result<()> {
         self.step("route", |w| {
             // As does `ip route add`.
             if w.table.is_some() {
                 bail!("File exists");
             }
-            w.table = Some(net.iface.clone());
+            w.table = Some(net.v4.iface.clone());
             w.routes_of = self.client;
             Ok(())
         })
@@ -358,7 +361,7 @@ impl Run {
         };
         let fails = match call {
             ApplyFails(_, step) => step..step + 1,
-            ApplyUndoFails(_) => 6..9,
+            ApplyUndoFails(_) => 5..8,
             // The helper tries it twice.
             LoadFails(_) => 0..2,
             ShutDownFailsAt(step) | RemoveFails(step) => step..step + 1,

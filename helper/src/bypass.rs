@@ -32,14 +32,23 @@ pub const RT_TABLES_FILE: &str = "/etc/iproute2/rt_tables.d/openvpn3-bypass.conf
 const IP_BIN: &str = "/usr/sbin/ip";
 const CONNTRACK_BIN: &str = "/usr/sbin/conntrack";
 
-/// Captured pre-VPN network attachment. v6 fields are optional — many
-/// networks are v4-only, in which case `gateway_v6` is `None` and the v6
-/// default route in table 100 is skipped.
+/// Where a default route leads. Links such as PPP have no gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hop {
+    pub gateway: Option<String>,
+    pub iface: String,
+    /// The gateway is on this link although its address doesn't look like it.
+    pub onlink: bool,
+}
+
+/// The network attachment without the VPN. IPv4 and IPv6 can use different
+/// interfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedNet {
-    pub gateway_v4: Option<String>,
-    pub gateway_v6: Option<String>,
-    pub iface: String,
+    pub v4: Hop,
+    /// `None` on a network without IPv6. That and an error, with its reason, only concern
+    /// the IPv6 networks to bypass: they are reported as failed.
+    pub v6: Result<Option<Hop>, String>,
 }
 
 /// Idempotently register `<TABLE_ID> <TABLE_NAME>` in rt_tables.d so the
@@ -63,32 +72,52 @@ pub async fn ensure_rt_tables_entry() -> Result<()> {
     Ok(())
 }
 
-/// Capture the current default gateway + outgoing interface for both
-/// families. Parses `ip -j route show default` JSON. The v4 default is
-/// required; v6 is optional (returns `None` when absent).
+/// Capture where the default routes lead, for both families. The IPv4 one is
+/// required.
 pub async fn capture_default_gateway() -> Result<CapturedNet> {
-    let (gw4, iface) = capture_default_one_family(false)
+    let vpns = vpn_interfaces().await.context("list interfaces")?;
+    let v4 = capture_default_one_family(false, &vpns)
         .await
         .context("capture v4 default route")?
-        .ok_or_else(|| anyhow::anyhow!("no IPv4 default route on this system"))?;
-
-    let v6 = capture_default_one_family(true)
+        .context("no IPv4 default route on this system")?;
+    let v6 = capture_default_one_family(true, &vpns)
         .await
-        .context("capture v6 default route")?;
-    let gateway_v6 = v6.map(|(gw, _)| gw);
-
-    Ok(CapturedNet {
-        gateway_v4: Some(gw4),
-        gateway_v6,
-        iface,
-    })
+        .map_err(|e| format!("IPv6 default route: {e:#}"));
+    Ok(CapturedNet { v4, v6 })
 }
 
-async fn capture_default_one_family(v6: bool) -> Result<Option<(String, String)>> {
+async fn vpn_interfaces() -> Result<Vec<String>> {
     let mut cmd = Command::new(IP_BIN);
-    if v6 {
-        cmd.arg("-6");
+    cmd.args(["-d", "-j", "link", "show"]);
+    let output = tool::run(cmd, "ip link show", "", TOOL_TIMEOUT).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ip link show failed: {}", stderr.trim());
     }
+    parse_vpn_interfaces(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The interfaces in `ip -d -j link show` that belong to a VPN. Pure (I6).
+fn parse_vpn_interfaces(json: &str) -> Result<Vec<String>> {
+    let is_vpn = |link: &serde_json::Value| {
+        let kind = link.pointer("/linkinfo/info_kind").and_then(|k| k.as_str());
+        // `ovpn…` is OpenVPN in the kernel, under several names.
+        kind.is_some_and(|k| k == "tun" || k == "wireguard" || k.starts_with("ovpn"))
+    };
+    let links = json_list(json)?;
+    let vpns = links.iter().filter(|link| is_vpn(link));
+    vpns.map(|link| {
+        let name = link.get("ifname").and_then(|n| n.as_str());
+        Ok(name.context("interface without a name")?.to_string())
+    })
+    .collect()
+}
+
+async fn capture_default_one_family(v6: bool, vpns: &[String]) -> Result<Option<Hop>> {
+    if v6 && !std::path::Path::new(IPV6_PRESENT).exists() {
+        return Ok(None);
+    }
+    let mut cmd = ip(v6);
     cmd.args(["-j", "route", "show", "default"]);
     let output = tool::run(cmd, "ip route show default", "", TOOL_TIMEOUT).await?;
     if !output.status.success() {
@@ -97,23 +126,32 @@ async fn capture_default_one_family(v6: bool) -> Result<Option<(String, String)>
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("ip route show default failed: {}", stderr.trim());
     }
-    let routes: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("parse ip -j route show default JSON")?;
-    let first = match routes.as_array().and_then(|a| a.first()) {
-        Some(r) => r,
-        None => return Ok(None),
+    parse_default_route(&String::from_utf8_lossy(&output.stdout), vpns)
+}
+
+/// The first default route in `ip -j route show default` that leads out of here other
+/// than through one of `vpns`: what is bypassed must not end up in a VPN. Pure (I6).
+fn parse_default_route(json: &str, vpns: &[String]) -> Result<Option<Hop>> {
+    let leads_out = |route: &serde_json::Value| {
+        let field = |name| route.get(name).and_then(|f| f.as_str());
+        // `unreachable default dev lo` and the like say that there is none.
+        field("type").is_none_or(|kind| kind == "unicast")
+            && !field("dev").is_some_and(|dev| vpns.iter().any(|vpn| vpn == dev))
     };
-    let gateway = first
-        .get("gateway")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("default route missing 'gateway' field"))?
-        .to_string();
-    let dev = first
-        .get("dev")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("default route missing 'dev' field"))?
-        .to_string();
-    Ok(Some((gateway, dev)))
+    let Some(route) = json_list(json)?.into_iter().find(leads_out) else {
+        return Ok(None);
+    };
+    // A gateway of the other family is under "via", several under "nexthops".
+    if route.get("via").is_some() || route.get("nexthops").is_some() {
+        bail!("this kind of default route is not supported: {route}");
+    }
+    let field = |name| Some(route.get(name)?.as_str()?.to_string());
+    let flags = route.get("flags").and_then(|f| f.as_array());
+    Ok(Some(Hop {
+        gateway: field("gateway"),
+        iface: field("dev").context("default route missing 'dev' field")?,
+        onlink: flags.is_some_and(|flags| flags.iter().any(|f| f == "onlink")),
+    }))
 }
 
 pub async fn read_rp_filter(iface: &str) -> Result<String> {
@@ -171,10 +209,7 @@ pub async fn install_rules(cidrs: &[String]) -> (Vec<String>, Vec<(String, Strin
 }
 
 async fn ip_rule_add(cidr: &str, v6: bool) -> Result<()> {
-    let mut cmd = Command::new(IP_BIN);
-    if v6 {
-        cmd.arg("-6");
-    }
+    let mut cmd = ip(v6);
     cmd.args([
         "rule",
         "add",
@@ -188,42 +223,48 @@ async fn ip_rule_add(cidr: &str, v6: bool) -> Result<()> {
     run_ip(cmd, &format!("ip rule add to {cidr}")).await
 }
 
-/// Populate table `<TABLE_ID>` with default routes for both families,
-/// pointing at the captured pre-VPN gateway. v6 default is added only when
-/// `net.gateway_v6` is `Some` — many networks are v4-only.
-pub async fn populate_table(net: &CapturedNet) -> Result<()> {
-    if let Some(gw) = &net.gateway_v4 {
-        let mut cmd = Command::new(IP_BIN);
-        cmd.args([
-            "route",
-            "add",
-            "default",
-            "via",
-            gw,
-            "dev",
-            &net.iface,
-            "table",
-            &TABLE_ID.to_string(),
-        ]);
-        run_ip(cmd, "ip route add default v4").await?;
-    }
-    if let Some(gw) = &net.gateway_v6 {
-        let mut cmd = Command::new(IP_BIN);
-        cmd.args([
-            "-6",
-            "route",
-            "add",
-            "default",
-            "via",
-            gw,
-            "dev",
-            &net.iface,
-            "table",
-            &TABLE_ID.to_string(),
-        ]);
-        run_ip(cmd, "ip route add default v6").await?;
+/// Populate table `<TABLE_ID>` with the default routes captured before. If only the
+/// IPv6 one can't be added, that becomes the reason in `net.v6`.
+pub async fn populate_table(net: &mut CapturedNet) -> Result<()> {
+    add_default_route(false, &net.v4).await?;
+    if let Ok(Some(hop)) = &net.v6
+        && let Err(e) = add_default_route(true, hop).await
+    {
+        net.v6 = Err(format!("{e:#}"));
     }
     Ok(())
+}
+
+async fn add_default_route(v6: bool, hop: &Hop) -> Result<()> {
+    let mut cmd = ip(v6);
+    cmd.args(["route", "add", "default"]);
+    if let Some(gateway) = &hop.gateway {
+        cmd.args(["via", gateway]);
+    }
+    cmd.args(["dev", &hop.iface, "table", &TABLE_ID.to_string()]);
+    if hop.onlink {
+        cmd.arg("onlink");
+    }
+    run_ip(cmd, &format!("ip route add default (IPv6: {v6})")).await
+}
+
+const NO_IPV6: &str = "no IPv6 default route outside the VPN";
+
+/// Split off the CIDRs that can't be bypassed on `net`, with the reason. Pure (I6).
+pub fn without_route(cidrs: &[String], net: &CapturedNet) -> (Vec<String>, Vec<(String, String)>) {
+    let reason = match &net.v6 {
+        Ok(Some(_)) => return (cidrs.to_vec(), Vec::new()),
+        Ok(None) => NO_IPV6,
+        Err(reason) => reason,
+    };
+    let (v6, rest): (Vec<_>, Vec<_>) = cidrs
+        .iter()
+        .cloned()
+        .partition(|cidr| cidr_is_v6(cidr).unwrap_or(false));
+    (
+        rest,
+        v6.into_iter().map(|c| (c, reason.to_string())).collect(),
+    )
 }
 
 /// Scoped conntrack flush per D2 failure mode #4. We call `conntrack -D -d
@@ -390,9 +431,17 @@ fn json_list(json: &str) -> Result<Vec<serde_json::Value>> {
 const IPV6_PRESENT: &str = "/proc/net/if_inet6";
 
 /// How many of our rules the kernel still has.
-async fn rules_left(v6: bool) -> Result<usize> {
+pub async fn rules_left(v6: bool) -> Result<usize> {
     let mut cmd = ip(v6);
-    cmd.args(["-j", "rule", "show", "priority", &RULE_PRIORITY.to_string()]);
+    // -N: another file may give our table a different name.
+    cmd.args([
+        "-N",
+        "-j",
+        "rule",
+        "show",
+        "priority",
+        &RULE_PRIORITY.to_string(),
+    ]);
     let output = tool::run(cmd, "ip rule show", "", TOOL_TIMEOUT).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -405,7 +454,7 @@ async fn rules_left(v6: bool) -> Result<usize> {
 /// priority. Pure (I6).
 fn count_our_rules(json: &str) -> Result<usize> {
     let rules = json_list(json)?;
-    // By name if rt_tables.d has it, as `ensure_rt_tables_entry` sees to.
+    // Older versions of `ip` may print the name in spite of -N.
     let number = TABLE_ID.to_string();
     let ours = |rule: &&serde_json::Value| {
         let table = rule.get("table").and_then(|t| t.as_str());
@@ -623,25 +672,94 @@ mod tests {
         );
     }
 
-    #[test]
-    fn captured_net_structure() {
-        let n = CapturedNet {
-            gateway_v4: Some("192.168.1.1".into()),
-            gateway_v6: Some("fe80::1".into()),
-            iface: "wlan0".into(),
-        };
-        assert_eq!(n.gateway_v4.unwrap(), "192.168.1.1");
-        assert_eq!(n.iface, "wlan0");
+    fn hop(gateway: Option<&str>, iface: &str) -> Hop {
+        Hop {
+            gateway: gateway.map(Into::into),
+            iface: iface.into(),
+            onlink: false,
+        }
     }
 
     #[test]
-    fn captured_net_v4_only_network() {
-        let n = CapturedNet {
-            gateway_v4: Some("10.0.0.1".into()),
-            gateway_v6: None,
-            iface: "eth0".into(),
+    fn default_route_with_and_without_a_gateway() {
+        let v4 = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"wifi0","flags":[]}]"#;
+        let expected = hop(Some("192.168.1.1"), "wifi0");
+        assert_eq!(parse_default_route(v4, &[]).unwrap(), Some(expected));
+        let ppp = r#"[{"dst":"default","dev":"ppp0","scope":"link","flags":[]}]"#;
+        assert_eq!(
+            parse_default_route(ppp, &[]).unwrap(),
+            Some(hop(None, "ppp0"))
+        );
+        assert_eq!(parse_default_route("[]\n", &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_route_that_leads_nowhere_is_not_the_default() {
+        let none =
+            r#"{"type":"unreachable","dst":"default","dev":"lo","metric":4294967295,"flags":[]}"#;
+        assert_eq!(
+            parse_default_route(&format!("[{none}]"), &[]).unwrap(),
+            None
+        );
+        let real = r#"{"dst":"default","gateway":"fe80::1","dev":"wlan0","flags":[]}"#;
+        let found = parse_default_route(&format!("[{none},{real}]"), &[]).unwrap();
+        assert_eq!(found, Some(hop(Some("fe80::1"), "wlan0")));
+    }
+
+    #[test]
+    fn a_vpn_is_not_the_way_around_the_vpn() {
+        // Printed by iproute2 6.19.0, shortened.
+        let links = r#"[{"ifindex":1,"ifname":"lo","link_type":"loopback"},{"ifindex":2,"ifname":"tun0","link_type":"none","linkinfo":{"info_kind":"tun","info_data":{"type":"tun","pi":false}}},{"ifindex":3,"ifname":"wg0","link_type":"none","linkinfo":{"info_kind":"wireguard"}},{"ifindex":4,"ifname":"eth9","link_type":"ether","linkinfo":{"info_kind":"dummy"}}]"#;
+        let vpns = parse_vpn_interfaces(links).unwrap();
+        assert_eq!(vpns, ["tun0", "wg0"]);
+        let vpn =
+            r#"{"dst":"default","dev":"tun0","scope":"link","metric":50,"flags":["linkdown"]}"#;
+        let real =
+            r#"{"dst":"default","gateway":"192.168.1.1","dev":"eth9","metric":600,"flags":[]}"#;
+        let found = parse_default_route(&format!("[{vpn},{real}]"), &vpns).unwrap();
+        assert_eq!(found, Some(hop(Some("192.168.1.1"), "eth9")));
+        assert_eq!(
+            parse_default_route(&format!("[{vpn}]"), &vpns).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_gateway_that_is_not_understood_is_not_taken_for_none() {
+        let via = r#"[{"dst":"default","via":{"family":"inet6","host":"fe80::1"},"dev":"wlan0"}]"#;
+        assert!(parse_default_route(via, &[]).is_err());
+        let several = r#"[{"dst":"default","nexthops":[{"gateway":"fe80::1","dev":"a"},{"gateway":"fe80::2","dev":"b"}]}]"#;
+        assert!(parse_default_route(several, &[]).is_err());
+        assert!(parse_default_route(r#"[{"dst":"default"}]"#, &[]).is_err());
+        assert!(parse_default_route("no JSON", &[]).is_err());
+    }
+
+    #[test]
+    fn an_ipv6_problem_only_concerns_ipv6_networks() {
+        let cidrs = ["10.0.0.0/8", "2001:db8::/32", "192.168.7.0/24"].map(String::from);
+        let mut net = CapturedNet {
+            v4: hop(Some("192.168.1.1"), "wlan0"),
+            v6: Err("no idea".into()),
         };
-        assert!(n.gateway_v6.is_none());
+        let (usable, failed) = without_route(&cidrs, &net);
+        assert_eq!(usable, ["10.0.0.0/8", "192.168.7.0/24"]);
+        assert_eq!(failed, [("2001:db8::/32".into(), "no idea".into())]);
+        net.v6 = Ok(Some(hop(None, "ppp0")));
+        assert_eq!(without_route(&cidrs, &net), (cidrs.to_vec(), vec![]));
+    }
+
+    #[test]
+    fn ipv6_networks_are_not_bypassed_on_a_network_without_ipv6() {
+        let cidrs = ["10.0.0.0/8", "2001:db8::/32"].map(String::from);
+        let net = CapturedNet {
+            v4: hop(Some("192.168.1.1"), "wlan0"),
+            v6: Ok(None),
+        };
+        let (usable, failed) = without_route(&cidrs, &net);
+        assert_eq!(usable, ["10.0.0.0/8"]);
+        assert_eq!(failed, [("2001:db8::/32".into(), NO_IPV6.into())]);
+        // An IPv4-only list has nothing to report there.
+        assert_eq!(without_route(&usable, &net), (usable.clone(), vec![]));
     }
 
     #[tokio::test]

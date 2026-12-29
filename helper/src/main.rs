@@ -10,7 +10,11 @@ mod validation;
 mod watcher;
 
 #[cfg(test)]
+mod kernel_tests;
+#[cfg(test)]
 mod order_tests;
+
+use std::io::IsTerminal;
 
 use anyhow::{Context, Result};
 use service::KillSwitch;
@@ -24,6 +28,8 @@ const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        // The journal would store colour codes as binary data.
+        .with_ansi(std::io::stdout().is_terminal())
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )

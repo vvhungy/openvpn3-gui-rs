@@ -209,6 +209,11 @@ via priority-space analysis. Range **100–101** reserved for split-tunnel
    time (`helper/src/routes.rs`): two at once would record the loose value as
    the original. **Signal:** `nstat | grep -i martian`
    rises; outbound visible in `mtr` but no reply.
+   IPv6 has no such setting, and its default route may use another interface, or
+   no gateway (e.g. PPP); each family is captured on its own. Default routes
+   through a VPN interface are passed over. On a network without IPv6, the IPv6
+   entries of the list are reported as failed ("Split Tunneling Partially
+   Applied"), as nothing bypasses them there.
 4. **Conntrack stale entries.** New rule applies to new flows only —
    existing tun0-flows persist. Helper invokes `conntrack -D -d <cidr>`
    after rule add. **Signal:** existing flows tun0, new flows physical.

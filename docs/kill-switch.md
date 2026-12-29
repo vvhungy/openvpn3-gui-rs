@@ -76,9 +76,13 @@ table inet openvpn3_killswitch {
     chain output {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept
+        icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+        ip6 daddr ff02::/16 icmpv6 type { mld-listener-report, mld2-listener-report } accept
+        ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept
         ip  daddr { <ipv4 server ips> } accept
         ip6 daddr { <ipv6 server ips> } accept    # only if list non-empty
         ip  daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept    # if allow-lan
+        ip6 daddr { fe80::/10, fc00::/7 } accept  # if allow-lan
         oifname "<interface>" accept              # one line per tunnel
     }
 }
@@ -99,6 +103,7 @@ error is real. It is reported, and the GUI warns that traffic may stay blocked)
 | Rule | Reason |
 |------|--------|
 | `oifname lo accept` | Local resolver stubs, dbus, X11 — break without this |
+| `icmpv6 type { nd-… }`, `mld…`, `udp dport 547` | What IPv6 needs to stay connected to the local network: finding its neighbours, the router among them, and renewing the address by DHCPv6. Without it a server reached over IPv6 is lost once one of them expires. The system sends these on the local network only |
 | `ip daddr { server_ips }` | Carries the tunnel itself, and lets reconnect attempts reach the gateway after a drop |
 | `oifname "<interface>"` | The actual tunneled traffic |
 
@@ -106,15 +111,16 @@ There is deliberately no `ct state established,related accept`. It applies to an
 interface, so a connection opened before the VPN, which stalls while the tunnel is
 up, carried on over the physical network once the tunnel was lost. The cost is that
 replies to connections coming in from outside the LAN are blocked too, and those
-from the LAN with "Allow LAN" off. "Allow LAN" covers the private IPv4 ranges only,
-so replies over IPv6 are blocked either way.
+from the LAN with "Allow LAN" off. "Allow LAN" covers the private ranges of IPv4 and
+IPv6. A device that is addressed by a public IPv6 address is blocked even if it is on
+the same network: the rules can't tell it from one on the internet.
 
 ## Settings
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `enable-kill-switch` | bool | `false` | Master toggle. When true, firewall rules are applied on connect. |
-| `kill-switch-allow-lan` | bool | `true` | Allow RFC1918 (IPv4) LAN traffic through the firewall. |
+| `kill-switch-allow-lan` | bool | `true` | Allow traffic to private addresses (IPv4 and IPv6) through the firewall. |
 | `kill-switch-block-during-pause` | bool | `false` | Keep rules applied during Pause. `false` = remove on pause, re-apply on resume. |
 | `warn-on-unexpected-disconnect` | bool | `true` | Show persistent notification on unexpected tunnel drop. |
 
