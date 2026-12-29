@@ -5,18 +5,20 @@
 //! submit/outcome side. [`submit_credentials`] is the D-Bus write;
 //! [`handle_submit_outcome`] is the three-way branch on its result (persist /
 //! re-show prefilled / re-dispatch or notify), which loops back into
-//! [`super::show_credentials_with_slots`] on the partial-input path.
+//! [`super::ask`] on the partial-input path.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use tracing::{error, info};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
+use crate::app::leftover_sessions::is_registered;
+use crate::app::session_ops::unless_ended_on_purpose;
 use crate::dbus::session::SessionProxy;
 
 use super::keyring::{delete_remembered_credentials, save_remembered_credentials};
-use super::show_credentials_with_slots;
 use super::slots::CredentialSlot;
 
 /// Resources captured by the credentials-dialog submit callback, bundled so the
@@ -66,17 +68,14 @@ pub(super) async fn handle_submit_outcome(
                 .chain(values.into_iter().filter(|(_, v)| !v.is_empty()))
                 .collect();
 
-            show_credentials_with_slots(
-                ctx.dbus,
-                ctx.session_path,
-                ctx.config_path,
-                ctx.config_name,
-                &ctx.slots,
-                &merged,
-            );
+            if let Err(e) = ask_again(&ctx, &merged).await {
+                error!("Could not ask for credentials again: {}", e);
+            }
         }
         Err(e) => {
             let err_str = format!("{}", e);
+            // Before the purpose is asked for: the user may end it during the call.
+            let gone = is_registered(&ctx.dbus, &ctx.session_path).await == Some(false);
             if err_str.contains("User input not required") {
                 info!(
                     "Session '{}' queue reset, re-dispatching credentials",
@@ -93,8 +92,19 @@ pub(super) async fn handle_submit_outcome(
                 if let Err(e) = asked {
                     error!("Could not ask for credentials: {}", e);
                 }
+            } else if unless_ended_on_purpose(&ctx.session_path, e).is_ok() {
+                // Nothing more to say about it.
+            } else if gone {
+                error!("Session ended during sign-in: {}", err_str);
+                crate::dialogs::show_connection_error_notification(
+                    "Connection Failed",
+                    &format!(
+                        "The session for '{}' ended during sign-in.",
+                        ctx.config_name
+                    ),
+                );
             } else {
-                error!("Failed to submit credentials: {}", e);
+                error!("Failed to submit credentials: {}", err_str);
                 crate::dialogs::show_connection_error_notification(
                     "Authentication Failed",
                     &format!("Server rejected credentials for '{}'.", ctx.config_name),
@@ -102,6 +112,32 @@ pub(super) async fn handle_submit_outcome(
             }
         }
     }
+}
+
+/// Show the window again with what was entered so far.
+async fn ask_again(ctx: &SubmitContext, entered: &HashMap<String, String>) -> anyhow::Result<()> {
+    let session = SessionProxy::builder(&ctx.dbus)
+        .path(ctx.session_path.as_str())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    // It may have ended or connected while the window was open.
+    let slots = match super::still_wanted(&ctx.dbus, &session, ctx.slots.clone()).await {
+        Ok(Some(slots)) => slots,
+        Ok(None) => return Ok(()),
+        // No clear answer: rather ask once too often.
+        Err(_) => ctx.slots.clone(),
+    };
+    super::ask(
+        &ctx.dbus,
+        &session,
+        &ctx.config_path,
+        &ctx.config_name,
+        &slots,
+        entered,
+    )
+    .await;
+    Ok(())
 }
 
 /// Replace control characters in a peer-controlled string before logging it

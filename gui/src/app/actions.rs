@@ -18,7 +18,9 @@ use crate::settings::Settings;
 use crate::tray::{TrayAction, VpnTray};
 
 use super::config_ops::{import_config, refresh_configs, remove_config};
-use super::session_ops::{connect_to_config, disconnect_by_user, session_action};
+use super::session_ops::{
+    connect_to_config, disconnect_by_user, session_action, unless_ended_on_purpose,
+};
 
 /// Handle an action dispatched from the tray menu.
 ///
@@ -226,7 +228,11 @@ fn handle_pause(session_path: &str, dbus: &zbus::Connection) {
         "pause",
         "Pause Failed",
         "Could not pause VPN session",
-        async move { session_action(&dbus, &session_path, "pause").await },
+        async move {
+            session_action(&dbus, &session_path, "pause")
+                .await
+                .or_else(|e| unless_ended_on_purpose(&session_path, e))
+        },
     );
 }
 
@@ -255,7 +261,11 @@ fn handle_restart(session_path: &str, dbus: &zbus::Connection) {
         "restart",
         "Restart Failed",
         "Could not restart VPN session",
-        async move { session_action(&dbus, &session_path, "restart").await },
+        async move {
+            session_action(&dbus, &session_path, "restart")
+                .await
+                .or_else(|e| unless_ended_on_purpose(&session_path, e))
+        },
     );
 }
 

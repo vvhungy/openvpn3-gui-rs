@@ -445,6 +445,7 @@ fn handle_session_destroyed(
     let tray_for_removal = tray.clone();
     glib::spawn_future_local(async move {
         glib::timeout_future_seconds(5).await;
+        super::session_ops::forget_end(&sp);
         tray_for_removal.update(move |t| {
             t.sessions.remove(&sp);
         });
@@ -456,24 +457,13 @@ fn handle_session_destroyed(
     // a wrong password or by the tray's Reconnect (suppress the reconnect prompt
     // but leave the firewall alone). A failure marker = the app ended a session the backend reported
     // as failed. Drain all three so the markers don't leak across sessions.
-    let user_initiated = if let Ok(mut set) = super::session_ops::USER_DISCONNECTED.lock() {
-        set.remove(&session_path)
-    } else {
-        false
-    };
-    let marked_replaced = if let Ok(mut set) = super::session_ops::AUTH_RETRY_SESSIONS.lock() {
-        set.remove(&session_path)
-    } else {
-        false
-    };
-    let auth_retry = was_replaced(user_initiated, marked_replaced);
-
-    let failure = super::session_ops::take_session_failure(&session_path);
+    let markers = super::session_ops::take_end_markers(&session_path);
+    let auth_retry = was_replaced(markers.by_user, markers.replaced);
     let teardown = decide_kill_switch_teardown(&session_path, auth_retry, survivors_at_destroy);
     let action = classify_drop(
-        user_initiated,
+        markers.by_user,
         auth_retry,
-        failure,
+        markers.failure,
         crate::dbus::killswitch::rules_active(),
         matches!(teardown, KillSwitchTeardown::RebindTo { .. }),
     );
