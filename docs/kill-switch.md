@@ -46,8 +46,8 @@ connection via `OnceCell` (ephemeral connections would trigger the helper's
 name-watcher cleanup).
 
 Graceful degradation: if the helper is not installed, proxy calls log a
-single `warn!` and report "not installed" — a one-time notification on connect,
-no error. If the helper is installed but the rules can't be applied, `add_rules`
+single `warn!` and report "not installed" — a notification (see "Helper not
+installed"), no error. If the helper is installed but the rules can't be applied, `add_rules`
 returns an error and the GUI shows "Kill-Switch Failed", never "Active".
 
 ## Firewall rules
@@ -211,8 +211,13 @@ blocked; it is added as soon as a check can read it.
   happening, the user is told again only after the rules have stayed up for 10 minutes.
 - **Not possible** — the tray shows "Kill-switch: Not working", a persistent
   notification says so, and it is tried again with every refresh. This is also shown if
-  the helper is gone and two refreshes in a row can't start it.
+  the helper is gone and two refreshes in a row can't start it. If no VPN is up, the
+  question from an unexpected drop is withdrawn, because it says that everything is
+  blocked; Connect and Unblock Internet are in the tray menu.
 - **Can't be told** — nothing changes; the GUI logs it once.
+
+Both notifications are shown even with "Show desktop notifications" off, as they are about
+missing protection. "Active" and "Inactive" follow that setting.
 
 Restored without asking, because protection ends only on the user's decision, and nobody
 may be looking. So `nft flush ruleset` doesn't get a blocked user back online for long;
@@ -262,9 +267,9 @@ Flipping the kill-switch checkbox in Preferences takes immediate effect:
 - **ON** → rules applied for all currently-connected sessions.
 - **OFF** → rules removed immediately.
 - **Allow LAN or the bypass list changed while ON** → rules reloaded, also while
-  everything is blocked. A new bypass list waits for the next VPN then, unless it is
-  empty. Bypass
-  routes and list go first, since loading the rules writes that list into them.
+  everything is blocked. The bypass list goes to the helper first, since loading the
+  rules writes that list into them. Bypass routes that are up follow it; without a VPN
+  no new ones are set up.
 
 ### Cold start
 
@@ -277,9 +282,21 @@ to match helper state. No gap after GUI restart.
 
 ### Helper not installed
 
-Proxy catches `ServiceUnknown` / `NameHasNoOwner` errors, logs a single
-`warn!`, returns `Ok(())`. Normal VPN operation continues — just no
-firewall enforcement.
+The bus is asked whether it could start the helper (`ListActivatableNames`): at startup,
+when the kill-switch is turned on, and with every statistics refresh while it is on. If
+not, the tray shows "Kill-switch: Helper not installed", also before a VPN is up. Once one
+is up, a notification says so, even with "Show desktop notifications" off; not again with
+the next connect, unless something else was said about the kill-switch meanwhile, but
+again if the kill-switch is turned on in Preferences while a VPN is up. Normal VPN
+operation continues, just without the firewall.
+
+The regular check loads the rules for a VPN that is up without any, as soon as there is a
+helper: nobody has to connect again after installing it.
+
+A helper that is running when its package is removed runs on and keeps its rules, but the
+app can't give it others. If some are needed, e.g. for a second VPN, the tray shows
+"Kill-switch: Not working" until the package is installed again; the next check then loads
+them.
 
 ## Failure modes
 
@@ -317,7 +334,7 @@ Two other markers cover sessions the app itself ends:
 | At `SessDestroyed` | Firewall | Follow-up |
 |--------------------|----------|-----------|
 | User disconnect | Released (or rebound to another protected session) | — |
-| No marker, or failure of a tunnel that had been up | Kept | Auto-reconnect or Reconnect/Dismiss prompt |
+| No marker, or failure of a tunnel that had been up | Kept | Auto-reconnect or Reconnect/Dismiss prompt; also a prompt after 3 attempts in a row that never came up (`lost_vpn.rs`) |
 | Failure before connecting, rules from an earlier drop still up | Kept | Reconnect/Dismiss prompt, no auto-reconnect |
 | Failure before connecting, no rules up | Nothing to keep | Error notification only |
 

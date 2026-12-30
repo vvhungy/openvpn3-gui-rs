@@ -42,6 +42,9 @@ pub(super) fn setup_stats_poller(dbus: &zbus::Connection, tray: &ksni::blocking:
             let secs = settings.stats_refresh_interval();
             glib::timeout_future_seconds(secs).await;
 
+            // First: what follows may load rules as soon as there is one.
+            super::look_for_helper(&tray_for_timer).await;
+
             // Also without a VPN: while everything should be blocked it matters most.
             super::status_handler::check_rules(&dbus_for_stats, &tray_for_timer).await;
 
@@ -69,7 +72,7 @@ pub(super) fn setup_stats_poller(dbus: &zbus::Connection, tray: &ksni::blocking:
             if !skipped {
                 super::network_watch::check(&dbus_for_stats, &tray_for_timer).await;
             }
-            check_bypass_drift(&tray_for_timer, &settings).await;
+            check_bypass_drift(&dbus_for_stats, &tray_for_timer, &settings).await;
         }
     });
 }
@@ -163,6 +166,23 @@ pub(crate) fn clear_drift(tray: &ksni::blocking::Handle<VpnTray>) -> bool {
     .unwrap_or(false)
 }
 
+/// Compare the live sets with the list in the settings. `None` if they can't be compared.
+async fn compare_bypass_sets(
+    settings: &Settings,
+) -> Option<crate::dbus::killswitch::BypassDriftReport> {
+    // The live sets are part of the kill-switch rules. Without those the routes
+    // work alone (D4) and there is nothing to compare.
+    if !crate::dbus::killswitch::rules_active() {
+        return None;
+    }
+    let enabled =
+        crate::settings::enabled_cidrs(&settings.bypass_cidrs(), &settings.bypass_cidrs_disabled());
+    let (desired_v4, desired_v6) = crate::settings::split_v4_v6(&enabled);
+    let report = crate::dbus::killswitch::verify_bypass_set(desired_v4, desired_v6).await?;
+    // They may have been released during the call.
+    crate::dbus::killswitch::rules_active().then_some(report)
+}
+
 /// Periodic bypass-set reconciliation (S38 T2).
 ///
 /// While at least one session is connected AND bypass is `Active` or
@@ -174,7 +194,11 @@ pub(crate) fn clear_drift(tray: &ksni::blocking::Handle<VpnTray>) -> bool {
 /// Impure async glue — the pure transition logic lives in [`drift`]
 /// (`bypass_is_live`, `recover_from_drift`, `drift_transition`) and is
 /// unit-tested there. No unit surface here.
-async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &Settings) {
+async fn check_bypass_drift(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    settings: &Settings,
+) {
     // One lock for both gates — the poll loop is single-threaded but a second
     // acquisition here would contend with the StatusChange mutator for nothing.
     let (any_connected, bypass_live) = tray
@@ -192,27 +216,16 @@ async fn check_bypass_drift(tray: &ksni::blocking::Handle<VpnTray>, settings: &S
     if !(bypass_live && any_connected) {
         return;
     }
-    // The live sets are part of the kill-switch rules. Without those the routes
-    // work alone (D4) and there is nothing to compare.
-    if !crate::dbus::killswitch::rules_active() {
-        return;
-    }
-
     // Must keep verifying while Drifted, not just Active, so the `is_clean()`
     // recovery path stays reachable once the missing element is restored
     // (otherwise Drifted is a one-way trap).
-    let all = settings.bypass_cidrs();
-    let disabled = settings.bypass_cidrs_disabled();
-    let enabled = crate::settings::enabled_cidrs(&all, &disabled);
-    let (desired_v4, desired_v6) = crate::settings::split_v4_v6(&enabled);
-    let Some(report) = crate::dbus::killswitch::verify_bypass_set(desired_v4, desired_v6).await
-    else {
+    // Held to the end: a new list on its way into the rules is no drift.
+    let Some(_in_rules) = super::bypass_apply::list_in_rules(dbus, tray).await else {
         return;
     };
-    // They may have been released during the call.
-    if !crate::dbus::killswitch::rules_active() {
+    let Some(report) = compare_bypass_sets(settings).await else {
         return;
-    }
+    };
 
     if report.is_clean() {
         // Recovery: restore the apply-outcome counts captured when we entered

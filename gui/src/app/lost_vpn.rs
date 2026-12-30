@@ -5,7 +5,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use tracing::{info, warn};
 
-use crate::tray::{Returning, VpnTray};
+use crate::tray::{NoVpn, Returning, VpnTray};
 
 /// `(config_path, config_name)` of the VPN last lost, for a follow-up attempt
 /// that ends before its own profile is known. While the firewall blocks
@@ -32,6 +32,37 @@ pub(super) fn go_on_without(config_path: Option<&str>) {
     }
 }
 
+/// The user connects this VPN: whatever failed before doesn't count any more.
+pub(super) fn start_over(config_path: &str) {
+    history().failed.remove(config_path);
+}
+
+/// How a VPN was lost, which decides whether to try again without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Loss {
+    /// It had been up.
+    Dropped,
+    /// An attempt ended before the VPN was up, and nothing said why. The next one may
+    /// work, or end the same way, each with a sign-in: see [`MAX_FAILED_ATTEMPTS`].
+    NeverUp,
+    /// Another attempt would likely end the same way, or it isn't known: ask at once.
+    Ask { was_up: bool },
+}
+
+impl Loss {
+    /// What to ask about. `auto_reconnect`: it is on, but doesn't go on. Pure (I6).
+    fn asked_as(self, auto_reconnect: bool) -> NoVpn {
+        match self {
+            Self::Dropped | Self::Ask { was_up: true } => NoVpn::Lost,
+            Self::NeverUp if auto_reconnect => NoVpn::GivenUp,
+            Self::NeverUp | Self::Ask { was_up: false } => NoVpn::NotConnected,
+        }
+    }
+}
+
+/// After this many attempts in a row that never came up, the user is asked.
+const MAX_FAILED_ATTEMPTS: u32 = 3;
+
 /// What has happened to lost VPNs, as counts: whoever waits can tell whether something
 /// has changed meanwhile.
 #[derive(Default)]
@@ -39,6 +70,8 @@ struct History {
     all_dismissed: u32,
     dismissed: HashMap<String, u32>,
     followed_up: HashMap<String, u32>,
+    /// Attempts in a row that ended as [`Loss::NeverUp`].
+    failed: HashMap<String, u32>,
 }
 
 static HISTORY: LazyLock<Mutex<History>> = LazyLock::new(Mutex::default);
@@ -50,9 +83,31 @@ fn history() -> MutexGuard<'static, History> {
 impl History {
     fn dismiss(&mut self, config_path: Option<&str>) {
         match config_path {
-            Some(path) => *self.dismissed.entry(path.into()).or_default() += 1,
-            None => self.all_dismissed += 1,
+            Some(path) => {
+                *self.dismissed.entry(path.into()).or_default() += 1;
+                self.failed.remove(path);
+            }
+            None => {
+                self.all_dismissed += 1;
+                self.failed.clear();
+            }
         }
+    }
+
+    /// Take note of a loss, and say whether to try again without asking. Once the user
+    /// is asked, counting starts over: what comes next is their decision.
+    fn may_retry(&mut self, config_path: &str, loss: Loss) -> bool {
+        let before = self.failed.remove(config_path).unwrap_or_default();
+        let failed = match loss {
+            Loss::Dropped => 0,
+            Loss::NeverUp => before + 1,
+            Loss::Ask { .. } => return false,
+        };
+        if failed >= MAX_FAILED_ATTEMPTS {
+            return false;
+        }
+        self.failed.insert(config_path.into(), failed);
+        true
     }
 
     /// How often the user chose to go on without this VPN. An auto-reconnect that waits
@@ -89,34 +144,39 @@ async fn undisturbed(wait: impl Future<Output = ()>, dismissals: impl Fn() -> u3
     dismissals() == before
 }
 
-/// Follow up on a lost VPN: reconnect by itself if that is enabled and
-/// `may_retry`, otherwise ask with Reconnect/Dismiss. Impure; no test surface.
+/// Follow up on a lost VPN: reconnect by itself if that is enabled and makes sense
+/// (see [`Loss`]), otherwise ask with Reconnect/Dismiss. Impure; no test surface.
 pub(super) fn reconnect_or_prompt(
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
     action_tx: &crate::tray::ActionSender,
     config_path: &str,
     config_name: &str,
-    may_retry: bool,
+    loss: Loss,
 ) {
     let (path, name) = (config_path.to_string(), config_name.to_string());
     if let Ok(mut last) = LAST_LOST.lock() {
         *last = Some((path.clone(), name.clone()));
     }
-    history().follow_up(&path);
+    let may_retry = {
+        let mut history = history();
+        history.follow_up(&path);
+        history.may_retry(&path, loss)
+    };
+    info!("'{}': {:?}, may try again: {}", name, loss, may_retry);
     let settings = crate::settings::Settings::new();
-    if may_retry && settings.auto_reconnect() {
+    let auto_reconnect = settings.auto_reconnect();
+    if may_retry && auto_reconnect {
         // Pass only the resolved delay: the spawned future rebuilds
         // Settings::new() itself, so capturing a whole Settings here would hold
         // a live GSettings client for the reconnect window for nothing.
         let delay = settings.auto_reconnect_delay_seconds();
         spawn_auto_reconnect(dbus, tray, action_tx, path, name, delay);
     } else {
-        // Logged at the default level: if it doesn't show up, this tells whether
-        // the app or the desktop is to blame.
-        warn!("'{}' was lost, showing reconnect notification", name);
+        let why = loss.asked_as(auto_reconnect);
         let blocked = crate::tray::is_blocking(tray);
-        crate::dialogs::show_reconnect_notification(path, name, blocked, action_tx.clone());
+        let action_tx = action_tx.clone();
+        crate::dialogs::show_reconnect_notification(path, name, why, blocked, action_tx);
     }
 }
 
@@ -164,6 +224,7 @@ fn spawn_auto_reconnect(
                 crate::dialogs::show_reconnect_notification(
                     config_path,
                     config_name,
+                    NoVpn::GivenUp,
                     blocked,
                     action_tx,
                 );
@@ -200,6 +261,87 @@ mod tests {
     #[test]
     fn a_reconnect_that_nobody_disturbs_goes_ahead() {
         assert!(futures::executor::block_on(undisturbed(async {}, || 3)));
+    }
+
+    use Loss::{Dropped, NeverUp};
+
+    const ASK: Loss = Loss::Ask { was_up: true };
+
+    /// Whether each of these losses of A is followed by another attempt.
+    fn retried(history: &mut History, losses: &[Loss]) -> Vec<bool> {
+        let retry = |loss: &Loss| history.may_retry(A, *loss);
+        losses.iter().map(retry).collect()
+    }
+
+    #[test]
+    fn attempts_that_never_come_up_end_with_a_question() {
+        let mut history = History::default();
+        let failing = [NeverUp; 3];
+        assert_eq!(retried(&mut history, &failing), [true, true, false]);
+        // The user chose Reconnect, and it goes on failing: as patient as before.
+        assert_eq!(retried(&mut history, &failing), [true, true, false]);
+    }
+
+    #[test]
+    fn only_a_vpn_that_never_came_up_is_said_to_be_not_connected() {
+        for auto in [true, false] {
+            assert_eq!(Dropped.asked_as(auto), NoVpn::Lost);
+            assert_eq!(ASK.asked_as(auto), NoVpn::Lost);
+            let never_up = Loss::Ask { was_up: false };
+            assert_eq!(never_up.asked_as(auto), NoVpn::NotConnected);
+        }
+        assert_eq!(NeverUp.asked_as(false), NoVpn::NotConnected);
+        assert_eq!(NeverUp.asked_as(true), NoVpn::GivenUp);
+    }
+
+    #[test]
+    fn a_vpn_that_was_up_gets_all_its_attempts() {
+        let mut history = History::default();
+        let losses = [NeverUp, NeverUp, Dropped, NeverUp, NeverUp, NeverUp];
+        assert_eq!(
+            retried(&mut history, &losses),
+            [true, true, true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn where_another_attempt_makes_no_sense_the_user_is_asked_at_once() {
+        let mut history = History::default();
+        assert_eq!(
+            retried(&mut history, &[ASK, NeverUp, NeverUp, ASK, NeverUp]),
+            [false, true, true, false, true]
+        );
+    }
+
+    /// Two have failed, so one more would be the last.
+    #[test]
+    fn the_users_decision_starts_a_new_row_for_its_vpn_only() {
+        let retries_after = |decide: &dyn Fn(&mut History)| {
+            let mut history = History::default();
+            retried(&mut history, &[NeverUp, NeverUp]);
+            decide(&mut history);
+            history.may_retry(A, NeverUp)
+        };
+        assert!(!retries_after(&|_| {}));
+        assert!(retries_after(&|history| history.dismiss(Some(A))));
+        assert!(retries_after(&|history| history.dismiss(None)));
+        assert!(!retries_after(&|history| history.dismiss(Some(B))));
+        // Another VPN has its own count.
+        assert!(!retries_after(&|history| {
+            assert!(history.may_retry(B, NeverUp));
+            assert!(history.may_retry(B, Dropped));
+        }));
+    }
+
+    #[test]
+    fn connecting_by_hand_starts_a_new_row() {
+        const PATH: &str = "/c/started-over";
+        for _ in 1..MAX_FAILED_ATTEMPTS {
+            assert!(history().may_retry(PATH, NeverUp));
+        }
+        start_over(PATH);
+        assert!(history().may_retry(PATH, NeverUp));
+        start_over(PATH);
     }
 
     /// The new session ended by itself: that loss has its own reconnect or question.

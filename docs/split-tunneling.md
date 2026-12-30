@@ -230,8 +230,14 @@ via priority-space analysis. Range **100–101** reserved for split-tunnel
    table, and misses a new gateway on the same subnet. The user is notified only
    if the result is a different one. What fails is tried once more with the next
    refresh. A helper that was restarted has no routes and says so, and the app
-   applies them again. **Signal:** `ip route show table 100` is empty while
-   `ip rule show priority 100` is not.
+   applies them again; also if applying had failed because the helper was gone. The
+   user is told of the failure once, and when it is over. **Signal:**
+   `ip route show table 100` is empty while `ip rule show priority 100` is not.
+6. **The routes can't be removed.** After the VPN has ended or the list was emptied,
+   the networks would go around the VPN although split tunneling is off. The tray then
+   says "Split tunnel: Could not be turned off", and the app tries again with every
+   statistics refresh. The states are in `bypass_apply.rs`. **Signal:**
+   `ip rule show priority 100` lists rules while no VPN is connected.
 
 **PoC 1 pass criteria** (with kill-switch ON, bypass CIDR `8.8.8.8/32`):
 - `mtr 8.8.8.8` shows physical interface, no tun0
@@ -292,7 +298,7 @@ surprising side-effects when KS toggles.
 | 5 | `notification/mod.rs` Dismiss reconnect | Same as #4 |
 | 6 | `preferences/mod.rs` KS ON/OFF toggle | KS→ON: re-apply KS + re-add bypass set. KS→OFF: remove KS table; bypass routes persist. |
 | 7 | `preferences/mod.rs` Bypass list Save (**new**) | `SetBypassCidrs(new_list)` — full replace |
-| 8 | `network_watch.rs`, `stats_poller` | `RefreshBypassRoutes`: made again only if the network or the routes have changed |
+| 8 | `network_watch.rs`, `stats_poller` | `RefreshBypassRoutes`: made again only if the network or the routes have changed. Routes that couldn't be applied or removed are tried again |
 
 **State transitions** (KS × bypass — 4 cells, all defined):
 

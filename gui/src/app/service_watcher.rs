@@ -19,7 +19,10 @@ use crate::config::{OPENVPN3_SERVICE, OPENVPN3_SESSIONS_SERVICE};
 use crate::settings::Settings;
 use crate::tray::{ActionSender, VpnTray};
 
+use super::bypass_apply::Why;
 use super::dbus_init::{handle_startup_connect, init_dbus};
+use super::lost_vpn::Loss;
+use super::session_ops::EndedSession;
 
 /// Set when OpenVPN3 was unavailable at launch, so the startup auto-connect is
 /// still owed. Consumed once: later service restarts must not reconnect a VPN
@@ -169,6 +172,8 @@ struct LostSession {
     config_path: String,
     config_name: String,
     connected: bool,
+    /// It had been up, though perhaps not any more.
+    was_up: bool,
     protected: bool,
     /// Its end was already announced or is a leftover entry: nothing to follow up.
     ended: bool,
@@ -195,16 +200,17 @@ fn firewall_stays(rules_active: bool, lost: &[LostSession], needed: bool) -> boo
 /// protected. Pure.
 fn unreported(
     tray: &VpnTray,
-    recent: &HashMap<String, (String, String)>,
+    recent: &HashMap<String, EndedSession>,
 ) -> Vec<(String, LostSession)> {
-    let gone = recent.iter().filter(|(path, (config, _))| {
-        !tray.sessions.contains_key(*path) && tray.end_is_open(config)
+    let gone = recent.iter().filter(|(path, ended)| {
+        !tray.sessions.contains_key(*path) && tray.end_is_open(&ended.config_path)
     });
-    let lost = |(path, (config, name)): (&String, &(String, String))| {
+    let lost = |(path, ended): (&String, &EndedSession)| {
         let session = LostSession {
-            config_path: config.clone(),
-            config_name: name.clone(),
+            config_path: ended.config_path.clone(),
+            config_name: ended.config_name.clone(),
             connected: true,
+            was_up: true,
             protected: true,
             ended: false,
             user_ended: false,
@@ -232,6 +238,7 @@ fn collect_lost_sessions(tray: &ksni::blocking::Handle<VpnTray>) -> Vec<(String,
                     config_path: s.config_path.clone(),
                     config_name: s.config_name.clone(),
                     connected: s.status.is_connected() || unreported,
+                    was_up: s.was_up(),
                     protected: s.kill_switch_active,
                     ended: s.status.is_disconnected() && !unreported,
                     user_ended: false,
@@ -280,8 +287,7 @@ async fn handle_sessions_service_lost(
 
     if !keep {
         super::status_handler::release_kill_switch(tray).await;
-        crate::dbus::killswitch::remove_bypass_routes().await;
-        super::bypass_apply::set_bypass_off(tray);
+        super::bypass_apply::settle_bypass(dbus, tray, Why::Ended).await;
     }
 
     for path in &paths {
@@ -291,13 +297,19 @@ async fn handle_sessions_service_lost(
     if keep {
         for s in lost.iter().filter(|s| !s.ended && !s.user_ended) {
             if !s.config_path.is_empty() {
+                let loss = if s.connected {
+                    Loss::Dropped
+                } else {
+                    // Also paused, for instance.
+                    Loss::Ask { was_up: s.was_up }
+                };
                 super::lost_vpn::reconnect_or_prompt(
                     dbus,
                     tray,
                     action_tx,
                     &s.config_path,
                     &s.config_name,
-                    s.connected,
+                    loss,
                 );
             }
         }
@@ -326,6 +338,7 @@ mod tests {
             config_path: "/c/work".into(),
             config_name: "Work".into(),
             connected,
+            was_up: connected,
             protected,
             ended: false,
             user_ended,
@@ -376,8 +389,12 @@ mod tests {
     #[test]
     fn a_vpn_whose_end_was_not_reported_is_followed_up() {
         let recent = |config: &str| {
-            let identity = (config.to_string(), "Work".to_string());
-            HashMap::from([("/s/b".to_string(), identity)])
+            let ended = EndedSession {
+                config_path: config.to_string(),
+                config_name: "Work".to_string(),
+                was_up: true,
+            };
+            HashMap::from([("/s/b".to_string(), ended)])
         };
         let mut tray = VpnTray::new(futures::channel::mpsc::unbounded().0);
         assert!(

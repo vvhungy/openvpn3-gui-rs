@@ -9,7 +9,7 @@ use std::net::IpAddr;
 const IFNAMSIZ_MAX: usize = 15; // Linux IFNAMSIZ - 1 (NUL terminator)
 
 /// Helper-enforced absolute ceiling on bypass CIDR list size.
-/// The GUI-side GSettings limit (default 32, scheduled for Sprint 23 T3)
+/// The app's `bypass-cidrs-max-count` setting (default 32)
 /// caps user-visible list length in the Preferences editor; this constant
 /// is defence-in-depth at the trust boundary. Kept well below the kernel
 /// `ip rule` O(n)-per-packet cost knee.

@@ -118,7 +118,7 @@ pub fn show_bypass_failed_notification() {
     glib::spawn_future_local(async move {
         if let Err(e) = send_bypass_state(
             "Split Tunneling Apply Failed",
-            "Bypass routes could not be installed. Reconnect or check helper logs.",
+            "Bypass routes could not be installed. The app will try again when possible.",
             2,
             0,
         )

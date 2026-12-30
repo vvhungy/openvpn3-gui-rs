@@ -18,6 +18,9 @@ use tracing::{info, warn};
 use crate::dbus::types::SessionStatus;
 use crate::tray::VpnTray;
 
+use super::auth_dispatch::AuthDispatch;
+use super::credential_handler::SignInProblem;
+
 /// Returns `true` if `status` requested auth/input and the corresponding
 /// handler was dispatched. Callers should `continue` the signal loop.
 pub(super) fn try_handle_auth(
@@ -58,21 +61,19 @@ fn handle_user_input_required(
     let (config_name, config_path) = crate::tray::session_config_identity(tray, path);
     glib::spawn_future_local(async move {
         match super::auth_dispatch::dispatch_for_session(&dbus_conn, &session_path).await {
-            Some(super::auth_dispatch::AuthDispatch::Credentials) => {
-                let asked = super::credential_handler::request_credentials(
-                    &dbus_conn,
-                    &session_path,
-                    &config_path,
-                    &config_name,
-                    Default::default(),
-                )
-                .await;
-                if let Err(e) = asked {
-                    warn!("Could not ask for credentials: {}", e);
-                }
+            Ok(Some(AuthDispatch::Credentials)) => {
+                ask_for_credentials(&dbus_conn, &session_path, &config_path, &config_name).await;
             }
-            None => {
-                warn!("No input slots found for {}", session_path);
+            Ok(Some(AuthDispatch::Unsupported)) => {
+                let e = anyhow::anyhow!("it asks for something the app has no window for");
+                let problem = SignInProblem::Unsupported;
+                tell_not_asked(&dbus_conn, &session_path, &config_name, e, problem).await;
+            }
+            // Every signal arrives twice: it may have been answered by now.
+            Ok(None) => info!("Session {} waits for nothing", session_path),
+            Err(e) => {
+                let problem = SignInProblem::Unknown;
+                tell_not_asked(&dbus_conn, &session_path, &config_name, e, problem).await;
             }
         }
     });
@@ -88,18 +89,47 @@ fn handle_credentials_required(
     let dbus_conn = conn.clone();
     let (config_name, config_path) = crate::tray::session_config_identity(tray, path);
     glib::spawn_future_local(async move {
-        let asked = super::credential_handler::request_credentials(
-            &dbus_conn,
-            &session_path,
-            &config_path,
-            &config_name,
-            Default::default(),
-        )
-        .await;
-        if let Err(e) = asked {
-            warn!("Could not ask for credentials: {}", e);
-        }
+        ask_for_credentials(&dbus_conn, &session_path, &config_path, &config_name).await;
     });
+}
+
+/// Show the sign-in window for a session that has asked for it, or tell the user that it
+/// couldn't be shown: the session goes on waiting.
+async fn ask_for_credentials(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    config_path: &str,
+    config_name: &str,
+) {
+    let asked = super::credential_handler::request_credentials(
+        dbus,
+        session_path,
+        config_path,
+        config_name,
+        Default::default(),
+    )
+    .await;
+    if let Err(e) = asked {
+        let problem = SignInProblem::Unknown;
+        tell_not_asked(dbus, session_path, config_name, e, problem).await;
+    }
+}
+
+/// Tell the user that a session waits for something that couldn't be asked for: `problem`,
+/// if it really does.
+pub(super) async fn tell_not_asked(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    config_name: &str,
+    error: anyhow::Error,
+    problem: SignInProblem,
+) {
+    let found = SignInProblem::find(dbus, session_path, error).await;
+    // The end of a session is reported by whoever was connecting it, or follows from
+    // its SessDestroyed.
+    if found == SignInProblem::Unknown {
+        problem.tell(config_name);
+    }
 }
 
 /// Repeats of a sign-in request within this time are the same request. OpenVPN3

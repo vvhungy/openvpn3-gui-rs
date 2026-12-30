@@ -15,7 +15,7 @@ use gtk4::prelude::*;
 use gtk4::{Application as GtkApplication, ApplicationWindow};
 
 use crate::settings::Settings;
-use crate::tray::{TrayAction, VpnTray};
+use crate::tray::{NoVpn, TrayAction, VpnTray};
 
 use super::config_ops::{import_config, refresh_configs, remove_config};
 use super::session_ops::{
@@ -54,8 +54,8 @@ pub(crate) fn handle_tray_action(
         TrayAction::DismissDrop(config_path) => {
             super::signal_handlers::dismiss_drop(dbus, tray, config_path.as_deref())
         }
-        TrayAction::AskAfterDrop(config_path, config_name) => {
-            handle_ask_after_drop(config_path, config_name, tray, parent)
+        TrayAction::AskAfterDrop(config_path, config_name, why) => {
+            handle_ask_after_drop(config_path, config_name, *why, tray, parent)
         }
         TrayAction::ImportConfig => handle_import_config(dbus, tray, parent),
         TrayAction::Preferences => handle_preferences(parent, settings, tray, dbus),
@@ -90,14 +90,20 @@ fn spawn_session_action(
 /// Connect, and if that fails while the firewall from an earlier drop still
 /// blocks everything, offer Reconnect/Dismiss again: the notification that led
 /// here is gone, and with it the way to lift the block.
+///
+/// For the user's own Connect and Reconnect, so earlier failed attempts are forgotten.
 async fn connect_or_prompt(
     dbus: &zbus::Connection,
     config_path: &str,
     tray: &ksni::blocking::Handle<VpnTray>,
     settings: &Settings,
 ) -> anyhow::Result<()> {
+    super::lost_vpn::start_over(config_path);
+    let turn = super::lost_vpn::turn(config_path);
     let result = connect_to_config(dbus, config_path, tray, settings).await;
-    if result.is_err() && crate::dbus::killswitch::rules_active() {
+    // Otherwise it was decided meanwhile, or the end of the session is followed up already.
+    let is_open = super::lost_vpn::turn(config_path) == turn;
+    if result.is_err() && is_open && crate::dbus::killswitch::rules_active() {
         let action_tx = tray
             .update(|t| {
                 let in_use = t.sessions.values().any(|s| s.status.is_connected());
@@ -108,7 +114,8 @@ async fn connect_or_prompt(
             let name = crate::tray::resolve_config_name(tray, config_path);
             let path = config_path.to_string();
             let blocked = crate::tray::is_blocking(tray);
-            crate::dialogs::show_reconnect_notification(path, name, blocked, action_tx);
+            let why = NoVpn::NotConnected;
+            crate::dialogs::show_reconnect_notification(path, name, why, blocked, action_tx);
         }
     }
     result
@@ -119,6 +126,7 @@ async fn connect_or_prompt(
 fn handle_ask_after_drop(
     config_path: &str,
     config_name: &str,
+    why: NoVpn,
     tray: &ksni::blocking::Handle<VpnTray>,
     parent: &ApplicationWindow,
 ) {
@@ -131,7 +139,7 @@ fn handle_ask_after_drop(
         return;
     };
     let parent = Some(parent.upcast_ref());
-    crate::dialogs::show_drop_dialog(parent, config_path, config_name, blocked, action_tx);
+    crate::dialogs::show_drop_dialog(parent, config_path, config_name, why, blocked, action_tx);
 }
 
 fn handle_connect(

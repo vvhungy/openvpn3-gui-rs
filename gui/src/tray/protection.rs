@@ -287,7 +287,7 @@ impl VpnTray {
     /// No VPN counts on the rules any more, even if some couldn't be removed. Otherwise
     /// the next disconnect would load them again for another VPN.
     pub(crate) fn end_protection(&mut self) {
-        self.firewall_broken = false;
+        self.firewall_problem = None;
         // What is left are servers of sessions that are paused or reconnecting. Rules that
         // are loaded for another VPN later must not lock them out.
         self.protection.lost.clear();
@@ -345,6 +345,7 @@ impl Drop for Returning {
 mod tests {
     use super::*;
     use crate::dbus::types::SessionStatus;
+    use crate::tray::FirewallProblem;
 
     const A: &str = "/s/a";
     const B: &str = "/s/b";
@@ -640,7 +641,7 @@ mod tests {
     #[test]
     fn nothing_is_left_after_the_end_of_protection() {
         let mut tray = both();
-        tray.firewall_broken = true;
+        tray.firewall_problem = Some(FirewallProblem::Gone);
         tray.set_unread([A.to_string()].into());
         set(&mut tray, B, DISCONNECTED);
         tray.end_is_known(B, VPN_B);
@@ -650,7 +651,7 @@ mod tests {
         let plan = tray.rules_plan();
         assert_eq!((plan.ask, plan.known), (vec![], vec![]));
         assert_eq!(plan.servers, ["server-/s/a"], "if another VPN connects");
-        assert!(!tray.firewall_broken && tray.unread().is_empty());
+        assert!(tray.firewall_problem.is_none() && tray.unread().is_empty());
     }
 
     /// Only the first load failed, so nothing is covered.

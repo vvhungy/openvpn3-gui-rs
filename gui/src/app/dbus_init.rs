@@ -16,6 +16,7 @@ use crate::dbus::{
 use crate::settings::Settings;
 use crate::tray::{ConfigInfo, SessionInfo, VpnTray};
 
+use super::bypass_apply::Why;
 use super::status_handler::{KillSwitchSync, apply_status_transition};
 
 /// Initialize D-Bus: fetch configs/sessions, populate tray
@@ -386,12 +387,16 @@ async fn reapply_firewall_on_startup(
     let dbus_clone = dbus.clone();
     let tray_clone = tray.clone();
     glib::spawn_future_local(async move {
-        crate::app::bypass_apply::apply_bypass(&tray_clone, bypass_cidrs, "startup re-apply").await;
+        crate::app::bypass_apply::settle_bypass(&dbus_clone, &tray_clone, Why::Connected).await;
 
         if ks_enabled {
             match super::status_handler::sync_kill_switch(&dbus_clone, &tray_clone).await {
                 Ok(KillSwitchSync::Applied(_)) => super::status_handler::tell_applied(&tray_clone),
-                Ok(_) => {}
+                Ok(KillSwitchSync::HelperMissing) => {
+                    crate::dialogs::show_helper_missing_notification(false);
+                }
+                // Turned off or disconnected meanwhile.
+                Ok(KillSwitchSync::NoTunnel | KillSwitchSync::TurnedOff) => {}
                 Err(e) => {
                     warn!("kill-switch: startup re-apply failed: {}", e);
                     crate::dialogs::show_killswitch_failed_notification(&format!(

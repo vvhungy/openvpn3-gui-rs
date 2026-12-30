@@ -23,9 +23,11 @@ pub use interactive::{
     withdraw_all_reconnect_notifications, withdraw_first_run_help_notification,
     withdraw_reconnect_notification,
 };
+#[cfg(test)]
+pub(crate) use killswitch::{KillSwitchToast, to_show};
 pub use killswitch::{
-    Restored, show_helper_missing_notification, show_killswitch_active_notification,
-    show_killswitch_broken_notification, show_killswitch_failed_notification,
-    show_killswitch_inactive_notification, show_killswitch_restored_notification,
-    withdraw_killswitch_notification,
+    Restored, is_broken_killswitch_unsaid, show_helper_missing_notification,
+    show_killswitch_active_notification, show_killswitch_broken_notification,
+    show_killswitch_failed_notification, show_killswitch_inactive_notification,
+    show_killswitch_restored_notification, withdraw_killswitch_notification,
 };

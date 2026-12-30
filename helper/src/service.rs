@@ -206,8 +206,8 @@ impl KillSwitch {
 
     /// Set the bypass CIDR list. Replace-all semantics per T4 D3.
     /// Validates input at the trust boundary; rejects loopback, multicast,
-    /// link-local, unspecified, and `/0` prefixes. Stores only — actual rule
-    /// installation lands in Sprint 23 T2.
+    /// link-local, unspecified, and `/0` prefixes. Stores only: the
+    /// next `ApplyBypassRoutes` and `AddRules` use it.
     async fn set_bypass_cidrs(
         &self,
         #[zbus(header)] hdr: zbus::message::Header<'_>,

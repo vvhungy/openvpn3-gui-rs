@@ -150,7 +150,6 @@ impl StatusMinor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
 #[zvariant(signature = "q")]
 #[repr(u16)]
-#[allow(dead_code)] // Documents D-Bus API; not all variants are actively dispatched
 pub enum SessionManagerEventType {
     /// Session created
     SessCreated = 1,

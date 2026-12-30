@@ -12,6 +12,11 @@
 //! A persistent system-bus connection is kept alive for the GUI process
 //! lifetime so the helper's watcher does not auto-clean rules prematurely.
 
+pub use super::killswitch_bypass::{
+    BypassApplyOutcome, BypassDriftReport, BypassRefresh, apply_bypass_routes,
+    refresh_bypass_routes, remove_bypass_routes, set_bypass_cidrs, validate_bypass_cidrs,
+    verify_bypass_set,
+};
 use super::killswitch_rules::rules;
 pub use super::killswitch_rules::{
     RulesCheck, helper_may_run, refresh_rules, rules_active, rules_to_keep,
@@ -19,7 +24,7 @@ pub use super::killswitch_rules::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::OnceCell;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use zbus::fdo;
 use zbus::proxy::CacheProperties;
 
@@ -51,7 +56,7 @@ pub(super) async fn system_bus() -> Option<&'static zbus::Connection> {
 }
 
 /// What the helper did, the networks bypassed, and `(network, reason)` for the others.
-type RefreshReply = (String, Vec<String>, Vec<(String, String)>);
+pub(super) type RefreshReply = (String, Vec<String>, Vec<(String, String)>);
 
 #[zbus::proxy(
     interface = "net.openvpn.v3.killswitch",
@@ -78,10 +83,6 @@ pub trait KillSwitch {
     fn RefreshRules(&self) -> zbus::Result<String>;
 
     fn RemoveRules(&self) -> zbus::Result<()>;
-
-    fn SetBypassCidrs(&self, cidrs: Vec<String>) -> zbus::Result<()>;
-
-    fn ClearBypassCidrs(&self) -> zbus::Result<()>;
 
     fn ValidateBypassCidrs(&self, cidrs: Vec<String>) -> zbus::Result<Vec<String>>;
 
@@ -121,7 +122,7 @@ pub(super) async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwi
         .await
 }
 
-/// Whether the last [`helper_missing`] got no answer, which has been logged then.
+/// Whether the last [`lookup`] got no answer, which has been logged then.
 static LOOKUP_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// True only when dbus-daemon answers that it can't start the helper — i.e. no
@@ -132,6 +133,15 @@ static LOOKUP_FAILED: AtomicBool = AtomicBool::new(false);
 /// If the daemon can't be asked the helper is not taken for missing (I3): the
 /// caller goes on, and the call to the helper succeeds or reports its own error.
 pub async fn helper_missing(conn: &zbus::Connection) -> bool {
+    lookup(conn).await.unwrap_or(false)
+}
+
+/// The same for whoever only wants to know. `None`: the daemon can't be asked.
+pub async fn is_helper_missing() -> Option<bool> {
+    lookup(system_bus().await?).await
+}
+
+async fn lookup(conn: &zbus::Connection) -> Option<bool> {
     let names = match fdo::DBusProxy::new(conn).await {
         Ok(dbus) => dbus.list_activatable_names().await,
         Err(e) => Err(e.into()),
@@ -139,7 +149,7 @@ pub async fn helper_missing(conn: &zbus::Connection) -> bool {
     match names {
         Ok(names) => {
             LOOKUP_FAILED.store(false, Ordering::Relaxed);
-            !names.iter().any(|n| n.as_str() == BUS_NAME)
+            Some(!names.iter().any(|n| n.as_str() == BUS_NAME))
         }
         Err(e) => {
             // Also asked with every poll: say it once, until it works again.
@@ -149,10 +159,13 @@ pub async fn helper_missing(conn: &zbus::Connection) -> bool {
                     e
                 );
             }
-            false
+            None
         }
     }
 }
+
+/// Whether the last [`add_rules`] found no helper, which has been logged then.
+static ADD_FOUND_NONE: AtomicBool = AtomicBool::new(false);
 
 /// Ask the helper to apply kill-switch rules covering the given tunnel
 /// interfaces and VPN server IPs. Idempotent — the helper replaces any existing
@@ -171,14 +184,18 @@ pub async fn add_rules(
         .await
         .ok_or_else(|| anyhow::anyhow!("system bus unavailable"))?;
     if helper_missing(conn).await {
-        warn!(
-            "kill-switch: helper not installed (bus name '{}' is not activatable; \
-             check that the helper package is installed and `systemctl reload dbus` \
-             has been run) — rules NOT applied",
-            BUS_NAME
-        );
+        // Perhaps with every poll: say it once, until it is there again.
+        if !ADD_FOUND_NONE.swap(true, Ordering::Relaxed) {
+            warn!(
+                "kill-switch: helper not installed (bus name '{}' is not activatable; \
+                 check that the helper package is installed and `systemctl reload dbus` \
+                 has been run) — rules NOT applied",
+                BUS_NAME
+            );
+        }
         return Ok(false);
     }
+    ADD_FOUND_NONE.store(false, Ordering::Relaxed);
     // From now on these are the ones that should be up, even if loading them fails.
     rules().wanted((interfaces.clone(), vpn_server_ips.clone(), allow_lan));
     let proxy = build_proxy(conn).await?;
@@ -266,203 +283,25 @@ pub async fn remove_rules() -> bool {
     }
 }
 
-/// Ask the helper to replace its bypass CIDR list with `cidrs` (replace-all
-/// semantics per S22 T4 D3). The helper canonicalises and validates each
-/// entry at the trust boundary — invalid entries cause the whole call to
-/// fail with `InvalidArgs` and the prior list is preserved.
-///
-/// Returns `false` when the helper package is not installed or the call
-/// fails; `true` when the helper accepted the list.
-pub async fn set_bypass_cidrs(cidrs: Vec<String>) -> bool {
-    let Some(conn) = system_bus().await else {
-        return false;
-    };
-    if helper_missing(conn).await {
-        warn!("kill-switch: helper not installed — bypass CIDR list NOT applied");
-        return false;
-    }
-    let proxy = match build_proxy(conn).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("kill-switch: proxy build failed: {}", e);
-            return false;
-        }
-    };
-    match proxy.SetBypassCidrs(cidrs).await {
-        Ok(()) => {
-            info!("kill-switch: bypass CIDR list set");
-            true
-        }
-        Err(e) => {
-            warn!("kill-switch: SetBypassCidrs failed: {}", e);
-            false
-        }
-    }
-}
+/// Which helper it is, by its unique name on the bus: another one after each start, and it
+/// knows nothing of what the one before was told. `None`: none is running.
+pub type HelperId = Option<String>;
 
-/// Ask the helper to dry-run validate `cidrs` — same rules `SetBypassCidrs`
-/// applies (loopback / multicast / link-local / unspecified / `/0`
-/// rejection, host-bit masking, dedup after canonicalization, max-count
-/// ceiling) but with NO state mutation. The helper's canonical form (or
-/// helper-side rejection message) is what the GUI shows the user before
-/// they commit the list via Save.
-///
-/// Returns `Ok(canonical_list)` on accept, `Err(diagnostic)` on reject.
-/// When the helper package is not installed, returns
-/// `Err("helper not installed")` — the GUI's "Helper not installed" hint
-/// label is the user-facing surface for that state; this string is just
-/// a fallback so live validation does not silently accept invalid input
-/// when helper validation cannot run.
-pub async fn validate_bypass_cidrs(cidrs: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(conn) = system_bus().await else {
-        return Err("system bus unavailable".to_string());
-    };
-    if helper_missing(conn).await {
-        return Err("helper not installed".to_string());
-    }
-    let proxy = build_proxy(conn)
+/// Ask the bus which helper is running. Doesn't start one.
+pub async fn helper_id() -> anyhow::Result<HelperId> {
+    let conn = system_bus()
         .await
-        .map_err(|e| format!("proxy build failed: {e}"))?;
-    proxy
-        .ValidateBypassCidrs(cidrs)
-        .await
-        .map_err(|e| extract_diagnostic(&e))
+        .ok_or_else(|| anyhow::anyhow!("system bus unavailable"))?;
+    owner(conn).await
 }
 
-/// Strip zbus's "InvalidArgs: " prefix from helper's diagnostic message
-/// so the UI shows the same text the helper logs would show on a real
-/// `SetBypassCidrs` reject. Falls back to the raw zbus Display on any
-/// other error kind.
-fn extract_diagnostic(err: &zbus::Error) -> String {
-    let raw = err.to_string();
-    raw.strip_prefix("InvalidArgs: ")
-        .map(str::to_string)
-        .unwrap_or(raw)
-}
-
-/// Ask the helper to clear its bypass CIDR list. Idempotent — safe to call
-/// even if the list is already empty. No-op when the helper isn't installed.
-pub async fn clear_bypass_cidrs() {
-    let Some(conn) = system_bus().await else {
-        return;
-    };
-    if helper_missing(conn).await {
-        return;
-    }
-    let proxy = match build_proxy(conn).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("kill-switch: proxy build failed: {}", e);
-            return;
-        }
-    };
-    match proxy.ClearBypassCidrs().await {
-        Ok(()) => info!("kill-switch: bypass CIDR list cleared"),
-        Err(e) => warn!("kill-switch: ClearBypassCidrs failed: {}", e),
-    }
-}
-
-/// Per-CIDR outcome of an `ApplyBypassRoutes` call. `applied` lists CIDRs
-/// for which `ip rule add` succeeded; `failed` carries `(cidr, reason)` for
-/// ones that did not. System-wide apply failures (helper missing, gateway
-/// capture, rp_filter, table populate) surface as `None` from the wrapper —
-/// the caller renders those as `BypassState::Failed`.
-#[derive(Debug, Clone)]
-pub struct BypassApplyOutcome {
-    pub applied: Vec<String>,
-    pub failed: Vec<(String, String)>,
-}
-
-/// Ask the helper to install bypass routing (ip rules + secondary table +
-/// conntrack flush). The helper captures the pre-VPN gateway at apply-time
-/// (ephemeral, network-bound TTL). Must be preceded by `set_bypass_cidrs`
-/// so the helper has a CIDR list to route.
-///
-/// Returns `None` when the helper is absent, the proxy fails, or the call
-/// fails entirely (system-wide apply error). Returns `Some` with per-CIDR
-/// granularity for partial-success cases.
-pub async fn apply_bypass_routes() -> Option<BypassApplyOutcome> {
-    let conn = system_bus().await?;
-    if helper_missing(conn).await {
-        warn!("kill-switch: helper not installed — bypass routes NOT applied");
-        return None;
-    }
-    let proxy = match build_proxy(conn).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("kill-switch: proxy build failed: {}", e);
-            return None;
-        }
-    };
-    match proxy.ApplyBypassRoutes().await {
-        Ok((applied, failed)) => {
-            info!(
-                applied = applied.len(),
-                failed = failed.len(),
-                "kill-switch: bypass routes applied"
-            );
-            Some(BypassApplyOutcome { applied, failed })
-        }
-        Err(e) => {
-            warn!("kill-switch: ApplyBypassRoutes failed: {}", e);
-            None
-        }
-    }
-}
-
-/// What came of [`refresh_bypass_routes`].
-#[derive(Debug, Clone)]
-pub enum BypassRefresh {
-    /// Nothing was done: the routes are right, or it can't be told right now.
-    Nothing,
-    /// The routes were made again.
-    Renewed(BypassApplyOutcome),
-    /// They had to be made again, but that failed: there may be none now.
-    Failed,
-    /// The helper knows of no routes: it has started since they were applied.
-    Forgotten,
-}
-
-/// Whether the last `RefreshBypassRoutes` failed, which has been logged then.
-static REFRESH_FAILED: AtomicBool = AtomicBool::new(false);
-
-/// Ask the helper to renew the bypass routes if the network has changed or if they
-/// are gone. Harmless at any time.
-pub async fn refresh_bypass_routes() -> BypassRefresh {
-    let Some(conn) = system_bus().await else {
-        return BypassRefresh::Nothing;
-    };
-    if helper_missing(conn).await {
-        return BypassRefresh::Nothing;
-    }
-    let reply = match build_proxy(conn).await {
-        Ok(proxy) => proxy.RefreshBypassRoutes().await,
-        Err(e) => Err(e),
-    };
-    // Asked with every poll: say it once, until it works again.
-    let first = reply.is_err() && !REFRESH_FAILED.load(Ordering::Relaxed);
-    REFRESH_FAILED.store(reply.is_err(), Ordering::Relaxed);
-    if let Err(e) = &reply
-        && first
-    {
-        warn!("kill-switch: RefreshBypassRoutes failed: {}", e);
-    }
-    refresh_outcome(reply)
-}
-
-/// Pure (I6).
-fn refresh_outcome(reply: zbus::Result<RefreshReply>) -> BypassRefresh {
-    match reply {
-        Ok((what, applied, failed)) if what == "renewed" => {
-            BypassRefresh::Renewed(BypassApplyOutcome { applied, failed })
-        }
-        Ok((what, _, _)) if what == "none" => BypassRefresh::Forgotten,
-        // `unchanged`, `unknown`, or a word this app doesn't know.
-        Ok(_) => BypassRefresh::Nothing,
-        // The helper's own error for a renewal that failed. Any other, e.g. from a
-        // helper that is too old or gone, says nothing about the routes.
-        Err(e) if is_helper_failure(&e) => BypassRefresh::Failed,
-        Err(_) => BypassRefresh::Nothing,
+/// Body of [`helper_id`].
+pub(super) async fn owner(conn: &zbus::Connection) -> anyhow::Result<HelperId> {
+    let bus = fdo::DBusProxy::new(conn).await?;
+    match bus.get_name_owner(BUS_NAME.try_into()?).await {
+        Ok(name) => Ok(Some(name.to_string())),
+        Err(fdo::Error::NameHasNoOwner(_)) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -475,100 +314,36 @@ pub(super) fn is_helper_failure(err: &zbus::Error) -> bool {
     }
 }
 
-/// Drift between the desired bypass CIDR list and the live nft sets, as
-/// reported by `VerifyBypassSet`. `v4_missing`/`v6_missing` = desired-but-
-/// not-live (the leak); `extra` = live-but-not-desired (tamper-add). Empty
-/// vectors across the board means the live sets match exactly.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BypassDriftReport {
-    pub v4_missing: Vec<String>,
-    pub v6_missing: Vec<String>,
-    pub extra: Vec<String>,
-}
-
-impl BypassDriftReport {
-    /// True when no leak and no tamper — the live sets match the desired list.
-    pub fn is_clean(&self) -> bool {
-        self.v4_missing.is_empty() && self.v6_missing.is_empty() && self.extra.is_empty()
-    }
-}
-
-/// Whether the last `VerifyBypassSet` failed, which has been logged then.
-static VERIFY_FAILED: AtomicBool = AtomicBool::new(false);
-
-/// Ask the helper to diff the live nft bypass sets against the desired lists
-/// and return the drift. Read-only — does not re-apply or mutate state.
-///
-/// Returns `None` when the helper is absent, the proxy fails, or the call
-/// errors (treated as "verify unavailable this cycle — skip, don't alarm").
-/// The GUI polls this periodically while connected + bypass-on; a `Some`
-/// report with `missing_count() > 0` surfaces drift to the tray + a
-/// persistent notification. Old helpers pre-S38 lack the method → the call
-/// errors → we log once (graceful no-op).
-pub async fn verify_bypass_set(
-    desired_v4: Vec<String>,
-    desired_v6: Vec<String>,
-) -> Option<BypassDriftReport> {
-    let conn = system_bus().await?;
-    if helper_missing(conn).await {
-        return None;
-    }
-    let proxy = build_proxy(conn).await.ok()?;
-    match proxy.VerifyBypassSet(desired_v4, desired_v6).await {
-        Ok((v4_missing, v6_missing, extra)) => {
-            VERIFY_FAILED.store(false, Ordering::Relaxed);
-            let report = BypassDriftReport {
-                v4_missing,
-                v6_missing,
-                extra,
-            };
-            if !report.is_clean() {
-                // Repeats with every poll; the poller reports the change.
-                debug!(
-                    v4_missing = report.v4_missing.len(),
-                    v6_missing = report.v6_missing.len(),
-                    extra = report.extra.len(),
-                    "kill-switch: bypass-set drift detected"
-                );
-            }
-            Some(report)
-        }
-        Err(e) => {
-            // Asked with every poll: say it once, until it works again.
-            if !VERIFY_FAILED.swap(true, Ordering::Relaxed) {
-                warn!("kill-switch: VerifyBypassSet failed: {}", e);
-            }
-            None
-        }
-    }
-}
-
-/// Ask the helper to tear down bypass routing (ip rules + secondary table).
-/// Idempotent — safe to call even if no routes are installed. No-op when
-/// the helper isn't installed.
-pub async fn remove_bypass_routes() {
-    let Some(conn) = system_bus().await else {
-        return;
-    };
-    if helper_missing(conn).await {
-        return;
-    }
-    let proxy = match build_proxy(conn).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("kill-switch: proxy build failed: {}", e);
-            return;
-        }
-    };
-    match proxy.RemoveBypassRoutes().await {
-        Ok(()) => info!("kill-switch: bypass routes removed"),
-        Err(e) => warn!("kill-switch: RemoveBypassRoutes failed: {}", e),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stands in for the bus daemon, which knows who owns a name.
+    struct Daemon(fdo::Result<String>);
+
+    #[zbus::interface(name = "org.freedesktop.DBus")]
+    impl Daemon {
+        fn get_name_owner(&self, name: &str) -> fdo::Result<String> {
+            assert_eq!(name, BUS_NAME);
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_helper_that_does_not_run_is_told_from_no_answer() {
+        let owner_by = |daemon| {
+            crate::dbus::stand_in::with_service(
+                |bus| bus.serve_at("/org/freedesktop/DBus", daemon),
+                |conn| async move { owner(&conn).await },
+            )
+        };
+        let runs = owner_by(Daemon(Ok(":1.42".into())));
+        assert_eq!(runs.unwrap().as_deref(), Some(":1.42"));
+        let gone = fdo::Error::NameHasNoOwner("no".into());
+        assert_eq!(owner_by(Daemon(Err(gone))).unwrap(), None);
+        let denied = fdo::Error::AccessDenied("no".into());
+        assert!(owner_by(Daemon(Err(denied))).is_err());
+    }
 
     /// Stands in for dbus-daemon; `None` makes it fail.
     struct FakeDaemon(Option<Vec<String>>);
@@ -582,21 +357,24 @@ mod tests {
         }
     }
 
-    fn missing_according_to(daemon: FakeDaemon) -> bool {
+    /// For those that need the helper, and for the one that only wants to know.
+    fn missing_according_to(daemon: FakeDaemon) -> (bool, Option<bool>) {
         crate::dbus::stand_in::with_service(
             |bus| bus.serve_at("/org/freedesktop/DBus", daemon),
-            |conn| async move { helper_missing(&conn).await },
+            |conn| async move { (helper_missing(&conn).await, lookup(&conn).await) },
         )
     }
 
     #[test]
     fn helper_is_missing_only_if_the_bus_says_so() {
         let names = |n: &[&str]| FakeDaemon(Some(n.iter().map(|s| s.to_string()).collect()));
-        assert!(!missing_according_to(names(&["org.a", BUS_NAME])));
-        assert!(missing_according_to(names(&["org.a"])));
-        assert!(missing_according_to(names(&[])));
+        let there = missing_according_to(names(&["org.a", BUS_NAME]));
+        assert_eq!(there, (false, Some(false)));
+        for without in [&["org.a"][..], &[]] {
+            assert_eq!(missing_according_to(names(without)), (true, Some(true)));
+        }
         // No answer is not "missing": the rules must still be tried.
-        assert!(!missing_according_to(FakeDaemon(None)));
+        assert_eq!(missing_according_to(FakeDaemon(None)), (false, None));
     }
 
     /// Compile-time sanity: const strings match the helper's published interface.
@@ -620,64 +398,6 @@ mod tests {
         assert!(!is_unknown_method(&zbus::Error::Failure(
             "UnknownMethod".into()
         )));
-    }
-
-    /// Stands in for the helper.
-    struct FakeHelper(fdo::Result<RefreshReply>);
-
-    #[zbus::interface(name = "net.openvpn.v3.killswitch")]
-    impl FakeHelper {
-        #[zbus(name = "RefreshBypassRoutes")]
-        fn refresh(&self) -> fdo::Result<RefreshReply> {
-            self.0.clone()
-        }
-    }
-
-    struct OldHelper;
-
-    #[zbus::interface(name = "net.openvpn.v3.killswitch")]
-    impl OldHelper {
-        #[zbus(name = "RemoveBypassRoutes")]
-        fn remove(&self) {}
-    }
-
-    fn refreshed_by(helper: impl zbus::object_server::Interface) -> BypassRefresh {
-        crate::dbus::stand_in::with_service(
-            |bus| bus.serve_at(OBJECT_PATH, helper),
-            |conn| async move {
-                let proxy = build_proxy(&conn).await.unwrap();
-                refresh_outcome(proxy.RefreshBypassRoutes().await)
-            },
-        )
-    }
-
-    #[test]
-    fn only_a_failed_renewal_means_that_the_routes_are_gone() {
-        let answer = |what: &str| FakeHelper(Ok((what.into(), vec![], vec![])));
-        for nothing in ["unchanged", "unknown", "something new"] {
-            assert!(matches!(
-                refreshed_by(answer(nothing)),
-                BypassRefresh::Nothing
-            ));
-        }
-        let none = refreshed_by(answer("none"));
-        assert!(matches!(none, BypassRefresh::Forgotten));
-        let failed = FakeHelper(Err(fdo::Error::Failed("gateway capture".into())));
-        assert!(matches!(refreshed_by(failed), BypassRefresh::Failed));
-        assert!(matches!(refreshed_by(OldHelper), BypassRefresh::Nothing));
-        let denied = FakeHelper(Err(fdo::Error::AccessDenied("no".into())));
-        assert!(matches!(refreshed_by(denied), BypassRefresh::Nothing));
-    }
-
-    #[test]
-    fn a_renewal_says_what_is_bypassed_and_what_is_not() {
-        let failed = vec![("2001:db8::/32".to_string(), "no IPv6".to_string())];
-        let reply = ("renewed".into(), vec!["10.0.0.0/8".into()], failed.clone());
-        let BypassRefresh::Renewed(outcome) = refreshed_by(FakeHelper(Ok(reply))) else {
-            panic!("not renewed");
-        };
-        assert_eq!(outcome.applied, ["10.0.0.0/8"]);
-        assert_eq!(outcome.failed, failed);
     }
 
     #[test]

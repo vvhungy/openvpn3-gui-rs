@@ -106,10 +106,11 @@ mod tests {
     }
 
     #[test]
-    fn bypass_is_live_false_for_off_and_failed() {
+    fn bypass_is_live_false_without_a_set_to_compare() {
         use crate::tray::BypassState;
         assert!(!bypass_is_live(&BypassState::Off));
         assert!(!bypass_is_live(&BypassState::Failed));
+        assert!(!bypass_is_live(&BypassState::StillOn));
     }
 
     #[test]
@@ -212,5 +213,6 @@ mod tests {
         use crate::tray::BypassState;
         assert!(drift_transition(&BypassState::Off, 1, 0).is_none());
         assert!(drift_transition(&BypassState::Failed, 1, 0).is_none());
+        assert!(drift_transition(&BypassState::StillOn, 1, 0).is_none());
     }
 }

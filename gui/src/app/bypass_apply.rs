@@ -1,20 +1,145 @@
-//! Shared post-apply tray + notification handling for `apply_bypass_routes`.
+//! The split-tunnel routes: applying them, keeping them right, removing them, and what
+//! the tray and the notifications say about it.
 //!
-//! After that the routes are kept right by [`refresh_bypass`].
+//! Whatever happens, [`settle_bypass`] brings the helper, the routes and the kill-switch
+//! rules in line with the list in the settings. What there is to do is decided in [`mod@plan`],
+//! from what the app knows, so an event that comes at a bad moment, or a call that fails,
+//! is made up for by the next one, at the latest by the regular check.
 //!
-//! Three sites call the helper to install bypass routes (cold-start re-apply,
-//! mid-session preferences toggle, status-change connect glue). Each must:
-//!   1. translate the `Option<BypassApplyOutcome>` to a `BypassState`,
-//!   2. update the tray,
-//!   3. fire the matching notification (success / partial / system-fail).
-//!
-//! Centralising the mapping keeps tray label, notification, and log line in
-//! sync across call sites.
+//! One at a time, see [`TURN`]. The sequence works on a [`World`]: the helper and the tray,
+//! or the stand-in of `order_tests`, which runs overlapping events in every order.
 
+#[cfg(test)]
+mod order_tests;
+mod plan;
+
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::{info, warn};
 
-use crate::dbus::killswitch::{BypassApplyOutcome, BypassRefresh};
+use crate::dbus::killswitch::{self, BypassApplyOutcome, BypassRefresh, HelperId};
 use crate::tray::{BypassState, VpnTray};
+
+pub(crate) use plan::Why;
+use plan::{Known, Now, Routes, Told, plan};
+
+/// Orders the changes: held from the first call to the helper until the tray shows what came
+/// of it. The helper has a queue of its own, but without this one the tray could end up with
+/// the older of two changes, e.g. "Off" for a VPN that connected during a removal.
+///
+/// Whoever holds it may wait for the lock of the kill-switch rules, never the other way
+/// round.
+type Turn = Mutex<Known>;
+
+static TURN: Turn = Mutex::const_new(Known::NOTHING);
+
+/// What the sequence works on.
+trait World {
+    fn state(&self) -> BypassState;
+    fn set_state(&self, state: BypassState);
+    fn is_vpn_up(&self) -> bool;
+    /// Whether kill-switch rules may be up.
+    fn are_rules_up(&self) -> bool;
+    /// Whether the last load of them failed. The regular check tries again.
+    fn are_rules_failing(&self) -> bool;
+    /// The networks to bypass, from the settings.
+    fn list(&self) -> Vec<String>;
+
+    /// The calls to the helper: see the functions of `dbus::killswitch`.
+    async fn helper(&self) -> anyhow::Result<HelperId>;
+    async fn set_list(&self, cidrs: Vec<String>) -> Option<HelperId>;
+    async fn apply(&self) -> Option<BypassApplyOutcome>;
+    async fn refresh(&self) -> BypassRefresh;
+    async fn remove(&self) -> bool;
+    /// Load the kill-switch rules again with the list the helper has. Returns whether there
+    /// are any then. Also waits for a load that is under way.
+    async fn reload_rules(&self) -> anyhow::Result<bool>;
+
+    fn tell(&self, outcome: Option<BypassApplyOutcome>, why: Why);
+    fn tell_rules_behind(&self, error: anyhow::Error);
+    fn tell_rules_loaded(&self);
+    /// Close the notification about the state before.
+    fn withdraw(&self);
+}
+
+/// The real one.
+struct App<'a> {
+    dbus: &'a zbus::Connection,
+    tray: &'a ksni::blocking::Handle<VpnTray>,
+}
+
+impl World for App<'_> {
+    fn state(&self) -> BypassState {
+        let state = self.tray.update(|t| t.bypass_state.clone());
+        state.unwrap_or(BypassState::Off)
+    }
+
+    fn set_state(&self, state: BypassState) {
+        self.tray.update(move |t| t.bypass_state = state);
+    }
+
+    fn is_vpn_up(&self) -> bool {
+        self.tray
+            .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
+            .unwrap_or(false)
+    }
+
+    fn are_rules_up(&self) -> bool {
+        killswitch::rules_active()
+    }
+
+    fn are_rules_failing(&self) -> bool {
+        let failing = |t: &mut VpnTray| t.firewall_problem.is_some();
+        self.tray.update(failing).unwrap_or(false)
+    }
+
+    fn list(&self) -> Vec<String> {
+        let settings = crate::settings::Settings::new();
+        crate::settings::enabled_cidrs(&settings.bypass_cidrs(), &settings.bypass_cidrs_disabled())
+    }
+
+    async fn helper(&self) -> anyhow::Result<HelperId> {
+        killswitch::helper_id().await
+    }
+
+    async fn set_list(&self, cidrs: Vec<String>) -> Option<HelperId> {
+        killswitch::set_bypass_cidrs(cidrs).await
+    }
+
+    async fn apply(&self) -> Option<BypassApplyOutcome> {
+        killswitch::apply_bypass_routes().await
+    }
+
+    async fn refresh(&self) -> BypassRefresh {
+        killswitch::refresh_bypass_routes().await
+    }
+
+    async fn remove(&self) -> bool {
+        killswitch::remove_bypass_routes().await
+    }
+
+    async fn reload_rules(&self) -> anyhow::Result<bool> {
+        super::status_handler::reload_if_up(self.dbus, self.tray).await
+    }
+
+    fn tell(&self, outcome: Option<BypassApplyOutcome>, why: Why) {
+        report_outcome(outcome, why);
+    }
+
+    fn tell_rules_behind(&self, error: anyhow::Error) {
+        warn!("kill-switch: the bypass list isn't in the rules: {}", error);
+        crate::dialogs::show_killswitch_failed_notification(&format!(
+            "Firewall rules could not be updated: {error}"
+        ));
+    }
+
+    fn tell_rules_loaded(&self) {
+        super::status_handler::tell_applied(self.tray);
+    }
+
+    fn withdraw(&self) {
+        crate::dialogs::withdraw_bypass_notification();
+    }
+}
 
 /// Map a bypass-apply outcome to the tray state.
 ///
@@ -27,10 +152,6 @@ use crate::tray::{BypassState, VpnTray};
 fn outcome_to_state(outcome: &Option<BypassApplyOutcome>) -> BypassState {
     match outcome {
         None => BypassState::Failed,
-        Some(out) if out.failed.is_empty() => BypassState::Active {
-            applied: out.applied.len(),
-            failed: 0,
-        },
         Some(out) => BypassState::Active {
             applied: out.applied.len(),
             failed: out.failed.len(),
@@ -38,26 +159,12 @@ fn outcome_to_state(outcome: &Option<BypassApplyOutcome>) -> BypassState {
     }
 }
 
-/// Update tray + send the matching notification for a bypass-apply outcome.
-///
-/// `context` is a short string logged on failure paths so the journal shows
-/// which call site reported (e.g. "startup re-apply", "preferences toggle").
-pub(crate) fn apply_bypass_outcome_to_tray(
-    tray: &ksni::blocking::Handle<VpnTray>,
-    outcome: Option<BypassApplyOutcome>,
-    context: &str,
-) {
-    let state = outcome_to_state(&outcome);
-    tray.update(move |t| t.bypass_state = state);
-    report_outcome(outcome, context);
-}
-
 /// The log line and the notification for a bypass-apply outcome.
-fn report_outcome(outcome: Option<BypassApplyOutcome>, context: &str) {
+fn report_outcome(outcome: Option<BypassApplyOutcome>, why: Why) {
     match outcome {
         Some(out) if out.failed.is_empty() => {
             let applied = out.applied.len();
-            info!(applied, context, "bypass routing: all applied");
+            info!(applied, ?why, "bypass routing: all applied");
             crate::dialogs::show_bypass_active_notification(applied);
         }
         Some(out) => {
@@ -66,59 +173,173 @@ fn report_outcome(outcome: Option<BypassApplyOutcome>, context: &str) {
             warn!(
                 applied,
                 failed = failed_count,
-                context,
+                ?why,
                 "bypass routing: partial apply"
             );
             crate::dialogs::show_bypass_partial_notification(applied, out.failed);
         }
         None => {
-            warn!(context, "bypass routing: system-wide apply failed");
+            warn!(?why, "bypass routing: system-wide apply failed");
             crate::dialogs::show_bypass_failed_notification();
         }
     }
 }
 
-/// Have the helper renew the bypass routes if the network has changed or they are gone,
-/// and show it if that made a difference. Also without a connected VPN: the routes stay
-/// while it is paused, or after a drop.
-pub(crate) async fn refresh_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
-    let in_use = |t: &VpnTray| may_have_routes(&t.bypass_state);
-    if !tray.update(|t| in_use(t)).unwrap_or(false) {
-        return;
-    }
-    let outcome = match crate::dbus::killswitch::refresh_bypass_routes().await {
-        BypassRefresh::Nothing => return,
-        BypassRefresh::Renewed(outcome) => Some(outcome),
-        BypassRefresh::Failed => None,
-        BypassRefresh::Forgotten => {
-            let again = tray.update(|t| {
-                let connected = t.sessions.values().any(|s| s.status.is_connected());
-                needs_apply_again(&t.bypass_state, connected)
-            });
-            if again.unwrap_or(false) {
-                let settings = crate::settings::Settings::new();
-                let cidrs = crate::settings::enabled_cidrs(
-                    &settings.bypass_cidrs(),
-                    &settings.bypass_cidrs_disabled(),
-                );
-                apply_bypass(tray, cidrs, "helper restarted").await;
+/// Bring split tunneling in line with the settings, and show what came of it. For every
+/// event that matters to it, and regularly.
+pub(crate) async fn settle_bypass(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    why: Why,
+) {
+    settle(&App { dbus, tray }, &TURN, why).await;
+}
+
+/// Body of [`settle_bypass`].
+async fn settle(world: &impl World, turn: &Turn, why: Why) {
+    let mut known = turn.lock().await;
+    meet_helper(world, &mut known).await;
+    // Asked now: much may have happened during the wait.
+    let wanted = world.list();
+    let state = world.state();
+    let now = Now {
+        why,
+        wanted: &wanted,
+        vpn_up: world.is_vpn_up(),
+        rules_up: world.are_rules_up(),
+        state: &state,
+    };
+    let plan = plan(&known, now);
+    let mut given = true;
+    if plan.give {
+        given = match world.set_list(wanted.clone()).await {
+            Some(helper) => {
+                known.gave(helper, wanted.clone());
+                true
             }
-            return;
+            None => {
+                known.given = None;
+                false
+            }
+        };
+    }
+    if given && why == Why::Check && world.are_rules_failing() {
+        // The regular check of the rules has just tried, and does so again next time. They
+        // stay behind until that works.
+    } else if given {
+        // Before the routes, or the drift check would find them without their rules.
+        bring_rules_up_to_date(world, &mut known).await;
+    } else if now.rules_up
+        && plan.routes != Routes::Make
+        && known.helper.is_some()
+        && known.told_rules == Told::Nothing
+    {
+        // Otherwise the routes fail, too, or the rules are gone with the helper. That is
+        // told where it is found out.
+        known.told_rules = Told::NotSent;
+        world.tell_rules_behind(anyhow::anyhow!(
+            "the split tunneling networks could not be sent"
+        ));
+    }
+    let make = match plan.routes {
+        Routes::Leave => false,
+        Routes::Compare => compare(world, &mut known, &wanted, why).await,
+        Routes::Make => true,
+        Routes::Remove => {
+            remove_routes(world, &mut known).await;
+            false
         }
     };
-    let new = outcome_to_state(&outcome);
-    let news = tray.update(move |t| {
-        // Split tunneling may have been turned off during the call.
-        if !in_use(t) {
+    if make {
+        let outcome = if given { world.apply().await } else { None };
+        show_made(world, &mut known, wanted, outcome, why);
+    }
+}
+
+/// Forget what was about another helper than there is now. Without an answer it is taken for
+/// the same.
+async fn meet_helper(world: &impl World, known: &mut Known) {
+    if let Ok(helper) = world.helper().await {
+        known.meet(helper);
+    }
+}
+
+/// Load the rules again if they were made with another list than the helper has now.
+async fn bring_rules_up_to_date(world: &impl World, known: &mut Known) {
+    if !known.rules_behind {
+        return;
+    }
+    let told = std::mem::take(&mut known.told_rules);
+    match world.reload_rules().await {
+        Ok(are_up) => {
+            known.rules_behind = false;
+            if told == Told::NotSent && are_up {
+                world.tell_rules_loaded();
+            }
+        }
+        Err(e) => {
+            known.told_rules = Told::NotLoaded;
+            if told == Told::Nothing {
+                world.tell_rules_behind(e);
+            }
+        }
+    }
+}
+
+/// Have the helper compare the routes, and renew them if the network has changed or they
+/// are gone. Returns whether they have to be made: the helper has the list by now, but it
+/// is content with routes for the one before.
+async fn compare(world: &impl World, known: &mut Known, wanted: &[String], why: Why) -> bool {
+    let has_list = known.given.as_deref() == Some(wanted);
+    let outcome = match world.refresh().await {
+        BypassRefresh::Nothing => return false,
+        BypassRefresh::Unchanged => return has_list && known.made_for.as_deref() != Some(wanted),
+        // It has just started.
+        BypassRefresh::Forgotten => {
+            known.made_for = None;
             return false;
         }
-        let (state, news) = after_refresh(&t.bypass_state, new);
-        t.bypass_state = state;
-        news
-    });
-    if news.unwrap_or(false) {
-        report_outcome(outcome, "network change");
+        // Made of a list that isn't the user's.
+        BypassRefresh::Renewed(_) if !has_list => {
+            known.made_for = None;
+            return false;
+        }
+        BypassRefresh::Renewed(outcome) => Some(outcome),
+        BypassRefresh::Failed => None,
+    };
+    known.made_for = outcome.is_some().then(|| wanted.to_vec());
+    let (state, news) = after_refresh(&world.state(), outcome_to_state(&outcome));
+    world.set_state(state);
+    if news {
+        world.tell(outcome, why);
     }
+    false
+}
+
+/// Show what came of making the routes for `wanted`.
+fn show_made(
+    world: &impl World,
+    known: &mut Known,
+    wanted: Vec<String>,
+    outcome: Option<BypassApplyOutcome>,
+    why: Why,
+) {
+    known.made_for = outcome.is_some().then_some(wanted);
+    let (before, now) = (world.state(), outcome_to_state(&outcome));
+    let news = why.is_awaited() || is_news(&before, &now);
+    world.set_state(now);
+    if news {
+        world.tell(outcome, why);
+    }
+}
+
+/// Remove the routes and show what came of it: the tray row, and no toast left over from
+/// before.
+async fn remove_routes(world: &impl World, known: &mut Known) {
+    known.made_for = None;
+    let state = after_removal(world.remove().await);
+    world.set_state(state);
+    world.withdraw();
 }
 
 /// The tray state after the routes were made again with the result `new`, and whether
@@ -142,66 +363,65 @@ fn after_refresh(current: &BypassState, new: BypassState) -> (BypassState, bool)
     }
 }
 
-/// Whether to apply the routes again that the helper has forgotten. Without a connected
-/// VPN they are just being removed, or not needed. After a failure it would fail with
-/// every poll, and tell the user each time. Pure (I6).
-fn needs_apply_again(state: &BypassState, connected: bool) -> bool {
-    connected
-        && matches!(
-            state,
-            BypassState::Active { .. } | BypassState::Drifted { .. }
-        )
+/// Whether the user has to hear that the routes were applied again. Not if it fails as
+/// before: that would come with every check. Pure (I6).
+fn is_news(before: &BypassState, now: &BypassState) -> bool {
+    !(*before == BypassState::Failed && *now == BypassState::Failed)
 }
 
-/// Show split tunneling as off: the tray row, and no toast left over from
-/// before. Every path that turns it off ends here.
-pub(crate) fn set_bypass_off(tray: &ksni::blocking::Handle<VpnTray>) {
-    tray.update(|t| t.bypass_state = BypassState::Off);
-    crate::dialogs::withdraw_bypass_notification();
+/// What the tray shows after a removal; `removed`: no routes are left. Pure (I6).
+fn after_removal(removed: bool) -> BypassState {
+    if removed {
+        BypassState::Off
+    } else {
+        BypassState::StillOn
+    }
 }
 
-/// Whether this app may have routes in place for `state`. Removing them flushes
-/// routing table 100, which other tools may also use, so don't do it on spec.
-/// Pure (I6).
-pub(crate) fn may_have_routes(state: &BypassState) -> bool {
-    !matches!(state, BypassState::Off)
-}
-
-/// Push `cidrs` to the helper and install bypass routing, then reflect the
-/// outcome on the tray + fire the matching notification. Consolidates the
-/// set→apply→outcome sequence that was copy-pasted across the apply sites
-/// (cold-start re-apply, preferences toggle, session-connect glue) — D1.
-///
-/// `context` labels the failure log/notification so the source call site is
-/// identifiable. An empty `cidrs` clears the helper's routes and stored list:
-/// the helper outlives the session, and the next `AddRules` would otherwise
-/// re-allow networks the user removed while disconnected.
-pub(crate) async fn apply_bypass(
+/// Send the list to a helper that has just started, before the rules are loaded: it goes
+/// into them. The caller holds the lock of the rules, so it can't wait for its turn. If
+/// somebody else has it, or this fails, those networks are blocked for now: too much, not
+/// too little. Whoever gives this helper its list later loads the rules again.
+pub(super) async fn give_list_for_rules(
+    dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
-    cidrs: Vec<String>,
-    context: &str,
 ) {
-    if cidrs.is_empty() {
-        if tray
-            .update(|t| may_have_routes(&t.bypass_state))
-            .unwrap_or(false)
-        {
-            crate::dbus::killswitch::remove_bypass_routes().await;
-        }
-        crate::dbus::killswitch::clear_bypass_cidrs().await;
-        set_bypass_off(tray);
+    give_for_rules(&App { dbus, tray }, &TURN).await;
+}
+
+/// Body of [`give_list_for_rules`].
+async fn give_for_rules(world: &impl World, turn: &Turn) {
+    let wanted = world.list();
+    if wanted.is_empty() {
         return;
     }
-    // Gate ApplyBypassRoutes on SetBypassCidrs success — if validation rejects
-    // the list the helper retains its prior state and applying would install
-    // routes for the wrong CIDRs.
-    let set_ok = crate::dbus::killswitch::set_bypass_cidrs(cidrs).await;
-    let outcome = if set_ok {
-        crate::dbus::killswitch::apply_bypass_routes().await
-    } else {
-        None
-    };
-    apply_bypass_outcome_to_tray(tray, outcome, context);
+    if let Ok(mut known) = turn.try_lock()
+        && let Some(helper) = world.set_list(wanted.clone()).await
+    {
+        known.gave(helper, wanted);
+    }
+}
+
+/// The rules have the list of the settings, and it stays so while this is held.
+pub(crate) struct InRules(
+    #[expect(dead_code, reason = "held, not read")] MutexGuard<'static, Known>,
+);
+
+/// Wait until no change is under way. `None`: the rules are known to have another list than
+/// the settings, and the next [`settle_bypass`] sees to it.
+pub(crate) async fn list_in_rules(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> Option<InRules> {
+    in_rules(&App { dbus, tray }, &TURN).await.map(InRules)
+}
+
+/// Body of [`list_in_rules`].
+async fn in_rules<'a>(world: &impl World, turn: &'a Turn) -> Option<MutexGuard<'a, Known>> {
+    let mut known = turn.lock().await;
+    meet_helper(world, &mut known).await;
+    let up_to_date = known.given == Some(world.list()) && !known.rules_behind;
+    up_to_date.then_some(known)
 }
 
 #[cfg(test)]
@@ -216,23 +436,6 @@ mod tests {
                 .map(|pair| (pair[0].to_string(), pair[1].to_string()))
                 .collect(),
         }
-    }
-
-    #[test]
-    fn routes_are_only_removed_if_this_app_may_have_installed_them() {
-        // Removal flushes table 100, which other tools may use too.
-        assert!(!may_have_routes(&BypassState::Off));
-        assert!(may_have_routes(&BypassState::Failed));
-        assert!(may_have_routes(&BypassState::Active {
-            applied: 1,
-            failed: 0
-        }));
-        assert!(may_have_routes(&BypassState::Drifted {
-            missing: 1,
-            extra: 0,
-            prev_applied: 1,
-            prev_failed: 0
-        }));
     }
 
     #[test]
@@ -253,16 +456,26 @@ mod tests {
         assert_eq!(still_failed, (BypassState::Failed, false));
     }
 
+    const ACTIVE: BypassState = BypassState::Active {
+        applied: 1,
+        failed: 0,
+    };
+    const DRIFTED: BypassState = BypassState::Drifted {
+        missing: 1,
+        extra: 0,
+        prev_applied: 1,
+        prev_failed: 0,
+    };
+
     #[test]
-    fn forgotten_routes_are_applied_again_only_if_they_should_be_up() {
-        let active = BypassState::Active {
-            applied: 1,
-            failed: 0,
-        };
-        assert!(needs_apply_again(&active, true));
-        assert!(!needs_apply_again(&active, false));
-        assert!(!needs_apply_again(&BypassState::Off, true));
-        assert!(!needs_apply_again(&BypassState::Failed, true));
+    fn a_failure_that_goes_on_is_told_once_and_its_end_too() {
+        let failed = BypassState::Failed;
+        assert!(!is_news(&failed, &failed));
+        assert!(is_news(&failed, &ACTIVE));
+        for before in [ACTIVE, DRIFTED] {
+            assert!(is_news(&before, &failed));
+            assert!(is_news(&before, &ACTIVE), "the helper has started again");
+        }
     }
 
     #[test]

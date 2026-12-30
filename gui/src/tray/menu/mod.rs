@@ -44,10 +44,13 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     let mut items: Vec<MenuItem<VpnTray>> = Vec::new();
 
     let blocking = tray.is_blocking();
-    let label = if tray.firewall_broken {
+    let label = if tray.firewall_problem.is_some() {
         "⚠️ Kill-switch: Not working".to_string()
     } else if blocking {
         "🔒 Kill-switch: Blocking all traffic".to_string()
+    } else if tray.kill_switch_enabled && tray.helper_missing && !tray.firewall_up {
+        // A helper that still runs keeps its rules, even if its package is gone.
+        "⚠️ Kill-switch: Helper not installed".to_string()
     } else if tray.kill_switch_enabled {
         "🔒 Kill-switch: On".to_string()
     } else {
@@ -80,6 +83,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
         BypassState::Off => "🌐 Split tunnel: Off".to_string(),
         BypassState::Active { applied, failed } => format_bypass_active(*applied, *failed),
         BypassState::Failed => "⚠️ Split tunnel: Apply failed".to_string(),
+        BypassState::StillOn => "⚠️ Split tunnel: Could not be turned off".to_string(),
         BypassState::Drifted { missing, extra, .. } => format_bypass_drifted(*missing, *extra),
     };
     items.push(
@@ -108,7 +112,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     for session in tray.sessions.values() {
         items.push(
             SubMenu {
-                label: session.status_label(tray.firewall_broken),
+                label: session.status_label(tray.firewall_problem.is_some()),
                 submenu: session_submenu(session),
                 ..Default::default()
             }
@@ -211,7 +215,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
 mod tests {
     use super::*;
     use crate::dbus::types::{SessionStatus, StatusMajor, StatusMinor};
-    use crate::tray::indicator::{ConfigInfo, SessionInfo};
+    use crate::tray::indicator::{ConfigInfo, FirewallProblem, SessionInfo};
 
     fn menu_labels(items: &[MenuItem<VpnTray>]) -> Vec<String> {
         items
@@ -312,6 +316,35 @@ mod tests {
         assert_eq!(labels[0], "🔒 Kill-switch: On");
     }
 
+    #[test]
+    fn without_the_helper_the_kill_switch_is_not_shown_as_on() {
+        const MISSING: &str = "⚠️ Kill-switch: Helper not installed";
+        let label = |change: fn(&mut VpnTray)| {
+            let mut tray = make_tray();
+            tray.kill_switch_enabled = true;
+            tray.helper_missing = true;
+            change(&mut tray);
+            menu_labels(&build_menu(&tray)).swap_remove(0)
+        };
+        let connect = |tray: &mut VpnTray| {
+            let vpn = make_session("/s/1", "/c/1", "VPN", StatusMinor::ConnConnected);
+            tray.sessions.insert("/s/1".into(), vpn);
+        };
+        assert_eq!(label(|_| {}), MISSING, "before anything is lost");
+        assert_eq!(label(connect), MISSING);
+        // Whoever hasn't turned it on doesn't need the helper for it.
+        let off = label(|tray| tray.kill_switch_enabled = false);
+        assert_eq!(off, "🔓 Kill-switch: Off");
+        // It was removed after it had loaded the rules, and still runs, or not.
+        let up = label(|tray| tray.firewall_up = true);
+        assert_eq!(up, "🔒 Kill-switch: Blocking all traffic");
+        let gone = label(|tray| {
+            tray.firewall_up = true;
+            tray.firewall_problem = Some(FirewallProblem::Gone);
+        });
+        assert_eq!(gone, "⚠️ Kill-switch: Not working");
+    }
+
     const UNBLOCK: &str = "Unblock Internet";
 
     #[test]
@@ -331,7 +364,7 @@ mod tests {
         let mut tray = make_tray();
         tray.kill_switch_enabled = true;
         tray.firewall_up = true;
-        tray.firewall_broken = true;
+        tray.firewall_problem = Some(FirewallProblem::Gone);
         assert!(!tray.is_blocking());
         let labels = menu_labels(&build_menu(&tray));
         assert_eq!(labels[0], "⚠️ Kill-switch: Not working");
@@ -440,6 +473,14 @@ mod tests {
         tray.bypass_state = BypassState::Failed;
         let labels = menu_labels(&build_menu(&tray));
         assert_eq!(labels[1], "⚠️ Split tunnel: Apply failed");
+    }
+
+    #[test]
+    fn test_bypass_row_routes_that_could_not_be_removed() {
+        let mut tray = make_tray();
+        tray.bypass_state = BypassState::StillOn;
+        let labels = menu_labels(&build_menu(&tray));
+        assert_eq!(labels[1], "⚠️ Split tunnel: Could not be turned off");
     }
 
     #[test]

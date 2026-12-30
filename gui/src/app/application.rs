@@ -106,6 +106,8 @@ impl Application {
             };
             let _ = tray_slot_for_startup.set(tray_handle_clone.clone());
             info!("Tray indicator spawned");
+            let tray = tray_handle_clone.clone();
+            glib::spawn_future_local(async move { super::look_for_helper(&tray).await });
 
             // Register bundled icons so adw::AboutWindow (and any icon-name
             // lookup) finds them both when running from the build directory

@@ -619,31 +619,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_rules_partitions_invalid_cidr() {
-        // Malformed CIDRs fail classify rather than reaching `ip rule add`.
-        // Doesn't need root since classify is pure parsing.
-        let cidrs = vec!["10.0.0.0/8".to_string(), "not-a-cidr".to_string()];
-        let (_applied, failed) = install_rules(&cidrs).await;
-        assert!(failed.iter().any(|(c, _)| c == "not-a-cidr"));
-    }
-
-    #[tokio::test]
     async fn install_rules_empty_input_returns_empty_pair() {
         let (applied, failed) = install_rules(&[]).await;
         assert!(applied.is_empty());
         assert!(failed.is_empty());
     }
 
+    /// Only malformed ones here, which never reach `ip`: run as root, a valid one would
+    /// add a real rule. The mix of both is in `kernel_tests`.
     #[tokio::test]
-    async fn install_rules_reason_includes_input_cidr() {
-        let cidrs = vec!["bogus".to_string()];
-        let (_applied, failed) = install_rules(&cidrs).await;
-        assert_eq!(failed.len(), 1);
-        // Reason text should mention either "classify" or the bad input — used
-        // by the GUI to render a per-CIDR diagnostic in the notification body.
-        let (cidr, reason) = &failed[0];
-        assert_eq!(cidr, "bogus");
-        assert!(reason.contains("classify") || reason.contains("bogus"));
+    async fn every_malformed_cidr_is_reported_with_a_reason() {
+        let cidrs = ["not-a-cidr", "300.0.0.0/8"].map(String::from);
+        let (applied, failed) = install_rules(&cidrs).await;
+        assert!(applied.is_empty());
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        // The app shows the reason next to the network.
+        for (cidr, (reported, reason)) in cidrs.iter().zip(&failed) {
+            assert_eq!(reported, cidr);
+            assert!(reason.contains(cidr.as_str()), "{reason}");
+        }
     }
 
     #[test]

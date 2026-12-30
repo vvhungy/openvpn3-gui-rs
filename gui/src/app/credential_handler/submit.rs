@@ -10,14 +10,13 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use tracing::{error, info};
+use tracing::info;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
-use crate::app::leftover_sessions::is_registered;
-use crate::app::session_ops::unless_ended_on_purpose;
 use crate::dbus::session::SessionProxy;
 
+use super::SignInProblem;
 use super::keyring::{delete_remembered_credentials, save_remembered_credentials};
 use super::slots::CredentialSlot;
 
@@ -34,13 +33,21 @@ pub(super) struct SubmitContext {
     pub(super) prev_snapshot: Rc<HashMap<String, String>>,
 }
 
-/// Act on the outcome of submitting credentials to D-Bus.
-///
-/// Extracted from the credentials-dialog submit callback so its three-way
-/// `match` — all-provided (persist) / partial (re-show prefilled) / error
-/// (re-dispatch or notify) — is isolated from the callback's value-capture
-/// plumbing, which reduced the callback to a single delegated call. Impure
-/// async glue — no unit surface.
+/// The session doesn't want the values any more that it had asked for.
+#[derive(Debug)]
+pub(super) struct QueueReset;
+
+impl std::fmt::Display for QueueReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the session has reset its questions")
+    }
+}
+
+impl std::error::Error for QueueReset {}
+
+/// Act on the outcome of submitting credentials to D-Bus: all provided (persist), some
+/// left out (show the window again with the others), or an error (ask again or notify).
+/// The user is left with a session that is under way, a window or a message.
 pub(super) async fn handle_submit_outcome(
     outcome: anyhow::Result<bool>,
     values: Vec<(String, String)>,
@@ -69,49 +76,39 @@ pub(super) async fn handle_submit_outcome(
                 .collect();
 
             if let Err(e) = ask_again(&ctx, &merged).await {
-                error!("Could not ask for credentials again: {}", e);
+                find_problem(&ctx, e).await.tell(&ctx.config_name);
             }
         }
         Err(e) => {
-            let err_str = format!("{}", e);
-            // Before the purpose is asked for: the user may end it during the call.
-            let gone = is_registered(&ctx.dbus, &ctx.session_path).await == Some(false);
-            if err_str.contains("User input not required") {
-                info!(
-                    "Session '{}' queue reset, re-dispatching credentials",
-                    ctx.config_name
-                );
-                let asked = super::request_credentials(
-                    &ctx.dbus,
-                    &ctx.session_path,
-                    &ctx.config_path,
-                    &ctx.config_name,
-                    Default::default(),
-                )
-                .await;
-                if let Err(e) = asked {
-                    error!("Could not ask for credentials: {}", e);
-                }
-            } else if unless_ended_on_purpose(&ctx.session_path, e).is_ok() {
-                // Nothing more to say about it.
-            } else if gone {
-                error!("Session ended during sign-in: {}", err_str);
-                crate::dialogs::show_connection_error_notification(
-                    "Connection Failed",
-                    &format!(
-                        "The session for '{}' ended during sign-in.",
-                        ctx.config_name
-                    ),
-                );
-            } else {
-                error!("Failed to submit credentials: {}", err_str);
-                crate::dialogs::show_connection_error_notification(
-                    "Authentication Failed",
-                    &format!("Server rejected credentials for '{}'.", ctx.config_name),
-                );
+            if let Err(e) = ask_anew_if_reset(&ctx, e).await {
+                find_problem(&ctx, e).await.tell(&ctx.config_name);
             }
         }
     }
+}
+
+async fn find_problem(ctx: &SubmitContext, error: anyhow::Error) -> SignInProblem {
+    SignInProblem::find(&ctx.dbus, &ctx.session_path, error).await
+}
+
+/// If `error` is a [`QueueReset`], ask for what the session wants now. Returns the error
+/// that is left, if any: this one, or that the session couldn't be asked.
+async fn ask_anew_if_reset(ctx: &SubmitContext, error: anyhow::Error) -> anyhow::Result<()> {
+    if !error.is::<QueueReset>() {
+        return Err(error);
+    }
+    info!(
+        "Session '{}' queue reset, re-dispatching credentials",
+        ctx.config_name
+    );
+    super::request_credentials(
+        &ctx.dbus,
+        &ctx.session_path,
+        &ctx.config_path,
+        &ctx.config_name,
+        Default::default(),
+    )
+    .await
 }
 
 /// Show the window again with what was entered so far.
@@ -234,7 +231,7 @@ pub(super) async fn submit_credentials(
                             "Slot '{}' — session queue reset, aborting",
                             sanitize_for_log(label)
                         );
-                        anyhow::bail!("User input not required");
+                        return Err(QueueReset.into());
                     }
                 }
                 return Err(e.into());

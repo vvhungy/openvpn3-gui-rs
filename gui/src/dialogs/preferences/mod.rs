@@ -14,7 +14,7 @@ use gtk4::{Box as GtkBox, Label, Notebook, Orientation};
 
 use super::layout::make_button_row;
 use crate::app::KillSwitchSync;
-use crate::app::bypass_apply::{apply_bypass, may_have_routes};
+use crate::app::bypass_apply::{Why, settle_bypass};
 use crate::settings::Settings;
 use crate::tray::ConfigInfo;
 
@@ -90,16 +90,16 @@ fn build_preferences_window(
                 let lan_changed =
                     settings_clone.kill_switch_allow_lan() != sw.allow_lan_check.is_active();
                 persist_preferences(&settings_clone, &gw, &sw, &tray_for_save);
-                let bypass = persist_bypass_changes(&settings_clone, &rw);
+                let bypass_changed = persist_bypass_changes(&settings_clone, &rw);
                 let firewall = firewall_change(
                     was_killswitch_on,
                     sw.enable_killswitch_check.is_active(),
-                    lan_changed || bypass.is_some(),
+                    lan_changed,
                 );
                 glib::spawn_future_local(apply_live_changes(
                     dbus_for_save.clone(),
                     tray_for_save.clone(),
-                    bypass,
+                    bypass_changed,
                     firewall,
                 ));
                 window.close();
@@ -185,22 +185,15 @@ enum FirewallChange {
     Keep,
 }
 
-/// Pure (I6). `inputs_changed`: Allow LAN or the bypass list, both of which are
-/// written into the rules when they are loaded.
-fn firewall_change(was_on: bool, now_on: bool, inputs_changed: bool) -> FirewallChange {
+/// Pure (I6). `lan_changed`: Allow LAN, which is written into the rules when they are
+/// loaded. So is the bypass list, but [`settle_bypass`] takes care of that.
+fn firewall_change(was_on: bool, now_on: bool, lan_changed: bool) -> FirewallChange {
     match (was_on, now_on) {
         (false, true) => FirewallChange::TurnOn,
         (true, false) => FirewallChange::TurnOff,
-        (true, true) if inputs_changed => FirewallChange::Refresh,
+        (true, true) if lan_changed => FirewallChange::Refresh,
         _ => FirewallChange::Keep,
     }
-}
-
-/// Whether a new bypass list is applied right away, or by the next connect. Routes stay
-/// while the VPN is paused or has dropped, so turning split tunneling off must reach them.
-/// Another list has to wait: its routes are only set up with a tunnel. Pure (I6).
-fn takes_effect_now(connected: bool, routes_up: bool, enabled: &[String]) -> bool {
-    connected || (routes_up && enabled.is_empty())
 }
 
 /// Bring the live routes and firewall in line with the saved preferences.
@@ -210,19 +203,18 @@ fn takes_effect_now(connected: bool, routes_up: bool, enabled: &[String]) -> boo
 async fn apply_live_changes(
     dbus: zbus::Connection,
     tray: ksni::blocking::Handle<crate::tray::VpnTray>,
-    bypass: Option<Vec<String>>,
+    bypass_changed: bool,
     firewall: FirewallChange,
 ) {
-    let (connected, routes_up) = tray
-        .update(|t| {
-            let connected = t.sessions.values().any(|s| s.status.is_connected());
-            (connected, may_have_routes(&t.bypass_state))
-        })
-        .unwrap_or_default();
-    if let Some(enabled) = bypass
-        && takes_effect_now(connected, routes_up, &enabled)
-    {
-        apply_bypass(&tray, enabled, "preferences save").await;
+    if firewall == FirewallChange::TurnOn {
+        crate::app::look_for_helper(&tray).await;
+    }
+    let loads_rules = matches!(firewall, FirewallChange::TurnOn | FirewallChange::Refresh);
+    if bypass_changed {
+        settle_bypass(&dbus, &tray, Why::Saved).await;
+    } else if loads_rules {
+        // The helper may have started since, or have the list from an earlier run.
+        settle_bypass(&dbus, &tray, Why::NewRules).await;
     }
     match firewall {
         FirewallChange::Keep => return,
@@ -233,8 +225,9 @@ async fn apply_live_changes(
         Ok(KillSwitchSync::Applied(_)) if firewall == FirewallChange::TurnOn => {
             crate::app::tell_applied(&tray);
         }
-        Ok(KillSwitchSync::HelperMissing) if firewall == FirewallChange::TurnOn => {
-            crate::dialogs::show_helper_missing_notification();
+        // Also if only "Allow LAN" has changed: that isn't in the rules now.
+        Ok(KillSwitchSync::HelperMissing) => {
+            crate::dialogs::show_helper_missing_notification(true);
         }
         Ok(_) => {}
         Err(e) => {
@@ -246,10 +239,9 @@ async fn apply_live_changes(
     }
 }
 
-/// Persist the Routing tab's bypass CIDR list if it changed, returning the
-/// enabled entries then. Disabled entries are GUI-side state and never reach
-/// the helper. Without a VPN, the next connect pushes the list.
-fn persist_bypass_changes(settings: &Settings, rw: &RoutingWidgets) -> Option<Vec<String>> {
+/// Persist the Routing tab's bypass CIDR list, and return whether it has changed.
+/// Disabled entries are GUI-side state and never reach the helper.
+fn persist_bypass_changes(settings: &Settings, rw: &RoutingWidgets) -> bool {
     let new_cidrs = rw.entries.borrow().clone();
     let new_disabled = rw.disabled.borrow().clone();
     let cidrs_changed = new_cidrs != rw.initial;
@@ -260,35 +252,22 @@ fn persist_bypass_changes(settings: &Settings, rw: &RoutingWidgets) -> Option<Ve
     if disabled_changed {
         settings.set_bypass_cidrs_disabled(&new_disabled);
     }
-    (cidrs_changed || disabled_changed)
-        .then(|| crate::settings::enabled_cidrs(&new_cidrs, &new_disabled))
+    cidrs_changed || disabled_changed
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FirewallChange, firewall_change, resolve_startup_action, takes_effect_now};
-
-    #[test]
-    fn without_a_vpn_split_tunneling_can_only_be_turned_off() {
-        let list = ["10.0.0.0/8".to_string()];
-        for routes_up in [true, false] {
-            assert!(takes_effect_now(true, routes_up, &list));
-            assert!(takes_effect_now(true, routes_up, &[]));
-            assert!(!takes_effect_now(false, routes_up, &list));
-        }
-        assert!(takes_effect_now(false, true, &[]));
-        assert!(!takes_effect_now(false, false, &[]));
-    }
+    use super::{FirewallChange, firewall_change, resolve_startup_action};
 
     #[test]
     fn toggling_the_kill_switch_wins_over_other_changes() {
-        for inputs_changed in [true, false] {
+        for lan_changed in [true, false] {
             assert_eq!(
-                firewall_change(false, true, inputs_changed),
+                firewall_change(false, true, lan_changed),
                 FirewallChange::TurnOn
             );
             assert_eq!(
-                firewall_change(true, false, inputs_changed),
+                firewall_change(true, false, lan_changed),
                 FirewallChange::TurnOff
             );
         }

@@ -2,6 +2,7 @@
 
 pub mod configuration;
 pub mod killswitch;
+mod killswitch_bypass;
 mod killswitch_rules;
 pub mod session;
 pub mod session_status;

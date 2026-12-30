@@ -136,8 +136,27 @@ pub(crate) fn record_auto_reconnect_attempt(config_path: &str) {
     }
 }
 
-/// Side-channel cache of (config_path, config_name) for sessions removed from
-/// the tray on `ConnDisconnected` before `SessDestroyed` arrives.
+/// What is still needed of a session once it has left the tray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EndedSession {
+    pub(crate) config_path: String,
+    pub(crate) config_name: String,
+    /// See [`SessionInfo::was_up`].
+    pub(crate) was_up: bool,
+}
+
+impl From<&SessionInfo> for EndedSession {
+    fn from(session: &SessionInfo) -> Self {
+        Self {
+            config_path: session.config_path.clone(),
+            config_name: session.config_name.clone(),
+            was_up: session.was_up(),
+        }
+    }
+}
+
+/// Side-channel cache of sessions removed from the tray on `ConnDisconnected`
+/// before `SessDestroyed` arrives.
 ///
 /// `status_handler` schedules a 3s `tray.sessions.remove()` on disconnect to
 /// suppress zombie "Profile: Done" entries, but the SessionManager's
@@ -146,7 +165,7 @@ pub(crate) fn record_auto_reconnect_attempt(config_path: &str) {
 /// unexpected-drop reconnect notification silently fails to fire. Populated
 /// before removal; drained on SessDestroyed read.
 pub(crate) static RECENT_DESTROYED_SESSIONS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, (String, String)>>,
+    std::sync::Mutex<HashMap<String, EndedSession>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;

@@ -54,7 +54,10 @@ Server sends:  StatusChange(major=2/Connection, minor=4/CfgRequireUser, "Dynamic
           └─► On submit:
                 ├─► A field left empty → re-show the window, nothing sent
                 ├─► UserInputProvide() for each slot
-                │   └─ ERROR "User input not required" → request_credentials() again
+                │   ├─ ERROR "User input not required" → request_credentials() again
+                │   └─ any other ERROR → "Sign-In Failed", or "The session … ended during
+                │      sign-in" (credential_handler/problem.rs). Not "wrong password":
+                │      the server says that with ConnAuthFailed only
                 ├─► Ready()
                 │   ├─ OK → Connect() → done
                 │   └─ ERROR → wait for server signal
