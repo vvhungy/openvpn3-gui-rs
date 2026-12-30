@@ -42,6 +42,9 @@ pub(super) fn setup_stats_poller(dbus: &zbus::Connection, tray: &ksni::blocking:
             let secs = settings.stats_refresh_interval();
             glib::timeout_future_seconds(secs).await;
 
+            // First: what follows may load rules as soon as there is one.
+            super::look_for_helper(&tray_for_timer).await;
+
             // Also without a VPN: while everything should be blocked it matters most.
             super::status_handler::check_rules(&dbus_for_stats, &tray_for_timer).await;
 

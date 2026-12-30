@@ -122,7 +122,7 @@ pub(super) async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwi
         .await
 }
 
-/// Whether the last [`helper_missing`] got no answer, which has been logged then.
+/// Whether the last [`lookup`] got no answer, which has been logged then.
 static LOOKUP_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// True only when dbus-daemon answers that it can't start the helper — i.e. no
@@ -133,6 +133,15 @@ static LOOKUP_FAILED: AtomicBool = AtomicBool::new(false);
 /// If the daemon can't be asked the helper is not taken for missing (I3): the
 /// caller goes on, and the call to the helper succeeds or reports its own error.
 pub async fn helper_missing(conn: &zbus::Connection) -> bool {
+    lookup(conn).await.unwrap_or(false)
+}
+
+/// The same for whoever only wants to know. `None`: the daemon can't be asked.
+pub async fn is_helper_missing() -> Option<bool> {
+    lookup(system_bus().await?).await
+}
+
+async fn lookup(conn: &zbus::Connection) -> Option<bool> {
     let names = match fdo::DBusProxy::new(conn).await {
         Ok(dbus) => dbus.list_activatable_names().await,
         Err(e) => Err(e.into()),
@@ -140,7 +149,7 @@ pub async fn helper_missing(conn: &zbus::Connection) -> bool {
     match names {
         Ok(names) => {
             LOOKUP_FAILED.store(false, Ordering::Relaxed);
-            !names.iter().any(|n| n.as_str() == BUS_NAME)
+            Some(!names.iter().any(|n| n.as_str() == BUS_NAME))
         }
         Err(e) => {
             // Also asked with every poll: say it once, until it works again.
@@ -150,7 +159,7 @@ pub async fn helper_missing(conn: &zbus::Connection) -> bool {
                     e
                 );
             }
-            false
+            None
         }
     }
 }
@@ -348,21 +357,24 @@ mod tests {
         }
     }
 
-    fn missing_according_to(daemon: FakeDaemon) -> bool {
+    /// For those that need the helper, and for the one that only wants to know.
+    fn missing_according_to(daemon: FakeDaemon) -> (bool, Option<bool>) {
         crate::dbus::stand_in::with_service(
             |bus| bus.serve_at("/org/freedesktop/DBus", daemon),
-            |conn| async move { helper_missing(&conn).await },
+            |conn| async move { (helper_missing(&conn).await, lookup(&conn).await) },
         )
     }
 
     #[test]
     fn helper_is_missing_only_if_the_bus_says_so() {
         let names = |n: &[&str]| FakeDaemon(Some(n.iter().map(|s| s.to_string()).collect()));
-        assert!(!missing_according_to(names(&["org.a", BUS_NAME])));
-        assert!(missing_according_to(names(&["org.a"])));
-        assert!(missing_according_to(names(&[])));
+        let there = missing_according_to(names(&["org.a", BUS_NAME]));
+        assert_eq!(there, (false, Some(false)));
+        for without in [&["org.a"][..], &[]] {
+            assert_eq!(missing_according_to(names(without)), (true, Some(true)));
+        }
         // No answer is not "missing": the rules must still be tried.
-        assert!(!missing_according_to(FakeDaemon(None)));
+        assert_eq!(missing_according_to(FakeDaemon(None)), (false, None));
     }
 
     /// Compile-time sanity: const strings match the helper's published interface.

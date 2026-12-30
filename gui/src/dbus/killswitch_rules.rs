@@ -8,7 +8,7 @@ use tracing::warn;
 use zbus::fdo;
 use zbus::names::BusName;
 
-use super::killswitch::{BUS_NAME, build_proxy, is_helper_failure, system_bus};
+use super::killswitch::{BUS_NAME, build_proxy, helper_missing, is_helper_failure, system_bus};
 
 /// Interfaces, server addresses, and whether the LAN is allowed.
 pub type RulesInput = (Vec<String>, Vec<String>, bool);
@@ -133,8 +133,9 @@ async fn refresh(conn: &zbus::Connection, gone: &AtomicBool) -> (RulesCheck, zbu
     };
     let check = rules_check(&reply);
     let is_gone = reply.is_err() && check == RulesCheck::Unknown && !may_run(conn).await;
-    // Not the first time: it may just be starting again.
-    let stays_gone = gone.swap(is_gone, Ordering::Relaxed) && is_gone;
+    // Not the first time: it may just be starting again, unless it isn't installed.
+    let was_gone = gone.swap(is_gone, Ordering::Relaxed);
+    let stays_gone = is_gone && (was_gone || helper_missing(conn).await);
     let check = if stays_gone {
         RulesCheck::Failed
     } else {
@@ -240,21 +241,31 @@ mod tests {
         assert_eq!(rules_checked_by(denied), RulesCheck::Unknown);
     }
 
-    /// Stands in for the bus daemon, which knows whether the helper runs.
-    struct Daemon(bool);
+    /// Stands in for the bus daemon, which knows whether the helper runs and, if asked,
+    /// whether it is installed.
+    struct Daemon {
+        runs: bool,
+        installed: Option<bool>,
+    }
 
     #[zbus::interface(name = "org.freedesktop.DBus")]
     impl Daemon {
         fn name_has_owner(&self, name: &str) -> bool {
             assert_eq!(name, BUS_NAME);
-            self.0
+            self.runs
+        }
+
+        fn list_activatable_names(&self) -> fdo::Result<Vec<String>> {
+            let installed = self.installed.ok_or(fdo::Error::Failed("busy".into()))?;
+            Ok(installed.then(|| BUS_NAME.into()).into_iter().collect())
         }
     }
 
     /// The first checks with a helper that doesn't answer.
-    fn checks_without_an_answer(runs: bool) -> [RulesCheck; 2] {
+    fn checks_without_an_answer(runs: bool, installed: Option<bool>) -> [RulesCheck; 2] {
+        let daemon = Daemon { runs, installed };
         crate::dbus::stand_in::with_service(
-            |bus| bus.serve_at("/org/freedesktop/DBus", Daemon(runs)),
+            |bus| bus.serve_at("/org/freedesktop/DBus", daemon),
             |conn| async move {
                 let gone = AtomicBool::new(false);
                 let first = refresh(&conn, &gone).await.0;
@@ -265,13 +276,18 @@ mod tests {
 
     #[test]
     fn rules_count_as_lost_if_the_helper_stays_gone() {
-        let unknown = RulesCheck::Unknown;
-        assert_eq!(checks_without_an_answer(true), [unknown, unknown], "old");
-        assert_eq!(
-            checks_without_an_answer(false),
-            [unknown, RulesCheck::Failed],
-            "it may only be starting again the first time"
-        );
+        let (unknown, failed) = (RulesCheck::Unknown, RulesCheck::Failed);
+        for installed in [Some(true), Some(false), None] {
+            let old = checks_without_an_answer(true, installed);
+            assert_eq!(old, [unknown, unknown], "it runs, but can't say");
+        }
+        for installed in [Some(true), None] {
+            let gone = checks_without_an_answer(false, installed);
+            assert_eq!(gone, [unknown, failed], "it may be starting again at first");
+        }
+        // Nothing can start it again.
+        let removed = checks_without_an_answer(false, Some(false));
+        assert_eq!(removed, [failed, failed]);
     }
 
     struct OldHelper;

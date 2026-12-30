@@ -11,7 +11,7 @@ produces. **Fixed in S24** marks issues closed this sprint.
 | 1 | KS device_name empty on connected session | unchanged | unchanged (lock icon shown) | **S24**: now falls through to "helper missing" path instead of claiming success | — | warn | **Yes** |
 | 2 | KS connected_to address empty | unchanged | unchanged (lock icon shown) | **S24**: same as #1 | — | warn | **Yes** |
 | 3 | KS apply_kill_switch D-Bus error | unchanged | unchanged | **S24**: error notification "Kill-Switch Failed" | — | warn | **Yes** |
-| 4 | KS helper package not installed | unchanged | unchanged | One-shot "Helper Not Installed" (per app session), whatever "Show desktop notifications" says | — | — | — |
+| 4 | KS helper package not installed | unchanged | "Kill-switch: Helper not installed" until it is; the rules are then loaded with the next statistics refresh | "Helper Not Installed", once until something else is said about the kill-switch, whatever "Show desktop notifications" says | — | warn | **Yes** |
 | 5 | KS startup re-apply fails for pre-connected session | unchanged | unchanged | **S25**: error notification "Kill-Switch Re-Apply Failed" | — | warn | **Yes** |
 | 6 | Manager version below minimum | unchanged | unchanged | none | — | error | No (S25) |
 | 7 | Helper version below minimum | unchanged | unchanged | none | — | warn | No (S25) |

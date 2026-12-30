@@ -208,6 +208,9 @@ pub struct VpnTray {
     pixmaps: HashMap<&'static str, Vec<ksni::Icon>>,
     /// Whether kill-switch is enabled in settings (shown in menu row)
     pub kill_switch_enabled: bool,
+    /// Whether the kill-switch helper isn't installed, as far as the bus could tell last.
+    /// Asked while the kill-switch is on.
+    pub helper_missing: bool,
     /// Whether the kill-switch rules are loaded. They outlive the session that
     /// brought them, so the per-session flags can't tell.
     pub firewall_up: bool,
@@ -229,6 +232,7 @@ impl VpnTray {
             pixmaps: super::pixmaps::build_pixmap_cache(),
             action_tx,
             kill_switch_enabled: false,
+            helper_missing: false,
             firewall_up: false,
             firewall_problem: None,
             protection: Default::default(),

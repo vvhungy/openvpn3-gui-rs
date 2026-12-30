@@ -39,6 +39,8 @@ trait World {
     fn is_vpn_up(&self) -> bool;
     /// Whether kill-switch rules may be up.
     fn are_rules_up(&self) -> bool;
+    /// Whether the last load of them failed. The regular check tries again.
+    fn are_rules_failing(&self) -> bool;
     /// The networks to bypass, from the settings.
     fn list(&self) -> Vec<String>;
 
@@ -83,6 +85,11 @@ impl World for App<'_> {
 
     fn are_rules_up(&self) -> bool {
         killswitch::rules_active()
+    }
+
+    fn are_rules_failing(&self) -> bool {
+        let failing = |t: &mut VpnTray| t.firewall_problem.is_some();
+        self.tray.update(failing).unwrap_or(false)
     }
 
     fn list(&self) -> Vec<String> {
@@ -216,7 +223,10 @@ async fn settle(world: &impl World, turn: &Turn, why: Why) {
             }
         };
     }
-    if given {
+    if given && why == Why::Check && world.are_rules_failing() {
+        // The regular check of the rules has just tried, and does so again next time. They
+        // stay behind until that works.
+    } else if given {
         // Before the routes, or the drift check would find them without their rules.
         bring_rules_up_to_date(world, &mut known).await;
     } else if now.rules_up

@@ -392,7 +392,9 @@ async fn reapply_firewall_on_startup(
         if ks_enabled {
             match super::status_handler::sync_kill_switch(&dbus_clone, &tray_clone).await {
                 Ok(KillSwitchSync::Applied(_)) => super::status_handler::tell_applied(&tray_clone),
-                Ok(KillSwitchSync::HelperMissing) => super::status_handler::tell_helper_missing(),
+                Ok(KillSwitchSync::HelperMissing) => {
+                    crate::dialogs::show_helper_missing_notification(false);
+                }
                 // Turned off or disconnected meanwhile.
                 Ok(KillSwitchSync::NoTunnel | KillSwitchSync::TurnedOff) => {}
                 Err(e) => {

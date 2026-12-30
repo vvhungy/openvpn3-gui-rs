@@ -206,6 +206,9 @@ async fn apply_live_changes(
     bypass_changed: bool,
     firewall: FirewallChange,
 ) {
+    if firewall == FirewallChange::TurnOn {
+        crate::app::look_for_helper(&tray).await;
+    }
     let loads_rules = matches!(firewall, FirewallChange::TurnOn | FirewallChange::Refresh);
     if bypass_changed {
         settle_bypass(&dbus, &tray, Why::Saved).await;
@@ -222,8 +225,9 @@ async fn apply_live_changes(
         Ok(KillSwitchSync::Applied(_)) if firewall == FirewallChange::TurnOn => {
             crate::app::tell_applied(&tray);
         }
-        Ok(KillSwitchSync::HelperMissing) if firewall == FirewallChange::TurnOn => {
-            crate::dialogs::show_helper_missing_notification();
+        // Also if only "Allow LAN" has changed: that isn't in the rules now.
+        Ok(KillSwitchSync::HelperMissing) => {
+            crate::dialogs::show_helper_missing_notification(true);
         }
         Ok(_) => {}
         Err(e) => {

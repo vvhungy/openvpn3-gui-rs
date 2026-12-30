@@ -48,6 +48,9 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
         "⚠️ Kill-switch: Not working".to_string()
     } else if blocking {
         "🔒 Kill-switch: Blocking all traffic".to_string()
+    } else if tray.kill_switch_enabled && tray.helper_missing && !tray.firewall_up {
+        // A helper that still runs keeps its rules, even if its package is gone.
+        "⚠️ Kill-switch: Helper not installed".to_string()
     } else if tray.kill_switch_enabled {
         "🔒 Kill-switch: On".to_string()
     } else {
@@ -311,6 +314,35 @@ mod tests {
         tray.kill_switch_enabled = true;
         let labels = menu_labels(&build_menu(&tray));
         assert_eq!(labels[0], "🔒 Kill-switch: On");
+    }
+
+    #[test]
+    fn without_the_helper_the_kill_switch_is_not_shown_as_on() {
+        const MISSING: &str = "⚠️ Kill-switch: Helper not installed";
+        let label = |change: fn(&mut VpnTray)| {
+            let mut tray = make_tray();
+            tray.kill_switch_enabled = true;
+            tray.helper_missing = true;
+            change(&mut tray);
+            menu_labels(&build_menu(&tray)).swap_remove(0)
+        };
+        let connect = |tray: &mut VpnTray| {
+            let vpn = make_session("/s/1", "/c/1", "VPN", StatusMinor::ConnConnected);
+            tray.sessions.insert("/s/1".into(), vpn);
+        };
+        assert_eq!(label(|_| {}), MISSING, "before anything is lost");
+        assert_eq!(label(connect), MISSING);
+        // Whoever hasn't turned it on doesn't need the helper for it.
+        let off = label(|tray| tray.kill_switch_enabled = false);
+        assert_eq!(off, "🔓 Kill-switch: Off");
+        // It was removed after it had loaded the rules, and still runs, or not.
+        let up = label(|tray| tray.firewall_up = true);
+        assert_eq!(up, "🔒 Kill-switch: Blocking all traffic");
+        let gone = label(|tray| {
+            tray.firewall_up = true;
+            tray.firewall_problem = Some(FirewallProblem::Gone);
+        });
+        assert_eq!(gone, "⚠️ Kill-switch: Not working");
     }
 
     const UNBLOCK: &str = "Unblock Internet";

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use super::killswitch_glue::{
-    KillSwitchSync, RULES_LOCK, can_load, cover_left_out, left_out, remove_locked,
-    sync_or_last_locked,
+    KillSwitchSync, NothingRead, RULES_LOCK, can_load, cover_left_out, left_out, remove_locked,
+    sync_locked, sync_or_last_locked, tell_applied,
 };
 use crate::dbus::killswitch::{self, RulesCheck};
 use crate::dialogs::Restored;
@@ -44,9 +44,15 @@ pub(super) fn seen_up() {
     history().up = Some(Instant::now());
 }
 
-/// The first rules for a VPN couldn't be loaded, so its traffic isn't protected.
+/// Rules couldn't be loaded. If there were none before, traffic isn't protected from now on;
+/// otherwise it hasn't been for some time already.
 pub(super) fn needed_from_now() {
-    history().up = Some(Instant::now());
+    history().up.get_or_insert_with(Instant::now);
+}
+
+/// Nobody needs the rules any more. The time until somebody does again doesn't count.
+pub(super) fn not_needed() {
+    history().up = None;
 }
 
 /// Tell the user that the rules are back, after a time that the app knew of.
@@ -55,7 +61,12 @@ pub(super) fn tell_restored(tray: &ksni::blocking::Handle<VpnTray>) {
 }
 
 fn tell(tampered: bool, tray: &ksni::blocking::Handle<VpnTray>) {
-    let gap = history().up.map(|up| up.elapsed()).unwrap_or_default();
+    let up = history().up;
+    let Some(gap) = up.map(|up| up.elapsed()) else {
+        // Nobody needed any until now, so they are the first ones. What was wrong was that
+        // older ones couldn't be removed.
+        return crate::dialogs::show_killswitch_active_notification();
+    };
     crate::dialogs::show_killswitch_restored_notification(Restored {
         tampered,
         gap,
@@ -130,7 +141,7 @@ fn must_load(check: RulesCheck, broken: bool) -> bool {
 
 /// What the regular check has to do.
 #[derive(Debug, PartialEq, Eq)]
-enum Task {
+pub(crate) enum Task {
     Nothing,
     /// Rules that nobody wants any more couldn't be removed.
     Remove,
@@ -138,11 +149,21 @@ enum Task {
     /// never came up, and that VPN is gone or the kill-switch is off.
     ClearWarning,
     Check,
+    /// A VPN is up, and nobody has loaded any rules for it so far, e.g. because the helper
+    /// was only installed since.
+    LoadFirst,
 }
 
 /// `to_keep`: rules have to be up. `maybe_up`: some may be. `wanted`: a VPN is there that
 /// some should be up for, and `connected`: it is up right now. Pure (I6).
-fn task(to_keep: bool, maybe_up: bool, broken: bool, wanted: bool, connected: bool) -> Task {
+pub(crate) fn task(
+    to_keep: bool,
+    maybe_up: bool,
+    broken: bool,
+    wanted: bool,
+    connected: bool,
+    helper_missing: bool,
+) -> Task {
     match (to_keep, maybe_up, broken) {
         (true, ..) => Task::Check,
         // Loading the right ones replaces the old ones. Not for a VPN that is only
@@ -151,6 +172,7 @@ fn task(to_keep: bool, maybe_up: bool, broken: bool, wanted: bool, connected: bo
         (false, true, _) => Task::Remove,
         (false, false, true) if wanted => Task::Check,
         (false, false, true) => Task::ClearWarning,
+        (false, false, false) if wanted && connected && !helper_missing => Task::LoadFirst,
         (false, false, false) => Task::Nothing,
     }
 }
@@ -158,17 +180,18 @@ fn task(to_keep: bool, maybe_up: bool, broken: bool, wanted: bool, connected: bo
 fn current_task(tray: &ksni::blocking::Handle<VpnTray>) -> Task {
     let settings = crate::settings::Settings::new();
     let block_during_pause = settings.kill_switch_block_during_pause();
-    let (broken, live, connected) = tray
+    let (broken, live, connected, helper_missing) = tray
         .update(|t| {
             let connected = t.sessions.values().any(|s| s.status.is_connected());
             let live = t.has_live_vpn(block_during_pause);
-            (t.firewall_problem.is_some(), live, connected)
+            let broken = t.firewall_problem.is_some();
+            (broken, live, connected, t.helper_missing)
         })
         .unwrap_or_default();
     let to_keep = killswitch::rules_to_keep().is_some();
     let wanted = live && settings.enable_kill_switch();
     let maybe_up = killswitch::rules_active();
-    task(to_keep, maybe_up, broken, wanted, connected)
+    task(to_keep, maybe_up, broken, wanted, connected, helper_missing)
 }
 
 /// Check the rules, if there should be any, and have them put back.
@@ -182,14 +205,17 @@ pub(crate) async fn check_rules(dbus: &zbus::Connection, tray: &ksni::blocking::
     match current_task(tray) {
         Task::Nothing => return,
         Task::Remove => {
+            not_needed();
             remove_locked(tray, true).await;
             return;
         }
         Task::ClearWarning => {
+            not_needed();
             tray.update(VpnTray::end_protection);
             crate::dialogs::withdraw_killswitch_notification();
             return;
         }
+        Task::LoadFirst => return load_first(dbus, tray).await,
         Task::Check => {}
     }
     let before = tray.update(|t| t.firewall_problem).flatten();
@@ -236,6 +262,31 @@ pub(crate) async fn check_rules(dbus: &zbus::Connection, tray: &ksni::blocking::
     }
 }
 
+/// Load the rules for a VPN that is up without any. Nothing was there before, so there is
+/// nothing to restore. The caller holds [`RULES_LOCK`].
+async fn load_first(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
+    // It may just have ended, which the tray learns a moment later.
+    if !can_load(dbus, tray).await {
+        return;
+    }
+    crate::app::bypass_apply::give_list_for_rules(dbus, tray).await;
+    match sync_locked(dbus, tray).await {
+        Ok(KillSwitchSync::Applied(_)) => {
+            seen_up();
+            tell_applied(tray);
+        }
+        // The next check sees to it, if there is still a VPN.
+        Ok(_) => {}
+        Err(e) if e.is::<NothingRead>() => {}
+        Err(e) => {
+            warn!("kill-switch: the first rules can't be loaded: {}", e);
+            tray.update(|t| t.firewall_problem = Some(FirewallProblem::Gone));
+            needed_from_now();
+            crate::dialogs::show_killswitch_broken_notification();
+        }
+    }
+}
+
 /// Load the rules for the VPNs that are up; without any, the last ones, so that
 /// everything stays blocked. Returns `found`, or what the helper would say now if that has
 /// changed, and what came of it. The caller holds [`RULES_LOCK`].
@@ -257,11 +308,13 @@ async fn load_again(
         Ok(KillSwitchSync::TurnedOff | KillSwitchSync::NoTunnel) => {
             return (found, RulesCheck::Unknown);
         }
-        // Perhaps a VPN that is up can't be read. If the helper has nothing to go by, load
-        // the last rules: they were for that VPN and block everything else.
+        // A VPN that is up can't be read. If the helper has nothing to go by, load the last
+        // rules: they were for that VPN and block everything else. After a load that failed
+        // they would be the same that have just failed.
         Err(e) => match killswitch::rules_to_keep() {
             Some((interfaces, servers, lan))
-                if matches!(found, RulesCheck::Forgotten | RulesCheck::Unknown) =>
+                if e.is::<NothingRead>()
+                    && matches!(found, RulesCheck::Forgotten | RulesCheck::Unknown) =>
             {
                 match killswitch::add_rules(interfaces, servers, lan).await {
                     // A load for newer ones had failed before, and is still to be done. But
@@ -418,24 +471,42 @@ mod tests {
     #[test]
     fn rules_are_checked_removed_or_forgotten_as_the_user_wants() {
         for (maybe_up, broken, vpn) in [(true, false, false), (true, true, true)] {
-            let task = task(true, maybe_up, broken, vpn, vpn);
+            let task = task(true, maybe_up, broken, vpn, vpn, false);
             assert_eq!(task, Task::Check, "with or without a VPN");
         }
         for broken in [true, false] {
-            assert_eq!(task(false, true, broken, false, true), Task::Remove, "off");
-            let reconnecting = task(false, true, broken, true, false);
+            let off = task(false, true, broken, false, true, false);
+            assert_eq!(off, Task::Remove, "off");
+            let reconnecting = task(false, true, broken, true, false, false);
             assert_eq!(reconnecting, Task::Remove, "unblocked");
             for connected in [true, false] {
-                let first = task(false, false, broken, true, connected);
+                let first = task(false, false, broken, true, connected, false);
                 assert_eq!(first == Task::Check, broken);
             }
         }
         // Old ones couldn't be removed, nor new ones loaded for a VPN that is up.
-        assert_eq!(task(false, true, true, true, true), Task::Check);
-        assert_eq!(task(false, false, true, false, false), Task::ClearWarning);
-        assert_eq!(task(false, false, false, false, false), Task::Nothing);
+        assert_eq!(task(false, true, true, true, true, false), Task::Check);
+        let over = task(false, false, true, false, false, false);
+        assert_eq!(over, Task::ClearWarning);
+        let idle = task(false, false, false, false, false, false);
+        assert_eq!(idle, Task::Nothing);
         // The helper has nothing to go by after a first load that failed.
         assert!(must_load(RulesCheck::Unknown, true));
+    }
+
+    /// Whatever else holds: only for a VPN that is up right now, while the kill-switch is on
+    /// and somebody can load them, and never over rules that are there or were tried.
+    #[test]
+    fn the_first_rules_are_loaded_once_a_vpn_and_the_helper_are_there() {
+        for case in 0..64 {
+            let is = |bit: u32| case >> bit & 1 == 1;
+            let (to_keep, maybe_up, broken) = (is(0), is(1), is(2));
+            let (wanted, connected, helper_missing) = (is(3), is(4), is(5));
+            let task = task(to_keep, maybe_up, broken, wanted, connected, helper_missing);
+            let none_tried = !to_keep && !maybe_up && !broken;
+            let first = none_tried && wanted && connected && !helper_missing;
+            assert_eq!(task == Task::LoadFirst, first, "{case:06b}");
+        }
     }
 
     #[test]

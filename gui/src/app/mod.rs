@@ -40,7 +40,7 @@ mod signal_handlers;
 mod stats_poller;
 mod status_handler;
 pub(crate) use status_handler::{
-    KillSwitchSync, release_kill_switch, resync_kill_switch, tell_applied,
+    KillSwitchSync, look_for_helper, release_kill_switch, resync_kill_switch, tell_applied,
 };
 mod timeout_watcher;
 

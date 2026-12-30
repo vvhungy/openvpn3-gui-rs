@@ -10,16 +10,11 @@
 //! with no testable pure surface but [`should_teardown_on_pause`].
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
 use super::rules_check;
 use crate::app::bypass_apply::Why;
 use crate::tray::{Endpoint, FirewallProblem, Survivors, VpnTray, is_returning};
-
-/// One-shot flag — fire the "helper missing" notification at most once per
-/// app session. The Preferences hint label persists as the visual reminder.
-static HELPER_MISSING_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 /// Result of [`sync_kill_switch`].
 pub(crate) enum KillSwitchSync {
@@ -42,6 +37,30 @@ pub(crate) struct Change {
     was_broken: bool,
     /// A VPN had been left out, and none is now.
     completed: bool,
+}
+
+/// The tunnel of no VPN that is up could be read, so there is nothing to make rules of.
+/// Any other error of a load is one of the load itself.
+#[derive(Debug)]
+pub(super) struct NothingRead(anyhow::Error);
+
+impl std::fmt::Display for NothingRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for NothingRead {}
+
+/// Have the tray show whether the helper is installed, while that matters. If the bus
+/// can't say, what it said before still holds.
+pub(crate) async fn look_for_helper(tray: &ksni::blocking::Handle<VpnTray>) {
+    if !crate::settings::Settings::new().enable_kill_switch() {
+        return;
+    }
+    if let Some(missing) = crate::dbus::killswitch::is_helper_missing().await {
+        tray.update(|t| t.helper_missing = missing);
+    }
 }
 
 /// Serializes loading and releasing rules. Each load replaces the global table
@@ -126,6 +145,22 @@ pub(crate) async fn reload_if_up(
     Ok(matches!(synced, KillSwitchSync::Applied(_)))
 }
 
+/// What is wrong once rules couldn't be loaded that should be up, so that the regular check
+/// tries again. `rules_up`: older ones may be, also from a helper that runs on after its
+/// package was removed. Pure (I6).
+pub(crate) fn problem_not_loaded(
+    before: Option<FirewallProblem>,
+    helper_missing: bool,
+    rules_up: bool,
+) -> Option<FirewallProblem> {
+    if helper_missing && !rules_up {
+        // The tray says so, and the check loads the first ones as soon as it can.
+        return before;
+    }
+    // `Gone` stays: they aren't back just because another load has failed.
+    before.or(Some(FirewallProblem::NotLoaded))
+}
+
 /// Keep track of whether the rules work, for the regular check.
 fn follow_up_sync(
     tray: &ksni::blocking::Handle<VpnTray>,
@@ -143,18 +178,17 @@ fn follow_up_sync(
         }
         // What is up now, if anything, isn't what should be. The regular check tries
         // again.
-        Err(_) => {
-            // `Gone` stays: they aren't back just because another load has failed.
-            let is_new = tray.update(|t| {
-                let before = t.firewall_problem;
-                t.firewall_problem = before.or(Some(FirewallProblem::NotLoaded));
-                before.is_none()
+        Err(_) | Ok(KillSwitchSync::HelperMissing) => {
+            let helper_missing = synced.is_ok();
+            let rules_up = crate::dbus::killswitch::rules_active();
+            tray.update(|t| {
+                t.helper_missing |= helper_missing;
+                t.firewall_problem =
+                    problem_not_loaded(t.firewall_problem, helper_missing, rules_up);
             });
-            if is_new == Some(true) && crate::dbus::killswitch::rules_to_keep().is_none() {
-                rules_check::needed_from_now();
-            }
+            rules_check::needed_from_now();
         }
-        Ok(_) => {}
+        Ok(KillSwitchSync::NoTunnel | KillSwitchSync::TurnedOff) => {}
     }
     synced
 }
@@ -175,7 +209,10 @@ pub(super) async fn sync_or_last_locked(
     if !crate::dbus::killswitch::add_rules(interfaces, servers, allow_lan).await? {
         return Ok(KillSwitchSync::HelperMissing);
     }
-    let was_broken = tray.update(|t| t.firewall_problem.take().is_some());
+    let was_broken = tray.update(|t| {
+        t.helper_missing = false;
+        t.firewall_problem.take().is_some()
+    });
     Ok(KillSwitchSync::Applied(Change {
         was_broken: was_broken.unwrap_or(false),
         ..Change::default()
@@ -208,8 +245,12 @@ pub(super) async fn cover_left_out(
     if !readable {
         return Ok(false);
     }
-    let synced = sync_locked(conn, tray).await?;
-    Ok(matches!(synced, KillSwitchSync::Applied(_)) && !left_out(tray))
+    match sync_locked(conn, tray).await? {
+        KillSwitchSync::Applied(_) => Ok(!left_out(tray)),
+        // They could be read, so nothing else would remember that they aren't covered.
+        KillSwitchSync::HelperMissing => anyhow::bail!("the helper is not installed"),
+        KillSwitchSync::NoTunnel | KillSwitchSync::TurnedOff => Ok(false),
+    }
 }
 
 /// Whether a VPN that is up couldn't be read, so that the rules don't cover it as it is.
@@ -271,7 +312,10 @@ pub(super) async fn sync_locked(
     let complete = unread.is_empty();
     tray.update(|t| t.set_unread(unread));
     if covered.is_empty() {
-        return failure.map_or(Ok(KillSwitchSync::NoTunnel), Err);
+        return match failure {
+            Some(e) => Err(NothingRead(e).into()),
+            None => Ok(KillSwitchSync::NoTunnel),
+        };
     }
 
     // Sets: two VPNs may share a server, and nft rejects repeated elements.
@@ -291,6 +335,7 @@ pub(super) async fn sync_locked(
     }
     let was_broken = tray.update(|t| {
         t.firewall_up = true;
+        t.helper_missing = false;
         t.firewall_problem.take().is_some()
     });
     Ok(KillSwitchSync::Applied(Change {
@@ -339,6 +384,9 @@ pub(crate) async fn settle_rules(
     let synced = sync_locked(conn, tray).await;
     match follow_up_sync(tray, synced) {
         Ok(KillSwitchSync::Applied(_)) => {}
+        Ok(KillSwitchSync::HelperMissing) => {
+            crate::dialogs::show_helper_missing_notification(false);
+        }
         Ok(_) => warn!("kill-switch: rules kept as they are, nothing to load them for"),
         Err(e) => {
             warn!("kill-switch: reload for remaining tunnels failed: {}", e);
@@ -370,6 +418,7 @@ async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
         // They have never been up: nothing is shown below that would replace the warning.
         crate::dialogs::withdraw_killswitch_notification();
     }
+    rules_check::not_needed();
     if !remove_locked(tray, had_rules).await && had_rules {
         // "Active" and "Not working" are both wrong now.
         crate::dialogs::withdraw_killswitch_notification();
@@ -418,13 +467,6 @@ pub(crate) fn tell_applied(tray: &ksni::blocking::Handle<VpnTray>) {
     }
 }
 
-/// A VPN is up, and there are no rules for lack of the helper. Said once per run.
-pub(crate) fn tell_helper_missing() {
-    if !HELPER_MISSING_NOTIFIED.swap(true, Ordering::Relaxed) {
-        crate::dialogs::show_helper_missing_notification();
-    }
-}
-
 pub(super) fn on_connected(
     conn: &zbus::Connection,
     session_path: &str,
@@ -452,7 +494,7 @@ pub(super) fn on_connected(
             }
             Ok(KillSwitchSync::Applied(_)) => LEFT_OUT.to_string(),
             Ok(KillSwitchSync::HelperMissing) => {
-                tell_helper_missing();
+                crate::dialogs::show_helper_missing_notification(false);
                 return;
             }
             // Already disconnected, or turned off.
@@ -505,6 +547,19 @@ pub(super) fn on_paused(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_that_could_not_be_loaded_are_tried_again() {
+        use FirewallProblem::{Gone, NotLoaded};
+        for (helper_missing, rules_up) in [(false, false), (false, true), (true, true)] {
+            let after = |before| problem_not_loaded(before, helper_missing, rules_up);
+            assert_eq!(after(None), Some(NotLoaded));
+            assert_eq!(after(Some(Gone)), Some(Gone));
+        }
+        // The first ones, for lack of the helper: see `Task::LoadFirst`.
+        assert_eq!(problem_not_loaded(None, true, false), None);
+        assert_eq!(problem_not_loaded(Some(Gone), true, false), Some(Gone));
+    }
 
     #[test]
     fn teardown_on_pause_only_when_enabled_and_not_blocking() {

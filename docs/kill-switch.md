@@ -282,10 +282,21 @@ to match helper state. No gap after GUI restart.
 
 ### Helper not installed
 
-The bus is asked whether it could start the helper (`ListActivatableNames`). If not, that
-is logged once, and the app says so once per run when a VPN is up, even with "Show desktop
-notifications" off, and again if the kill-switch is turned on in Preferences while a VPN
-is up. Normal VPN operation continues, just without the firewall.
+The bus is asked whether it could start the helper (`ListActivatableNames`): at startup,
+when the kill-switch is turned on, and with every statistics refresh while it is on. If
+not, the tray shows "Kill-switch: Helper not installed", also before a VPN is up. Once one
+is up, a notification says so, even with "Show desktop notifications" off; not again with
+the next connect, unless something else was said about the kill-switch meanwhile, but
+again if the kill-switch is turned on in Preferences while a VPN is up. Normal VPN
+operation continues, just without the firewall.
+
+The regular check loads the rules for a VPN that is up without any, as soon as there is a
+helper: nobody has to connect again after installing it.
+
+A helper that is running when its package is removed runs on and keeps its rules, but the
+app can't give it others. If some are needed, e.g. for a second VPN, the tray shows
+"Kill-switch: Not working" until the package is installed again; the next check then loads
+them.
 
 ## Failure modes
 

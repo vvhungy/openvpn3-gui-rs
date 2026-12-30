@@ -22,10 +22,16 @@ mod killswitch_glue;
 mod rules_check;
 
 pub(crate) use rules_check::check_rules;
+/// For `bypass_apply::order_tests`, whose stand-in decides with the real ones.
+#[cfg(test)]
+pub(crate) use {
+    killswitch_glue::problem_not_loaded,
+    rules_check::{Task, task},
+};
 
 pub(crate) use killswitch_glue::{
-    KillSwitchSync, release_kill_switch, reload_if_up, resync_kill_switch, rules_needed,
-    settle_rules, sync_kill_switch, tell_applied, tell_helper_missing,
+    KillSwitchSync, look_for_helper, release_kill_switch, reload_if_up, resync_kill_switch,
+    rules_needed, settle_rules, sync_kill_switch, tell_applied,
 };
 
 /// Update a session's status and reset the stats/idle baseline when the

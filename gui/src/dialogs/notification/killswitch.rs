@@ -1,6 +1,6 @@
-//! Kill-switch state notifications (apply/remove) and the helper-missing toast.
+//! Kill-switch state notifications.
 //!
-//! All but the last share a dedup key, so that they replace each other rather than
+//! They share a dedup key, so that they replace each other rather than
 //! stacking when the state changes quickly. Several places send them, and one event can
 //! make more than one of those speak up: [`to_show`] decides whether the later one may take
 //! the place of what is shown.
@@ -10,19 +10,7 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
-use super::core::send_notification;
 use crate::settings::Settings;
-
-/// Show a one-shot info notification when the kill-switch helper package is
-/// not installed. Always shown: the user has turned the kill-switch on, and nothing is
-/// protected.
-pub fn show_helper_missing_notification() {
-    send_notification(
-        "Kill-Switch Helper Not Installed",
-        "Install the openvpn3-killswitch-helper package for firewall enforcement.",
-        1,
-    );
-}
 
 /// Shared dedup key of the state notifications.
 const KILLSWITCH_STATE_KEY: &str = "__killswitch_state__";
@@ -38,6 +26,8 @@ pub(crate) enum KillSwitchToast {
     Failed,
     /// There are none, though there should be.
     NotWorking,
+    /// There are none, for lack of the helper.
+    HelperMissing,
 }
 
 impl KillSwitchToast {
@@ -46,7 +36,7 @@ impl KillSwitchToast {
     fn is_confirmation(self) -> bool {
         match self {
             Self::Active | Self::Inactive => true,
-            Self::Restored | Self::Failed | Self::NotWorking => false,
+            Self::Restored | Self::Failed | Self::NotWorking | Self::HelperMissing => false,
         }
     }
 }
@@ -62,9 +52,10 @@ pub(crate) fn to_show(
 ) -> Option<KillSwitchToast> {
     use KillSwitchToast::*;
     match (shown, new) {
-        // `Failed` reads as if the old rules were still up. The other one again: the user
-        // may have closed it, and has tried something since.
-        (Some((NotWorking, _)), Failed) => Some(NotWorking),
+        // `Failed` reads as if the old rules were still up, and `HelperMissing` as if there
+        // had never been any. The other one again: the user may have closed it, and has
+        // tried something since.
+        (Some((NotWorking, _)), Failed | HelperMissing) => Some(NotWorking),
         // True as well, but the user would never read that traffic may have left outside
         // the VPN.
         (Some((Restored, ago)), Active) if ago < SAME_EVENT => None,
@@ -105,10 +96,12 @@ fn send_state(new: KillSwitchToast, body: String) {
         KillSwitchToast::Restored => "Kill-Switch Restored",
         KillSwitchToast::Failed => "Kill-Switch Failed",
         KillSwitchToast::NotWorking => "Kill-Switch Not Working",
+        KillSwitchToast::HelperMissing => "Kill-Switch Helper Not Installed",
     };
-    // Persistent, but for the one that is no more than a confirmation.
+    // Persistent, but for the one that is no more than a confirmation, and the one that
+    // the user can't do anything about in the app. The tray says it, too.
     let (urgency, expire_timeout) = match toast {
-        KillSwitchToast::Inactive => (1, -1),
+        KillSwitchToast::Inactive | KillSwitchToast::HelperMissing => (1, -1),
         _ => (2, 0),
     };
     glib::spawn_future_local(async move {
@@ -137,6 +130,18 @@ fn send_state(new: KillSwitchToast, body: String) {
 /// has taken its place since.
 pub fn is_broken_killswitch_unsaid() -> bool {
     shown().is_none_or(|(toast, _)| toast != KillSwitchToast::NotWorking)
+}
+
+/// There are no rules for lack of the helper package. Not again with every connect, but
+/// after anything else was said: it may have been installed and removed meanwhile.
+/// `asked`: the user has just turned the kill-switch on, so they are told in any case.
+pub fn show_helper_missing_notification(asked: bool) {
+    let said = shown().is_some_and(|(toast, _)| toast == KillSwitchToast::HelperMissing);
+    if said && !asked {
+        return;
+    }
+    let body = "Install the openvpn3-killswitch-helper package for firewall enforcement.";
+    send_state(KillSwitchToast::HelperMissing, body.into());
 }
 
 pub fn show_killswitch_active_notification() {
@@ -221,6 +226,7 @@ mod tests {
         for ago in [now, SAME_EVENT] {
             let shown = Some((NotWorking, ago));
             assert_eq!(to_show(shown, Failed), Some(NotWorking));
+            assert_eq!(to_show(shown, HelperMissing), Some(NotWorking));
         }
         assert_eq!(to_show(Some((Restored, now)), Active), None);
         // A later connect is an event of its own.
@@ -244,7 +250,7 @@ mod tests {
     #[test]
     fn turning_notifications_off_hides_nothing_about_missing_protection() {
         use KillSwitchToast::*;
-        for toast in [Restored, Failed, NotWorking] {
+        for toast in [Restored, Failed, NotWorking, HelperMissing] {
             assert!(!toast.is_confirmation(), "{toast:?}");
         }
         for toast in [Active, Inactive] {

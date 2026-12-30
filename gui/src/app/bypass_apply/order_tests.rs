@@ -433,6 +433,111 @@ fn the_warning_about_the_last_helper_does_not_outlast_it() {
     }
 }
 
+/// Wherever the installation comes, also in the middle of a connect: two checks later all
+/// is as if the helper had always been there.
+#[test]
+fn a_helper_that_is_installed_later_makes_up_for_everything() {
+    for before in [
+        &[Uninstall][..],
+        &[Uninstall, Connect],
+        &[Uninstall, Connect, End],
+        &[Connect, Uninstall],
+        &[Connect, Uninstall, Check],
+        &[Connect, Drop, Uninstall],
+        &[Connect, RemovePackage],
+        &[Connect, RemovePackage, Check],
+        &[Connect, RemovePackage, End],
+        &[Connect, RemovePackage, End, Connect],
+        &[Connect, Drop, RemovePackage],
+    ] {
+        for event in [Connect, End, Drop, Save(&[]), Save(L2), Check] {
+            holds(with_slow_rules(before, &[event, Install]), |world, turn| {
+                for _ in 0..2 {
+                    alone(world, turn, Check);
+                }
+                as_wanted(world)
+            });
+        }
+    }
+}
+
+/// The helper runs on with the rules it has, and can't be told of anything new.
+#[test]
+fn what_a_removed_package_kept_out_of_the_rules_gets_in_without_a_gap() {
+    for before in [
+        // The old ones were to go, and another VPN needs some now.
+        &[Connect, RemovePackage, End, Connect][..],
+        // For another setting, another VPN, or the one that is left.
+        &[Connect, RemovePackage, OthersLoadRules],
+        &[Connect, RemovePackage, Connect],
+        &[Connect, Connect, RemovePackage, End],
+    ] {
+        let (world, turn) = after(before);
+        assert!(world.are_rules_failing(), "{before:?}");
+        let (told, loads) = (world.told.borrow().len(), world.loads.get());
+        for event in [Install, Check] {
+            alone(&world, &turn, event);
+        }
+        assert!(world.helper.borrow().rules.is_some(), "{before:?}");
+        assert!(world.loads.get() > loads, "{before:?}");
+        let told = &world.told.borrow()[told..];
+        assert!(told.contains(&"Restored".into()), "{before:?}: {told:?}");
+        assert!(!told.contains(&"Inactive".into()), "{before:?}: {told:?}");
+        as_wanted(&world).unwrap();
+    }
+}
+
+/// The user hears that it is missing, and that this is over, also the second time.
+#[test]
+fn a_missing_helper_is_told_once_until_it_is_there() {
+    let (world, turn) = after(&[Save(&[]), Uninstall]);
+    for _ in 0..2 {
+        let told = world.told.borrow().len();
+        for event in [Connect, Check, End, Connect, Check, Install, Check, Check] {
+            alone(&world, &turn, event);
+        }
+        as_wanted(&world).unwrap();
+        assert_eq!(world.told.borrow()[told..], ["HelperMissing", "Active"]);
+        for event in [End, Uninstall] {
+            alone(&world, &turn, event);
+        }
+    }
+}
+
+/// There may be a new list for them as well, which is no reason to try more often.
+#[test]
+fn while_the_rules_cannot_be_loaded_each_check_tries_once() {
+    for upset in [HelperRestarts, Save(L2)] {
+        let (world, turn) = after(&[Connect]);
+        world.failing_reloads.set(99);
+        for event in [upset, Check] {
+            alone(&world, &turn, event);
+        }
+        for _ in 0..3 {
+            let before = world.loads.get();
+            alone(&world, &turn, Check);
+            assert_eq!(world.loads.get(), before + 1, "{upset:?}");
+        }
+        world.failing_reloads.set(0);
+        alone(&world, &turn, Check);
+        as_wanted(&world).unwrap();
+    }
+}
+
+/// That is for the checks only: what the user does is tried at once.
+#[test]
+fn a_new_list_does_not_wait_for_the_next_check_after_a_failure() {
+    let (world, turn) = after(&[Connect]);
+    world.failing_reloads.set(1);
+    for event in [HelperRestarts, Check] {
+        alone(&world, &turn, event);
+    }
+    assert_eq!(world.toast.get(), Some(Toast::NotWorking));
+    alone(&world, &turn, Save(L2));
+    assert_eq!(world.toast.get(), Some(Toast::Restored));
+    as_wanted(&world).unwrap();
+}
+
 /// Everything is blocked but the networks in the list, and the user takes one off it.
 #[test]
 fn a_network_that_was_removed_is_blocked_without_a_vpn_too() {
