@@ -57,6 +57,27 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.5.2" date="2026-12-30">
+      <description>
+        <p>Makes the kill-switch tell you in more cases when it does not protect you, makes split tunneling recover by itself, and stops auto-reconnect from trying forever. The kill-switch helper works the same as in 0.5.1. If you update from 0.5.0 or older, the old helper keeps running until the computer is restarted. To replace it at once, disconnect the VPN, quit the app and run "sudo pkill -x openvpn3-killsw".</p>
+        <ul>
+          <li>Kill-switch: without the helper package, the tray says "Helper not installed". It used to say "On" although nothing was protected.</li>
+          <li>Kill-switch: if you install the helper while a VPN is connected, the VPN is protected at the next menu update. You used to have to connect again.</li>
+          <li>Kill-switch: when the firewall rules are back after the helper was restarted, a notification says that traffic may have left outside the VPN. "Active" could replace it at once, or appear instead.</li>
+          <li>Kill-switch: the "Not Working" notification comes back if the question about a lost VPN has replaced it, and that question goes away once "Internet is blocked" is no longer true.</li>
+          <li>Kill-switch: warnings about missing protection now appear even with "Show desktop notifications" off.</li>
+          <li>Auto-reconnect: after three attempts in a row that never connect, the app asks what to do. It used to try again without limit, a known problem in 0.5.1.</li>
+          <li>Auto-reconnect: it also asks after giving up if "Warn on unexpected disconnect" is off. Otherwise, with that setting off, it asks about a missing VPN only while the kill-switch rules are active.</li>
+          <li>Split tunneling: if it fails, for example because the helper is not running, the app keeps trying. It used to wait for the next connect.</li>
+          <li>Split tunneling: if it cannot be turned off, the tray says so and the app keeps trying.</li>
+          <li>Split tunneling: a network that you remove from the list while all traffic is blocked is blocked at once.</li>
+          <li>Sign-in: failures that used to pass without a word are now reported, and the app no longer blames the password if the cause is not known.</li>
+          <li>Sign-in: if a VPN asks for something the app does not support, such as a smart card, a "Sign-In Not Supported" notification says so.</li>
+          <li>Known problem: if the app starts at the very moment a VPN finishes connecting, it can miss that. The tray then stays on "Connecting" and the kill-switch does not protect that VPN until its status changes.</li>
+          <li>Known problem: on a network with IPv6 only, split tunneling is shown as active although it cannot work.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.1" date="2026-12-30">
       <description>
         <p>Makes the kill-switch notice when its rules are gone, fixes it and split tunneling for IPv6, and copes with network changes. This release changes the kill-switch helper. After the update the old one keeps running until the computer is restarted. To replace it at once, disconnect the VPN, quit the app and run "sudo pkill -x openvpn3-killsw".</p>
