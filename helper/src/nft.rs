@@ -13,8 +13,28 @@
 
 use std::fmt::Write as _;
 
+use anyhow::{Context, Result};
+
 pub const TABLE: &str = "openvpn3_killswitch";
-const RFC1918: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16";
+const LAN_V4: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"; // RFC 1918
+const LAN_V6: &str = "fe80::/10, fc00::/7"; // link-local, unique local (RFC 4193)
+
+/// What IPv6 needs to stay connected to the local network. Without it a server reached
+/// over IPv6 is lost as soon as the router's neighbour entry or our address expires.
+/// These rules never see the counterparts in IPv4, ARP and most of DHCP.
+///
+/// 1. Finding neighbours, the router among them. The kernel only asks on the link, and
+///    receivers ignore what comes from further away (hop limit below 255).
+/// 2. Telling switches which multicast groups to deliver here, the ones for 1 among them.
+/// 3. Getting and renewing an address by DHCPv6. Always sent to this group on the link.
+const IPV6_UPKEEP: &str = "        \
+icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } \
+ip6 hoplimit 255 accept
+        \
+ip6 daddr ff02::/16 icmpv6 type { mld-listener-report, mld2-listener-report } accept
+        \
+ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept
+";
 
 /// Build the nft script that creates the kill-switch table.
 ///
@@ -67,6 +87,7 @@ pub fn add_rules_script(
     s.push_str("    chain output {\n");
     s.push_str("        type filter hook output priority 0; policy drop;\n");
     s.push_str("        oifname \"lo\" accept\n");
+    s.push_str(IPV6_UPKEEP);
     // No `ct state established accept`: it has no interface limit, so a
     // connection opened before the VPN would carry on in the clear once the
     // tunnel is gone. The tunnel's own traffic has the server rules below.
@@ -93,7 +114,8 @@ pub fn add_rules_script(
         );
     }
     if allow_lan {
-        let _ = writeln!(s, "        ip daddr {{ {RFC1918} }} accept");
+        let _ = writeln!(s, "        ip daddr {{ {LAN_V4} }} accept");
+        let _ = writeln!(s, "        ip6 daddr {{ {LAN_V6} }} accept");
     }
     // Bypass accept rules — sit between LAN exemption and the tunnel-iface
     // accept so bypass-destined traffic on the *physical* iface escapes the
@@ -120,6 +142,28 @@ pub fn add_rules_script(
 /// the rules may still be up.
 pub const fn remove_rules_script() -> &'static str {
     "add table inet openvpn3_killswitch\ndelete table inet openvpn3_killswitch\n"
+}
+
+/// Whether our table is among those in `nft -j list tables inet`. Pure (I6).
+pub fn has_table(json: &str) -> Result<bool> {
+    let parsed: serde_json::Value = serde_json::from_str(json).context("nft list tables")?;
+    let objects = parsed.get("nftables").and_then(|list| list.as_array());
+    let name = |object: &serde_json::Value| object.pointer("/table/name") == Some(&TABLE.into());
+    Ok(objects
+        .context("nft list tables: no list")?
+        .iter()
+        .any(name))
+}
+
+/// `nft -j list …` without the version of nft, which changes with an update. Pure (I6).
+pub fn without_metainfo(json: &str) -> Result<String> {
+    let mut parsed: serde_json::Value = serde_json::from_str(json).context("nft list")?;
+    let list = parsed
+        .get_mut("nftables")
+        .and_then(|list| list.as_array_mut());
+    let list = list.context("nft list: no list")?;
+    list.retain(|object| object.get("metainfo").is_none());
+    Ok(parsed.to_string())
 }
 
 /// Drift report: the difference between the *desired* bypass CIDR list (what
@@ -305,6 +349,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_version_of_nft_is_no_change_of_the_rules() {
+        let list = |version: &str, table: &str| {
+            let json = format!(
+                r#"{{"nftables": [{{"metainfo": {{"version": "{version}", "json_schema_version": 1}}}}, {{"table": {{"family": "inet", "name": "{table}", "handle": 3}}}}]}}"#
+            );
+            without_metainfo(&json).unwrap()
+        };
+        assert_eq!(list("1.1.6", TABLE), list("1.1.7", TABLE));
+        assert_ne!(list("1.1.6", TABLE), list("1.1.6", "other"));
+        assert!(without_metainfo("").is_err() && without_metainfo("{}").is_err());
+    }
+
+    #[test]
+    fn our_table_is_found_among_others() {
+        // Printed by nft 1.1.6.
+        let list = |tables: &str| {
+            format!(
+                r#"{{"nftables": [{{"metainfo": {{"version": "1.1.6", "release_name": "Commodore Bullmoose #7", "json_schema_version": 1}}}}{tables}]}}"#
+            )
+        };
+        let other = r#", {"table": {"family": "inet", "name": "firewalld", "handle": 1}}"#;
+        let ours = r#", {"table": {"family": "inet", "name": "openvpn3_killswitch", "handle": 3}}"#;
+        assert!(!has_table(&list("")).unwrap());
+        assert!(!has_table(&list(other)).unwrap());
+        assert!(has_table(&list(&format!("{other}{ours}"))).unwrap());
+        // No answer isn't "no table".
+        for nonsense in ["", "{}", r#"{"nftables": 1}"#] {
+            assert!(has_table(nonsense).is_err(), "{nonsense}");
+        }
+    }
+
+    #[test]
     fn remove_script_succeeds_without_a_table() {
         // Ensure-exists first, so any nft error means the rules are still up.
         assert_eq!(
@@ -356,8 +432,15 @@ mod tests {
             &["2001:db8:1::/48"],
         );
         assert!(!s.contains("ct "), "no accept by connection state: {s}");
-        // Every accept names an interface or a destination.
-        for line in s.lines().filter(|l| l.trim_end().ends_with("accept")) {
+        // Every accept names an interface or a destination, except the one for
+        // neighbour discovery: asking for a neighbour can go to any address.
+        let (discovery, others): (Vec<_>, Vec<_>) = s
+            .lines()
+            .filter(|l| l.trim_end().ends_with("accept"))
+            .partition(|l| l.trim_start().starts_with("icmpv6 type { nd-"));
+        assert_eq!(discovery.len(), 1);
+        assert!(discovery[0].ends_with(" ip6 hoplimit 255 accept"));
+        for line in others {
             let named = ["oifname ", "ip daddr ", "ip6 daddr "];
             let rule = line.trim_start();
             assert!(named.iter().any(|n| rule.starts_with(n)), "{rule}");
@@ -381,7 +464,7 @@ mod tests {
     #[test]
     fn add_script_omits_ipv6_section_when_empty() {
         let s = add_rules_script(&["tun0"], &["1.2.3.4"], &[], false, &[], &[]);
-        assert!(!s.contains("ip6 daddr"));
+        assert!(!s.contains("ip6 daddr {"));
     }
 
     #[test]
@@ -401,12 +484,14 @@ mod tests {
     fn add_script_includes_lan_ranges_when_allowed() {
         let s = add_rules_script(&["tun0"], &[], &[], true, &[], &[]);
         assert!(s.contains("ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept"));
+        assert!(s.contains("ip6 daddr { fe80::/10, fc00::/7 } accept"));
     }
 
     #[test]
     fn add_script_omits_lan_ranges_when_disallowed() {
         let s = add_rules_script(&["tun0"], &[], &[], false, &[], &[]);
         assert!(!s.contains("10.0.0.0/8"));
+        assert!(!s.contains("fe80::/10") && !s.contains("fc00::/7"));
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub use interactive::{
     withdraw_reconnect_notification,
 };
 pub use killswitch::{
-    show_helper_missing_notification, show_killswitch_active_notification,
-    show_killswitch_inactive_notification,
+    Restored, show_helper_missing_notification, show_killswitch_active_notification,
+    show_killswitch_broken_notification, show_killswitch_failed_notification,
+    show_killswitch_inactive_notification, show_killswitch_restored_notification,
+    withdraw_killswitch_notification,
 };

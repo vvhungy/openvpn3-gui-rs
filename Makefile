@@ -8,7 +8,7 @@ ICON_DIR = $(PREFIX)/share/icons/hicolor
 DESKTOP_DIR = $(PREFIX)/share/applications
 METAINFO_DIR = $(PREFIX)/share/metainfo
 
-.PHONY: all install uninstall install-local uninstall-local clean deb rpm test smoke-test fmt lint run debug setup-hooks check bump-version
+.PHONY: all install uninstall install-local uninstall-local clean deb rpm test smoke-test fmt lint run debug setup-hooks check test-kernel bump-version
 
 all:
 	cargo build --release --workspace
@@ -114,6 +114,11 @@ test:
 smoke-test:
 	bash tests/smoke_test.sh
 
+# The helper against the real kernel, in a private network namespace (no root).
+# Part of `check`; skipped with a reason if the system allows no such namespace.
+test-kernel:
+	bash tests/helper_kernel_test.sh
+
 fmt:
 	cargo fmt
 
@@ -136,6 +141,7 @@ check:
 	cargo test --workspace
 	bash tests/smoke_test.sh
 	bash tests/gsettings_schema_test.sh
+	bash tests/helper_kernel_test.sh
 	@echo "All checks passed."
 
 # Install for the current user only (no sudo). Same steps as the system-wide

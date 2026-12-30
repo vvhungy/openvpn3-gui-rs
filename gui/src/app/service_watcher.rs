@@ -7,6 +7,7 @@
 //!     silently fail every Disconnect/Pause/Resume. A standing kill-switch
 //!     firewall is kept, as after any other unexpected drop.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
@@ -181,32 +182,63 @@ struct LostSession {
 /// absence is no reason to unblock traffic: after a drop with nobody at the
 /// keyboard that would undo the kill-switch. Only a disconnect the user had
 /// already asked for releases it, and not if another protected VPN was lost.
-fn firewall_stays(rules_active: bool, lost: &[LostSession]) -> bool {
+/// `needed`: some other VPN is on its way back.
+fn firewall_stays(rules_active: bool, lost: &[LostSession], needed: bool) -> bool {
     let user_ended = lost.iter().any(|s| s.user_ended);
     let lost_protected = lost
         .iter()
-        .any(|s| s.connected && s.protected && !s.user_ended);
-    rules_active && (!user_ended || lost_protected)
+        .any(|s| s.protected && !s.ended && !s.user_ended);
+    rules_active && (!user_ended || lost_protected || needed)
+}
+
+/// A session that has left the tray, but whose end hasn't been reported, if it was
+/// protected. Pure.
+fn unreported(
+    tray: &VpnTray,
+    recent: &HashMap<String, (String, String)>,
+) -> Vec<(String, LostSession)> {
+    let gone = recent.iter().filter(|(path, (config, _))| {
+        !tray.sessions.contains_key(*path) && tray.end_is_open(config)
+    });
+    let lost = |(path, (config, name)): (&String, &(String, String))| {
+        let session = LostSession {
+            config_path: config.clone(),
+            config_name: name.clone(),
+            connected: true,
+            protected: true,
+            ended: false,
+            user_ended: false,
+        };
+        (path.clone(), session)
+    };
+    gone.map(lost).collect()
 }
 
 /// Take stock of the sessions that went with the service.
 fn collect_lost_sessions(tray: &ksni::blocking::Handle<VpnTray>) -> Vec<(String, LostSession)> {
+    // The session manager is gone, so every cached "recently destroyed"
+    // session is dead too — drain the map rather than let it accumulate one
+    // entry per session ever connected across service restarts (#2, T4).
+    let recent = crate::app::session_ops::RECENT_DESTROYED_SESSIONS
+        .lock()
+        .map(|mut map| std::mem::take(&mut *map))
+        .unwrap_or_default();
     let mut lost: Vec<(String, LostSession)> = tray
         .update(|t| {
-            t.sessions
-                .iter()
-                .map(|(path, s)| {
-                    let session = LostSession {
-                        config_path: s.config_path.clone(),
-                        config_name: s.config_name.clone(),
-                        connected: s.status.is_connected(),
-                        protected: s.kill_switch_active,
-                        ended: s.status.is_disconnected(),
-                        user_ended: false,
-                    };
-                    (path.clone(), session)
-                })
-                .collect()
+            let tracked = t.sessions.iter().map(|(path, s)| {
+                // A protected one would no longer be if its end had been reported.
+                let unreported = s.status.is_disconnected() && s.kill_switch_active;
+                let session = LostSession {
+                    config_path: s.config_path.clone(),
+                    config_name: s.config_name.clone(),
+                    connected: s.status.is_connected() || unreported,
+                    protected: s.kill_switch_active,
+                    ended: s.status.is_disconnected() && !unreported,
+                    user_ended: false,
+                };
+                (path.clone(), session)
+            });
+            tracked.chain(unreported(t, &recent)).collect()
         })
         .unwrap_or_default();
     if let Ok(mut set) = crate::app::session_ops::USER_DISCONNECTED.lock() {
@@ -226,7 +258,20 @@ async fn handle_sessions_service_lost(
     action_tx: &ActionSender,
 ) {
     let (paths, lost): (Vec<_>, Vec<_>) = collect_lost_sessions(tray).into_iter().unzip();
-    let keep = firewall_stays(crate::dbus::killswitch::rules_active(), &lost);
+    // Only the ones seen above: a VPN may connect during the calls below.
+    tray.update(|t| {
+        for (path, s) in paths.iter().zip(&lost) {
+            if s.user_ended {
+                t.forget_vpn(Some(path), &s.config_path);
+            } else {
+                t.end_is_known(path, &s.config_path);
+            }
+            t.sessions.remove(path);
+        }
+        t.no_end_is_open();
+    });
+    let needed = super::status_handler::rules_needed(tray, crate::tray::Survivors::All);
+    let keep = firewall_stays(crate::dbus::killswitch::rules_active(), &lost, needed);
     info!(
         "OpenVPN3 sessions service disappeared, clearing {} stale session(s); firewall {}",
         lost.len(),
@@ -239,23 +284,14 @@ async fn handle_sessions_service_lost(
         super::bypass_apply::set_bypass_off(tray);
     }
 
-    // Only the ones seen above: a VPN may have connected during the calls.
-    tray.update(|t| t.sessions.retain(|path, _| !paths.contains(path)));
     for path in &paths {
         crate::dialogs::close_credentials_dialog(path);
-    }
-
-    // The session manager is gone, so every cached "recently destroyed"
-    // session is dead too — drain the map rather than let it accumulate one
-    // entry per session ever connected across service restarts (#2, T4).
-    if let Ok(mut map) = crate::app::session_ops::RECENT_DESTROYED_SESSIONS.lock() {
-        map.clear();
     }
 
     if keep {
         for s in lost.iter().filter(|s| !s.ended && !s.user_ended) {
             if !s.config_path.is_empty() {
-                super::signal_handlers::reconnect_or_prompt(
+                super::lost_vpn::reconnect_or_prompt(
                     dbus,
                     tray,
                     action_tx,
@@ -300,31 +336,73 @@ mod tests {
     fn idle_exit_after_a_drop_keeps_the_firewall() {
         // The leak: the service exits a few minutes after the last session, with
         // the block from the drop still up and nobody there to reconnect.
-        assert!(firewall_stays(true, &[]));
+        assert!(firewall_stays(true, &[], false));
     }
 
     #[test]
     fn losing_the_service_under_a_live_vpn_keeps_the_firewall() {
-        assert!(firewall_stays(true, &[lost(true, true, false)]));
+        assert!(firewall_stays(true, &[lost(true, true, false)], false));
         // Auto-reconnect was still under way.
-        assert!(firewall_stays(true, &[lost(false, false, false)]));
+        assert!(firewall_stays(true, &[lost(false, false, false)], false));
     }
 
     #[test]
     fn a_disconnect_the_user_asked_for_still_releases() {
-        assert!(!firewall_stays(true, &[lost(true, true, true)]));
+        assert!(!firewall_stays(true, &[lost(true, true, true)], false));
     }
 
     #[test]
     fn another_protected_vpn_outweighs_a_user_disconnect() {
-        let sessions = [lost(true, true, true), lost(true, true, false)];
-        assert!(firewall_stays(true, &sessions));
+        // Also one that was reconnecting.
+        for connected in [true, false] {
+            let sessions = [lost(true, true, true), lost(connected, true, false)];
+            assert!(firewall_stays(true, &sessions, false));
+        }
+        let mut ended = lost(false, true, false);
+        ended.ended = true;
+        assert!(!firewall_stays(
+            true,
+            &[lost(true, true, true), ended],
+            false
+        ));
+    }
+
+    #[test]
+    fn a_vpn_that_is_on_its_way_back_outweighs_a_user_disconnect() {
+        assert!(firewall_stays(true, &[lost(true, true, true)], true));
+    }
+
+    /// B left the tray, but nothing has said why it ended.
+    #[test]
+    fn a_vpn_whose_end_was_not_reported_is_followed_up() {
+        let recent = |config: &str| {
+            let identity = (config.to_string(), "Work".to_string());
+            HashMap::from([("/s/b".to_string(), identity)])
+        };
+        let mut tray = VpnTray::new(futures::channel::mpsc::unbounded().0);
+        assert!(
+            unreported(&tray, &recent("/c/b")).is_empty(),
+            "no protection"
+        );
+        tray.lose_for_test("/s/b", "/c/b");
+        let found = unreported(&tray, &recent("/c/b"));
+        let [(path, session)] = found.as_slice() else {
+            panic!("not found");
+        };
+        assert_eq!(
+            (path.as_str(), session.config_path.as_str()),
+            ("/s/b", "/c/b")
+        );
+        assert!(session.protected && !session.ended);
+        assert!(unreported(&tray, &recent("/c/other")).is_empty());
+        tray.no_end_is_open();
+        assert!(unreported(&tray, &recent("/c/b")).is_empty());
     }
 
     #[test]
     fn without_rules_there_is_nothing_to_keep() {
-        assert!(!firewall_stays(false, &[]));
-        assert!(!firewall_stays(false, &[lost(true, false, false)]));
+        assert!(!firewall_stays(false, &[], false));
+        assert!(!firewall_stays(false, &[lost(true, false, false)], false));
     }
 
     #[test]

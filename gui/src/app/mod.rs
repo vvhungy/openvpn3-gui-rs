@@ -32,12 +32,16 @@ mod credential_handler;
 mod dbus_init;
 mod leftover_sessions;
 pub(crate) mod log_buffer;
+mod lost_vpn;
+mod network_watch;
 mod service_watcher;
 mod session_ops;
 mod signal_handlers;
 mod stats_poller;
 mod status_handler;
-pub(crate) use status_handler::{KillSwitchSync, release_kill_switch, sync_kill_switch};
+pub(crate) use status_handler::{
+    KillSwitchSync, release_kill_switch, resync_kill_switch, tell_applied,
+};
 mod timeout_watcher;
 
 pub use application::{AppArgs, Application};

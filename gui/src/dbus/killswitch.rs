@@ -12,6 +12,10 @@
 //! A persistent system-bus connection is kept alive for the GUI process
 //! lifetime so the helper's watcher does not auto-clean rules prematurely.
 
+use super::killswitch_rules::rules;
+pub use super::killswitch_rules::{
+    RulesCheck, helper_may_run, refresh_rules, rules_active, rules_to_keep,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::OnceCell;
@@ -19,8 +23,8 @@ use tracing::{debug, info, warn};
 use zbus::fdo;
 use zbus::proxy::CacheProperties;
 
-const BUS_NAME: &str = "net.openvpn.v3.killswitch";
-const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
+pub(super) const BUS_NAME: &str = "net.openvpn.v3.killswitch";
+pub(super) const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
 
 /// Persistent system-bus connection shared across all kill-switch calls.
 /// Kept alive for the GUI process lifetime so the helper's watcher sees
@@ -33,7 +37,7 @@ const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
 /// silently disabling kill-switch enforcement until the GUI restarts.
 static SYSTEM_BUS: OnceCell<zbus::Connection> = OnceCell::const_new();
 
-async fn system_bus() -> Option<&'static zbus::Connection> {
+pub(super) async fn system_bus() -> Option<&'static zbus::Connection> {
     match SYSTEM_BUS
         .get_or_try_init(|| async { zbus::Connection::system().await })
         .await
@@ -45,6 +49,9 @@ async fn system_bus() -> Option<&'static zbus::Connection> {
         }
     }
 }
+
+/// What the helper did, the networks bypassed, and `(network, reason)` for the others.
+type RefreshReply = (String, Vec<String>, Vec<(String, String)>);
 
 #[zbus::proxy(
     interface = "net.openvpn.v3.killswitch",
@@ -67,6 +74,9 @@ pub trait KillSwitch {
         allow_lan: bool,
     ) -> zbus::Result<()>;
 
+    /// Returns what it did. Helpers before 0.5.1 lack it.
+    fn RefreshRules(&self) -> zbus::Result<String>;
+
     fn RemoveRules(&self) -> zbus::Result<()>;
 
     fn SetBypassCidrs(&self, cidrs: Vec<String>) -> zbus::Result<()>;
@@ -80,6 +90,10 @@ pub trait KillSwitch {
     // contract, so the clippy lint is silenced intentionally here.
     #[allow(clippy::type_complexity)]
     fn ApplyBypassRoutes(&self) -> zbus::Result<(Vec<String>, Vec<(String, String)>)>;
+
+    /// Returns what it did and, if that was `renewed`, the same as
+    /// `ApplyBypassRoutes`. Helpers before 0.5.1 lack it.
+    fn RefreshBypassRoutes(&self) -> zbus::Result<RefreshReply>;
 
     fn RemoveBypassRoutes(&self) -> zbus::Result<()>;
 
@@ -98,7 +112,7 @@ pub trait KillSwitch {
     fn version(&self) -> zbus::Result<String>;
 }
 
-async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwitchProxy<'_>> {
+pub(super) async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwitchProxy<'_>> {
     KillSwitchProxy::builder(conn)
         .destination(BUS_NAME)?
         .path(OBJECT_PATH)?
@@ -165,6 +179,8 @@ pub async fn add_rules(
         );
         return Ok(false);
     }
+    // From now on these are the ones that should be up, even if loading them fails.
+    rules().wanted((interfaces.clone(), vpn_server_ips.clone(), allow_lan));
     let proxy = build_proxy(conn).await?;
     let mut reply = proxy
         .ApplyRules(interfaces.clone(), vpn_server_ips.clone(), allow_lan)
@@ -178,7 +194,7 @@ pub async fn add_rules(
         reply = proxy.AddRules(interface, vpn_server_ips, allow_lan).await;
     }
     let applied = add_rules_outcome(reply)?;
-    RULES_ACTIVE.store(true, Ordering::Relaxed);
+    rules().loaded();
     info!(?interfaces, "kill-switch: rules applied");
     Ok(applied)
 }
@@ -202,15 +218,6 @@ fn add_rules_outcome(reply: zbus::Result<()>) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// True while rules this GUI installed are standing. Per-session flags can't
-/// answer that after an unexpected drop: the rules stay up, but the session
-/// that carried the flag is gone.
-static RULES_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub fn rules_active() -> bool {
-    RULES_ACTIVE.load(Ordering::Relaxed)
-}
-
 /// Probe the helper's `Version` property. Returns `None` when the helper
 /// is not installed (bus name not activatable) or the property fetch
 /// fails. Informational — never blocks GUI startup.
@@ -223,10 +230,15 @@ pub async fn probe_version() -> Option<String> {
     proxy.version().await.ok()
 }
 
+/// Whether the last removal failed, which has been logged then.
+static REMOVAL_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Ask the helper to tear down kill-switch rules. Idempotent — safe to call
 /// even if no rules are currently in place. Returns `false` when they may still
 /// be up, which leaves the user's traffic blocked.
 pub async fn remove_rules() -> bool {
+    // First: whatever comes of it, they mustn't be loaded again.
+    rules().unwanted();
     let Some(conn) = system_bus().await else {
         return !rules_active();
     };
@@ -239,12 +251,16 @@ pub async fn remove_rules() -> bool {
     };
     match reply {
         Ok(()) => {
-            RULES_ACTIVE.store(false, Ordering::Relaxed);
+            rules().removed();
+            REMOVAL_FAILED.store(false, Ordering::Relaxed);
             info!("kill-switch: rules removed");
             true
         }
         Err(e) => {
-            warn!("kill-switch: RemoveRules failed: {}", e);
+            // Tried again with every poll: say it once, until it works again.
+            if !REMOVAL_FAILED.swap(true, Ordering::Relaxed) {
+                warn!("kill-switch: RemoveRules failed: {}", e);
+            }
             false
         }
     }
@@ -394,6 +410,71 @@ pub async fn apply_bypass_routes() -> Option<BypassApplyOutcome> {
     }
 }
 
+/// What came of [`refresh_bypass_routes`].
+#[derive(Debug, Clone)]
+pub enum BypassRefresh {
+    /// Nothing was done: the routes are right, or it can't be told right now.
+    Nothing,
+    /// The routes were made again.
+    Renewed(BypassApplyOutcome),
+    /// They had to be made again, but that failed: there may be none now.
+    Failed,
+    /// The helper knows of no routes: it has started since they were applied.
+    Forgotten,
+}
+
+/// Whether the last `RefreshBypassRoutes` failed, which has been logged then.
+static REFRESH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the helper to renew the bypass routes if the network has changed or if they
+/// are gone. Harmless at any time.
+pub async fn refresh_bypass_routes() -> BypassRefresh {
+    let Some(conn) = system_bus().await else {
+        return BypassRefresh::Nothing;
+    };
+    if helper_missing(conn).await {
+        return BypassRefresh::Nothing;
+    }
+    let reply = match build_proxy(conn).await {
+        Ok(proxy) => proxy.RefreshBypassRoutes().await,
+        Err(e) => Err(e),
+    };
+    // Asked with every poll: say it once, until it works again.
+    let first = reply.is_err() && !REFRESH_FAILED.load(Ordering::Relaxed);
+    REFRESH_FAILED.store(reply.is_err(), Ordering::Relaxed);
+    if let Err(e) = &reply
+        && first
+    {
+        warn!("kill-switch: RefreshBypassRoutes failed: {}", e);
+    }
+    refresh_outcome(reply)
+}
+
+/// Pure (I6).
+fn refresh_outcome(reply: zbus::Result<RefreshReply>) -> BypassRefresh {
+    match reply {
+        Ok((what, applied, failed)) if what == "renewed" => {
+            BypassRefresh::Renewed(BypassApplyOutcome { applied, failed })
+        }
+        Ok((what, _, _)) if what == "none" => BypassRefresh::Forgotten,
+        // `unchanged`, `unknown`, or a word this app doesn't know.
+        Ok(_) => BypassRefresh::Nothing,
+        // The helper's own error for a renewal that failed. Any other, e.g. from a
+        // helper that is too old or gone, says nothing about the routes.
+        Err(e) if is_helper_failure(&e) => BypassRefresh::Failed,
+        Err(_) => BypassRefresh::Nothing,
+    }
+}
+
+/// True for the error the helper itself returns if it couldn't do what was asked.
+pub(super) fn is_helper_failure(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => *name == "org.freedesktop.DBus.Error.Failed",
+        zbus::Error::FDO(e) => matches!(**e, fdo::Error::Failed(_)),
+        _ => false,
+    }
+}
+
 /// Drift between the desired bypass CIDR list and the live nft sets, as
 /// reported by `VerifyBypassSet`. `v4_missing`/`v6_missing` = desired-but-
 /// not-live (the leak); `extra` = live-but-not-desired (tamper-add). Empty
@@ -539,6 +620,64 @@ mod tests {
         assert!(!is_unknown_method(&zbus::Error::Failure(
             "UnknownMethod".into()
         )));
+    }
+
+    /// Stands in for the helper.
+    struct FakeHelper(fdo::Result<RefreshReply>);
+
+    #[zbus::interface(name = "net.openvpn.v3.killswitch")]
+    impl FakeHelper {
+        #[zbus(name = "RefreshBypassRoutes")]
+        fn refresh(&self) -> fdo::Result<RefreshReply> {
+            self.0.clone()
+        }
+    }
+
+    struct OldHelper;
+
+    #[zbus::interface(name = "net.openvpn.v3.killswitch")]
+    impl OldHelper {
+        #[zbus(name = "RemoveBypassRoutes")]
+        fn remove(&self) {}
+    }
+
+    fn refreshed_by(helper: impl zbus::object_server::Interface) -> BypassRefresh {
+        crate::dbus::stand_in::with_service(
+            |bus| bus.serve_at(OBJECT_PATH, helper),
+            |conn| async move {
+                let proxy = build_proxy(&conn).await.unwrap();
+                refresh_outcome(proxy.RefreshBypassRoutes().await)
+            },
+        )
+    }
+
+    #[test]
+    fn only_a_failed_renewal_means_that_the_routes_are_gone() {
+        let answer = |what: &str| FakeHelper(Ok((what.into(), vec![], vec![])));
+        for nothing in ["unchanged", "unknown", "something new"] {
+            assert!(matches!(
+                refreshed_by(answer(nothing)),
+                BypassRefresh::Nothing
+            ));
+        }
+        let none = refreshed_by(answer("none"));
+        assert!(matches!(none, BypassRefresh::Forgotten));
+        let failed = FakeHelper(Err(fdo::Error::Failed("gateway capture".into())));
+        assert!(matches!(refreshed_by(failed), BypassRefresh::Failed));
+        assert!(matches!(refreshed_by(OldHelper), BypassRefresh::Nothing));
+        let denied = FakeHelper(Err(fdo::Error::AccessDenied("no".into())));
+        assert!(matches!(refreshed_by(denied), BypassRefresh::Nothing));
+    }
+
+    #[test]
+    fn a_renewal_says_what_is_bypassed_and_what_is_not() {
+        let failed = vec![("2001:db8::/32".to_string(), "no IPv6".to_string())];
+        let reply = ("renewed".into(), vec!["10.0.0.0/8".into()], failed.clone());
+        let BypassRefresh::Renewed(outcome) = refreshed_by(FakeHelper(Ok(reply))) else {
+            panic!("not renewed");
+        };
+        assert_eq!(outcome.applied, ["10.0.0.0/8"]);
+        assert_eq!(outcome.failed, failed);
     }
 
     #[test]

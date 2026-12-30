@@ -90,12 +90,11 @@ impl VpnTray {
             .map(|(path, _)| path.clone())
     }
 
-    /// True if the session at `session_path` is known to have ended. `false` for one
-    /// the tray doesn't know (I3).
-    pub(crate) fn has_ended(&self, session_path: &str) -> bool {
+    /// Take out a session that was never set up. One that has ended stays for the
+    /// moment: its end is still to be dealt with, and that needs its profile.
+    pub(crate) fn remove_unless_ended(&mut self, session_path: &str) {
         self.sessions
-            .get(session_path)
-            .is_some_and(|s| s.status.is_reconnectable())
+            .retain(|path, s| path != session_path || s.status.is_reconnectable());
     }
 
     /// True if [`Self::open_session`] finds one.
@@ -147,6 +146,12 @@ pub(crate) fn resolve_config_name_or(
 /// [`VpnTray::is_blocking`]), or `false` if the tray handle itself is gone.
 pub(crate) fn is_blocking(tray: &Handle<VpnTray>) -> bool {
     tray.update(|t| t.is_blocking()).unwrap_or(false)
+}
+
+/// Whether the user is offered to unblock the Internet, i.e. nothing gets out or in
+/// ([`VpnTray::can_unblock`]). Unlike [`is_blocking`] also while that doesn't work.
+pub(crate) fn can_unblock(tray: &Handle<VpnTray>) -> bool {
+    tray.update(|t| t.can_unblock()).unwrap_or(false)
 }
 
 /// Whether `config_path` is in the tray's loaded config list, or `false` if
@@ -239,14 +244,20 @@ mod tests {
     }
 
     #[test]
-    fn a_session_has_ended_only_if_the_tray_saw_it_end() {
-        for minor in [9, 10, 11, 16] {
-            assert!(tray_with_status(2, minor).has_ended("/s/1"), "2/{minor}");
+    fn a_session_that_has_ended_keeps_its_profile_until_that_is_dealt_with() {
+        let left = |major, minor, path: &str| {
+            let mut tray = tray_with_status(major, minor);
+            tray.remove_unless_ended(path);
+            tray.sessions.len()
+        };
+        // Placeholder, configuration OK, input required
+        for (major, minor) in [(0, 0), (2, 2), (2, 4)] {
+            assert_eq!(left(major, minor, "/s/1"), 0, "{major}/{minor}");
+            assert_eq!(left(major, minor, "/s/2"), 1, "another session");
         }
-        // Placeholder of one OpenVPN3 may have failed to set up, connected, unknown
-        assert!(!tray_with_status(0, 0).has_ended("/s/1"));
-        assert!(!tray_with_status(2, 7).has_ended("/s/1"));
-        assert!(!empty_tray().has_ended("/s/1"));
+        for minor in [9, 10, 16] {
+            assert_eq!(left(2, minor, "/s/1"), 1, "2/{minor}");
+        }
     }
 
     #[test]
@@ -263,6 +274,7 @@ mod tests {
             config_name: name.to_string(),
             status: SessionStatus::new(0, 0, String::new()),
             connected_at: None,
+            up_since: None,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,

@@ -43,6 +43,69 @@ pub(crate) fn take_session_failure(session_path: &str) -> Option<bool> {
         .and_then(|mut m| m.remove(session_path))
 }
 
+/// Sessions that were ended on purpose and are gone, for a while after that.
+static ENDED_ON_PURPOSE: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// What was known about the end of a session before it came.
+pub(crate) struct EndMarkers {
+    /// See [`USER_DISCONNECTED`].
+    pub(crate) by_user: bool,
+    /// See [`AUTH_RETRY_SESSIONS`].
+    pub(crate) replaced: bool,
+    /// See [`take_session_failure`].
+    pub(crate) failure: Option<bool>,
+}
+
+impl EndMarkers {
+    fn on_purpose(&self) -> bool {
+        self.by_user || self.replaced || self.failure.is_some()
+    }
+}
+
+/// Consume all markers of a session that is gone, so that none is left behind.
+/// [`ended_on_purpose`] still knows until [`forget_end`].
+pub(crate) fn take_end_markers(session_path: &str) -> EndMarkers {
+    let take = |set: &std::sync::Mutex<HashSet<String>>| {
+        set.lock().is_ok_and(|mut set| set.remove(session_path))
+    };
+    let markers = EndMarkers {
+        by_user: take(&USER_DISCONNECTED),
+        replaced: take(&AUTH_RETRY_SESSIONS),
+        failure: take_session_failure(session_path),
+    };
+    if markers.on_purpose()
+        && let Ok(mut ended) = ENDED_ON_PURPOSE.lock()
+    {
+        ended.insert(session_path.to_string());
+    }
+    markers
+}
+
+/// Forget how a session ended. By then nothing is being done with it any more.
+pub(crate) fn forget_end(session_path: &str) {
+    if let Ok(mut ended) = ENDED_ON_PURPOSE.lock() {
+        ended.remove(session_path);
+    }
+}
+
+/// Whether the user or the app has ended the session, or is about to. Then nobody
+/// has to be told that something else failed because of it.
+///
+/// That a session has ended is not enough: OpenVPN3 (v27) also sends SessDestroyed
+/// for one that it failed to set up, and then the error is all the user gets.
+fn ended_on_purpose(session_path: &str) -> bool {
+    let has = |set: &std::sync::Mutex<HashSet<String>>| {
+        set.lock().is_ok_and(|set| set.contains(session_path))
+    };
+    has(&USER_DISCONNECTED)
+        || has(&AUTH_RETRY_SESSIONS)
+        || FAILED_SESSIONS
+            .lock()
+            .is_ok_and(|failed| failed.contains_key(session_path))
+        || has(&ENDED_ON_PURPOSE)
+}
+
 /// Last stall-driven auto-reconnect attempt, keyed by **config_path** — the
 /// stable identity across a session's destroy/recreate cycle. A stall-driven
 /// disconnect tears down the session (SessDestroyed) and the reconnect builds a
@@ -91,7 +154,7 @@ use zbus::zvariant::OwnedObjectPath;
 use crate::dbus::session::{SessionManagerProxy, SessionProxy};
 use crate::dbus::types::SessionStatus;
 use crate::settings::Settings;
-use crate::tray::{SessionInfo, VpnTray};
+use crate::tray::{Returning, SessionInfo, VpnTray};
 
 use super::connecting::{ConnectGuard, OpenSession};
 
@@ -159,6 +222,7 @@ pub(crate) async fn connect_to_config(
         info!("Connect skipped: {} is being connected", config_path_str);
         return Ok(());
     };
+    let _returning = Returning::expect(config_path_str);
 
     // Get config name (canonical VpnTray lookup). Fallback is FALLBACK_NAME
     // ("VPN Connection"), NOT UNKNOWN_CONFIG_NAME: this name is persisted as
@@ -178,8 +242,11 @@ pub(crate) async fn connect_to_config(
         OpenSession::Settled => return Ok(()),
         OpenSession::NeedsCredentials(path) => {
             drop(guard);
-            ask_for_credentials(dbus, &path, config_path_str, &config_name).await?;
-            return Ok(());
+            let asked = ask_for_credentials(dbus, &path, config_path_str, &config_name).await;
+            return match asked {
+                Ok(()) => Ok(()),
+                Err(e) => unless_ended_on_purpose(&path, e),
+            };
         }
     }
 
@@ -191,7 +258,12 @@ pub(crate) async fn connect_to_config(
     {
         let cp = config_path_str.to_string();
         tray.update(move |t| {
-            t.sessions.retain(|_, s| s.config_path != cp);
+            let replaced = t.sessions.values().filter(|s| s.config_path == cp);
+            let paths: Vec<_> = replaced.map(|s| s.session_path.clone()).collect();
+            for path in paths {
+                t.lose(&path, false);
+                t.sessions.remove(&path);
+            }
         });
     }
     super::leftover_sessions::close_replaced(dbus, leftovers).await;
@@ -204,8 +276,8 @@ pub(crate) async fn connect_to_config(
     let obj_path = zbus::zvariant::ObjectPath::try_from(config_path_str)?;
     let session_path = new_tunnel_with_retry(&session_manager, obj_path).await?;
     info!("Session created: {}", session_path);
-    if has_ended(tray, session_path.as_str()) {
-        info!("Session {} has ended already", session_path);
+    if ended_on_purpose(session_path.as_str()) {
+        info!("Session {} was ended already", session_path);
         return Ok(());
     }
 
@@ -222,6 +294,7 @@ pub(crate) async fn connect_to_config(
                 config_name: cn,
                 status: SessionStatus::new(0, 0, "Connecting".to_string()),
                 connected_at: None,
+                up_since: None,
                 bytes_in: 0,
                 bytes_out: 0,
                 last_bytes_in: 0,
@@ -234,26 +307,30 @@ pub(crate) async fn connect_to_config(
     });
 
     let path = session_path.as_str();
-    let result = start_new_session(dbus, path, config_path_str, &config_name, guard).await;
-    if let Err(e) = &result {
-        if has_ended(tray, path) {
-            info!("Session {} ended while it was started: {}", path, e);
-            return Ok(());
-        }
-        // OpenVPN3 couldn't set it up, so no signal will take the entry away.
-        if super::leftover_sessions::is_registered(dbus, path).await == Some(false) {
-            let path = path.to_string();
-            tray.update(move |t| t.sessions.remove(&path));
-        }
+    let started = start_new_session(dbus, path, config_path_str, &config_name, guard).await;
+    let Err(e) = started else {
+        return Ok(());
+    };
+    let result = unless_ended_on_purpose(path, e);
+    // OpenVPN3 couldn't set it up. It may have said so before the entry was made.
+    if result.is_err() && super::leftover_sessions::is_registered(dbus, path).await == Some(false) {
+        let path = path.to_string();
+        tray.update(move |t| t.remove_unless_ended(&path));
     }
     result
 }
 
-/// Whether the app has seen the session end. Then that has been dealt with: by the
-/// user, who disconnected it, or by offering to reconnect. A session that merely
-/// can't be found may never have been set up, which nobody has heard of.
-fn has_ended(tray: &ksni::blocking::Handle<VpnTray>, session_path: &str) -> bool {
-    tray.update(|t| t.has_ended(session_path)).unwrap_or(false)
+/// Pass on `error`, which came of something done with a session, unless the session
+/// was ended on purpose meanwhile: see [`ended_on_purpose`].
+pub(super) fn unless_ended_on_purpose(
+    session_path: &str,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
+    if ended_on_purpose(session_path) {
+        info!("Session {} was ended meanwhile: {}", session_path, error);
+        return Ok(());
+    }
+    Err(error)
 }
 
 /// Start a session just created, or show its sign-in window. Lets go of `guard`
@@ -336,6 +413,17 @@ pub(crate) async fn session_action(
 /// Resume a paused session, re-requesting credentials if the server
 /// invalidated the session while paused (e.g. session timeout).
 pub(crate) async fn resume_session(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> anyhow::Result<()> {
+    match resume_or_ask(dbus, session_path, tray).await {
+        Ok(()) => Ok(()),
+        Err(e) => unless_ended_on_purpose(session_path, e),
+    }
+}
+
+async fn resume_or_ask(
     dbus: &zbus::Connection,
     session_path_str: &str,
     tray: &ksni::blocking::Handle<VpnTray>,
@@ -462,53 +550,6 @@ pub(crate) async fn disconnect_and_notify(
 mod tests {
     use super::*;
 
-    const P1: &str = "/net/openvpn/v3/sessions/test000000000001";
-    const P2: &str = "/net/openvpn/v3/sessions/test000000000002";
-
-    fn cleanup(paths: &[&str]) {
-        if let Ok(mut set) = USER_DISCONNECTED.lock() {
-            for p in paths {
-                set.remove(*p);
-            }
-        }
-    }
-
-    #[test]
-    fn test_user_disconnected_insert_and_remove() {
-        cleanup(&[P1]);
-        USER_DISCONNECTED.lock().unwrap().insert(P1.to_string());
-        let removed = USER_DISCONNECTED.lock().unwrap().remove(P1);
-        assert!(removed, "inserted path should be removable");
-        let again = USER_DISCONNECTED.lock().unwrap().remove(P1);
-        assert!(!again, "second remove of same path should return false");
-    }
-
-    #[test]
-    fn test_user_disconnected_missing_path_returns_false() {
-        cleanup(&[P2]);
-        let removed = USER_DISCONNECTED.lock().unwrap().remove(P2);
-        assert!(!removed, "removing absent path should return false");
-    }
-
-    #[test]
-    fn test_user_disconnected_multiple_sessions() {
-        cleanup(&[P1, P2]);
-        {
-            let mut set = USER_DISCONNECTED.lock().unwrap();
-            set.insert(P1.to_string());
-            set.insert(P2.to_string());
-        }
-        USER_DISCONNECTED.lock().unwrap().remove(P1);
-        let p2_present = USER_DISCONNECTED.lock().unwrap().contains(P2);
-        assert!(p2_present, "P2 should still be present after removing P1");
-        cleanup(&[P2]);
-    }
-
-    #[test]
-    fn test_user_disconnected_lock_accessible() {
-        let _guard = USER_DISCONNECTED.lock().unwrap();
-    }
-
     #[test]
     fn failed_disconnect_of_a_live_session_is_forgotten() {
         // Otherwise a real drop hours later counts as wanted and the firewall
@@ -537,6 +578,52 @@ mod tests {
         USER_DISCONNECTED.lock().unwrap().insert(PATH.to_string());
         settle_failed_disconnect(PATH, true, false);
         assert!(USER_DISCONNECTED.lock().unwrap().remove(PATH));
+    }
+
+    fn error_after(path: &str) -> anyhow::Result<()> {
+        unless_ended_on_purpose(path, anyhow::anyhow!("no such session"))
+    }
+
+    #[test]
+    fn an_error_is_dropped_only_for_a_session_ended_on_purpose() {
+        // By the user, by the app after a failure, or to make way for a new one.
+        const USER: &str = "/net/openvpn/v3/sessions/test_purpose_user";
+        const FAILED: &str = "/net/openvpn/v3/sessions/test_purpose_failed";
+        const REPLACED: &str = "/net/openvpn/v3/sessions/test_purpose_replaced";
+        assert!(mark_user_disconnect(USER));
+        record_session_failure(FAILED, false);
+        assert!(crate::app::leftover_sessions::mark_replaced(REPLACED));
+        for path in [USER, FAILED, REPLACED] {
+            assert!(error_after(path).is_ok(), "{path}");
+        }
+        // Still there after all: the next error is a real one.
+        settle_failed_disconnect(USER, true, true);
+        take_session_failure(FAILED);
+        crate::app::leftover_sessions::unmark_replaced(REPLACED);
+        for path in [USER, FAILED, REPLACED] {
+            assert!(error_after(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_ended_by_itself_or_never_started_keeps_its_error() {
+        // OpenVPN3 sends SessDestroyed for one that it failed to set up, too.
+        const PATH: &str = "/net/openvpn/v3/sessions/test_purpose_none";
+        assert!(!take_end_markers(PATH).on_purpose());
+        assert!(error_after(PATH).is_err());
+    }
+
+    #[test]
+    fn the_purpose_is_known_for_a_while_after_the_session_is_gone() {
+        const PATH: &str = "/net/openvpn/v3/sessions/test_purpose_gone";
+        assert!(mark_user_disconnect(PATH));
+        let markers = take_end_markers(PATH);
+        assert!(markers.by_user && !markers.replaced && markers.failure.is_none());
+        // The call that fails because of it may return after SessDestroyed.
+        assert!(error_after(PATH).is_ok());
+        assert!(!take_end_markers(PATH).by_user, "consumed once");
+        forget_end(PATH);
+        assert!(error_after(PATH).is_err());
     }
 
     #[test]

@@ -25,14 +25,19 @@ Two-layer system for protecting user traffic when a VPN tunnel drops:
 
 A system D-Bus service running as root, activated on first call.
 
-- **`service.rs`** — D-Bus interface with `ApplyRules` and `RemoveRules`
-  methods (plus `AddRules`, the single-tunnel form older GUIs call).
+- **`service.rs`** — D-Bus interface with `ApplyRules`, `RefreshRules` and
+  `RemoveRules` methods (plus `AddRules`, the single-tunnel form older GUIs call).
   Validates all inputs before generating nft rules.
 - **`nft.rs`** — Pure nft rule generator. Produces nft scripts for a
   dedicated `inet openvpn3_killswitch` table.
-- **`watcher.rs`** — Monitors the GUI's D-Bus bus name. Auto-removes rules
-  and bypass routes if the GUI disappears (quit, crash, force-kill), whichever
-  of the two is active.
+- **`firewall.rs`**, **`routes.rs`** — Load and remove the rules and the bypass
+  routes. Each makes one change at a time, and records which client it was for.
+- **`watcher.rs`**, **`installed.rs`** — Wait for the GUI's D-Bus bus name to
+  disappear (quit, crash, force-kill), then remove what is still installed for it.
+  Rules or routes that a restarted GUI has replaced by then stay.
+- **`system.rs`**, **`tool.rs`** — What the helper does to the system, and the time
+  limit on every command. `order_tests.rs` puts a stand-in
+  in its place and runs overlapping calls in every order.
 
 ### GUI proxy (`gui/src/dbus/killswitch.rs`)
 
@@ -71,9 +76,13 @@ table inet openvpn3_killswitch {
     chain output {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept
+        icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+        ip6 daddr ff02::/16 icmpv6 type { mld-listener-report, mld2-listener-report } accept
+        ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept
         ip  daddr { <ipv4 server ips> } accept
         ip6 daddr { <ipv6 server ips> } accept    # only if list non-empty
         ip  daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept    # if allow-lan
+        ip6 daddr { fe80::/10, fc00::/7 } accept  # if allow-lan
         oifname "<interface>" accept              # one line per tunnel
     }
 }
@@ -94,6 +103,7 @@ error is real. It is reported, and the GUI warns that traffic may stay blocked)
 | Rule | Reason |
 |------|--------|
 | `oifname lo accept` | Local resolver stubs, dbus, X11 — break without this |
+| `icmpv6 type { nd-… }`, `mld…`, `udp dport 547` | What IPv6 needs to stay connected to the local network: finding its neighbours, the router among them, and renewing the address by DHCPv6. Without it a server reached over IPv6 is lost once one of them expires. The system sends these on the local network only |
 | `ip daddr { server_ips }` | Carries the tunnel itself, and lets reconnect attempts reach the gateway after a drop |
 | `oifname "<interface>"` | The actual tunneled traffic |
 
@@ -101,15 +111,16 @@ There is deliberately no `ct state established,related accept`. It applies to an
 interface, so a connection opened before the VPN, which stalls while the tunnel is
 up, carried on over the physical network once the tunnel was lost. The cost is that
 replies to connections coming in from outside the LAN are blocked too, and those
-from the LAN with "Allow LAN" off. "Allow LAN" covers the private IPv4 ranges only,
-so replies over IPv6 are blocked either way.
+from the LAN with "Allow LAN" off. "Allow LAN" covers the private ranges of IPv4 and
+IPv6. A device that is addressed by a public IPv6 address is blocked even if it is on
+the same network: the rules can't tell it from one on the internet.
 
 ## Settings
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `enable-kill-switch` | bool | `false` | Master toggle. When true, firewall rules are applied on connect. |
-| `kill-switch-allow-lan` | bool | `true` | Allow RFC1918 (IPv4) LAN traffic through the firewall. |
+| `kill-switch-allow-lan` | bool | `true` | Allow traffic to private addresses (IPv4 and IPv6) through the firewall. |
 | `kill-switch-block-during-pause` | bool | `false` | Keep rules applied during Pause. `false` = remove on pause, re-apply on resume. |
 | `warn-on-unexpected-disconnect` | bool | `true` | Show persistent notification on unexpected tunnel drop. |
 
@@ -178,6 +189,54 @@ Closing the sign-in window of a reconnect only ends that attempt, and asks again
 with Reconnect/Dismiss. So does a reconnect that fails to start. The OpenVPN3
 sessions service exits by itself after a few idle minutes; that changes nothing.
 
+### When something else removes the rules
+
+Anything that runs as root can do that: `nft flush ruleset`, another firewall that
+starts, a helper that ends. With every statistics refresh (`stats-refresh-interval`)
+the GUI calls `RefreshRules`, for as long as the rules should be up, also without a VPN
+(`status_handler/rules_check.rs`). The helper compares the table with what it read back
+right after loading it, and loads it again if it is gone or differs in any way. A helper
+that has started since says that it knows of no rules, and the GUI loads them again: for
+the VPNs that are up or, without any, the last ones. So it does after a load that failed
+while older rules were up. What the GUI keeps up is what it last wanted to load; that
+ends before the rules are removed, so a removal that fails doesn't bring them back. If
+the rules can't be reloaded when one of several VPNs ends or pauses, the ones from
+before stay up until a check has loaded the new ones.
+
+If the very first rules for a VPN can't be loaded, they are tried again for as long as a
+VPN is up. A VPN whose tunnel couldn't be read is missing in the rules, so its traffic is
+blocked; it is added as soon as a check can read it.
+
+- **Restored** — a persistent notification says that traffic may have leaked. If it keeps
+  happening, the user is told again only after the rules have stayed up for 10 minutes.
+- **Not possible** — the tray shows "Kill-switch: Not working", a persistent
+  notification says so, and it is tried again with every refresh. This is also shown if
+  the helper is gone and two refreshes in a row can't start it.
+- **Can't be told** — nothing changes; the GUI logs it once.
+
+Restored without asking, because protection ends only on the user's decision, and nobody
+may be looking. So `nft flush ruleset` doesn't get a blocked user back online for long;
+Unblock Internet does.
+
+The gap of up to one refresh interval remains. nftables could close it with a table that
+only its owner may change (`flags owner`), but the owner has to stay connected to the
+kernel, and the helper runs `nft` for each change.
+
+### When one of several VPNs ends
+
+The rules are one table for all VPNs. They stay up for as long as another VPN needs them
+(`tray/protection.rs`): one that is up, one that is protected and reconnecting, paused with
+blocking on, or waiting for a sign-in, and a lost one that is on its way back as a new
+session, by auto-reconnect or because the user chose Reconnect. The last known servers stay
+allowed, so they can come back, and so does the server of a VPN paused without blocking.
+Until then all traffic is blocked if no VPN is up, and Unblock Internet ends that.
+
+A lost VPN that only waits for an answer to Reconnect/Dismiss doesn't count: it isn't
+coming back by itself, and who disconnects the last VPN then wants to go on without.
+Cancelling an attempt for another VPN that never came up releases nothing.
+
+Rules that can't be removed are tried again with every statistics refresh.
+
 ### On pause
 
 Controlled by `kill-switch-block-during-pause`:
@@ -202,7 +261,9 @@ Flipping the kill-switch checkbox in Preferences takes immediate effect:
 
 - **ON** → rules applied for all currently-connected sessions.
 - **OFF** → rules removed immediately.
-- **Allow LAN or the bypass list changed while ON** → rules reloaded. Bypass
+- **Allow LAN or the bypass list changed while ON** → rules reloaded, also while
+  everything is blocked. A new bypass list waits for the next VPN then, unless it is
+  empty. Bypass
   routes and list go first, since loading the rules writes that list into them.
 
 ### Cold start
@@ -275,6 +336,9 @@ The helper ships as a separate package (`openvpn3-killswitch-helper`) with:
 - **Rule leakage on crash:** If the GUI crashes without removing rules,
   the user is locked out of the internet. Mitigation: the helper watches
   the GUI's D-Bus name and auto-removes rules if the name disappears.
+- **The system bus restarts:** the helper loses its connection for good, so nothing
+  reaches it any more. The rules stay: only the user ends the protection. To get back
+  online, `sudo nft delete table inet openvpn3_killswitch`, or restart the computer.
 - **Race condition on reconnect:** Old tunnel down, new tunnel not yet up.
   Rules from old tunnel may block the new connection attempt. Partial
   mitigation: the address of the server that was connected stays allowed. Other

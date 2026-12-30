@@ -19,10 +19,13 @@ use handlers::{
 
 mod handlers;
 mod killswitch_glue;
+mod rules_check;
+
+pub(crate) use rules_check::check_rules;
 
 pub(crate) use killswitch_glue::{
-    KillSwitchSync, protection_snapshot, release_kill_switch, release_kill_switch_after,
-    sync_kill_switch,
+    KillSwitchSync, release_kill_switch, resync_kill_switch, rules_needed, settle_rules,
+    sync_kill_switch, tell_applied,
 };
 
 /// Update a session's status and reset the stats/idle baseline when the
@@ -45,6 +48,7 @@ pub(super) fn apply_status_transition(session: &mut SessionInfo, status: Session
     session.status = status;
     let now_connected = session.status.is_connected();
     if !was_connected && now_connected {
+        session.up_since = Some(std::time::Instant::now());
         session.last_bytes_in = 0;
         session.last_bytes_out = 0;
         session.idle_started_at = None;
@@ -214,6 +218,9 @@ pub(super) async fn setup_status_handler(
                     {
                         let p = path.clone();
                         let status = SessionStatus::new(major, minor, message.to_string());
+                        if status.is_connected() {
+                            super::network_watch::look();
+                        }
                         tray_for_status.update(move |t| {
                             if let Some(session) = t.sessions.get_mut(&p) {
                                 apply_status_transition(session, status.clone());
@@ -363,6 +370,7 @@ mod tests {
             config_name: "T".into(),
             status: connected(),
             connected_at: None,
+            up_since: None,
             bytes_in: 999,
             bytes_out: 888,
             last_bytes_in: 999,
@@ -386,6 +394,20 @@ mod tests {
         assert!(s.idle_started_at.is_none());
         assert!(s.idle_since.is_none());
         assert!(s.status.is_connected());
+    }
+
+    #[test]
+    fn every_reconnect_counts_as_up_since_then() {
+        let mut s = seeded_connected();
+        apply_status_transition(&mut s, connected());
+        assert_eq!(s.up_since, None, "nothing new");
+        let mut last = None;
+        for _ in 0..2 {
+            apply_status_transition(&mut s, failed());
+            apply_status_transition(&mut s, connected());
+            assert!(s.up_since > last);
+            last = s.up_since;
+        }
     }
 
     #[test]

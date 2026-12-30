@@ -18,7 +18,9 @@ use crate::settings::Settings;
 use crate::tray::{TrayAction, VpnTray};
 
 use super::config_ops::{import_config, refresh_configs, remove_config};
-use super::session_ops::{connect_to_config, disconnect_by_user, session_action};
+use super::session_ops::{
+    connect_to_config, disconnect_by_user, session_action, unless_ended_on_purpose,
+};
 
 /// Handle an action dispatched from the tray menu.
 ///
@@ -49,7 +51,9 @@ pub(crate) fn handle_tray_action(
         TrayAction::ForgetCredentials(config_path) => {
             handle_forget_credentials(config_path, tray, parent)
         }
-        TrayAction::DismissDrop => super::signal_handlers::dismiss_drop(dbus, tray),
+        TrayAction::DismissDrop(config_path) => {
+            super::signal_handlers::dismiss_drop(dbus, tray, config_path.as_deref())
+        }
         TrayAction::AskAfterDrop(config_path, config_name) => {
             handle_ask_after_drop(config_path, config_name, tray, parent)
         }
@@ -103,7 +107,8 @@ async fn connect_or_prompt(
         if let Some(action_tx) = action_tx {
             let name = crate::tray::resolve_config_name(tray, config_path);
             let path = config_path.to_string();
-            crate::dialogs::show_reconnect_notification(path, name, true, action_tx);
+            let blocked = crate::tray::is_blocking(tray);
+            crate::dialogs::show_reconnect_notification(path, name, blocked, action_tx);
         }
     }
     result
@@ -226,7 +231,11 @@ fn handle_pause(session_path: &str, dbus: &zbus::Connection) {
         "pause",
         "Pause Failed",
         "Could not pause VPN session",
-        async move { session_action(&dbus, &session_path, "pause").await },
+        async move {
+            session_action(&dbus, &session_path, "pause")
+                .await
+                .or_else(|e| unless_ended_on_purpose(&session_path, e))
+        },
     );
 }
 
@@ -255,7 +264,11 @@ fn handle_restart(session_path: &str, dbus: &zbus::Connection) {
         "restart",
         "Restart Failed",
         "Could not restart VPN session",
-        async move { session_action(&dbus, &session_path, "restart").await },
+        async move {
+            session_action(&dbus, &session_path, "restart")
+                .await
+                .or_else(|e| unless_ended_on_purpose(&session_path, e))
+        },
     );
 }
 

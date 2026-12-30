@@ -25,7 +25,9 @@ jobs:
             libadwaita-1-dev \
             libglib2.0-bin \
             dbus \
-            pkg-config
+            pkg-config \
+            nftables \
+            iproute2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -59,3 +61,10 @@ jobs:
 
       - name: Settings schema test
         run: bash tests/gsettings_schema_test.sh
+
+      - name: Helper kernel tests
+        run: |
+          # Ubuntu doesn't let ordinary users create network namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo modprobe -a dummy veth nf_tables
+          bash tests/helper_kernel_test.sh

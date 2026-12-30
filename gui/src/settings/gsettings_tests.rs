@@ -106,6 +106,14 @@ fn test_set_auto_reconnect_no_panic() {
 }
 
 #[test]
+fn restart_on_network_change_is_off_without_settings() {
+    let settings = Settings::new_empty();
+    settings.set_restart_on_network_change(true);
+    assert!(!settings.restart_on_network_change());
+    assert!(!settings.has_restart_on_network_change());
+}
+
+#[test]
 fn test_auto_reconnect_delay_default() {
     assert_eq!(Settings::new_empty().auto_reconnect_delay_seconds(), 30);
 }

@@ -43,8 +43,7 @@ use slots::{CredentialSlot, build_labels_to_try, field_specs, saved_value};
 /// Fetch credential input slots from D-Bus and show the credentials dialog.
 ///
 /// Reads the D-Bus queue to discover slots, and again once the keyring is unlocked
-/// ([`slots_still_open`]), then delegates to `show_credentials_with_slots` for the
-/// dialog loop (which never re-queries).
+/// ([`still_wanted`]), then hands over to [`ask`] for the dialog loop.
 ///
 /// `prefilled` carries previously entered values (e.g. after an `invalid-input`
 /// retry) so the user doesn't have to re-type everything.
@@ -59,13 +58,8 @@ pub(crate) async fn request_credentials(
     config_name: &str,
     prefilled: HashMap<String, String>,
 ) -> anyhow::Result<()> {
-    let dbus = dbus.clone();
-    let session_path = session_path.to_string();
-    let config_path = config_path.to_string();
-    let config_name = config_name.to_string();
-
-    let session = SessionProxy::builder(&dbus)
-        .path(session_path.as_str())?
+    let session = SessionProxy::builder(dbus)
+        .path(session_path)?
         .cache_properties(CacheProperties::No)
         .build()
         .await?;
@@ -85,6 +79,19 @@ pub(crate) async fn request_credentials(
         session_path,
     );
 
+    // Open ONE keyring handle for the whole resolution and unlock it once.
+    // Previously each get_async opened its own Keyring::new() — N labels meant
+    // N opens, and none shared unlock state, so a locked collection left every
+    // field blank with no signal. Unlock before the loop so the system prompt
+    // fires before our dialog, not under it.
+    let keyring = open_and_unlock_keyring().await;
+
+    // The user may have taken long over that, and the session may want something
+    // else by now.
+    let Some(slots) = still_wanted(dbus, &session, slots).await? else {
+        return Ok(());
+    };
+
     // Resolve keyring values in async context before entering the sync dialog loop.
     // Prefilled values (from a previous attempt) take priority over keyring values.
     // Resolve for actual queue slots, standard field labels, AND common label
@@ -94,17 +101,9 @@ pub(crate) async fn request_credentials(
     // Key the store on the unique config PATH (#2 fix) — not the display name,
     // which two configs may share. config_name is passed to get_with_keyring
     // solely as the legacy key for the read-on-miss migration.
-    let cred_key = config_path.clone();
     let cred_store = crate::credentials::CredentialStore::default();
     let mut resolved = prefilled;
     let labels_to_try = build_labels_to_try(&slots);
-
-    // Open ONE keyring handle for the whole resolution and unlock it once.
-    // Previously each get_async opened its own Keyring::new() — N labels meant
-    // N opens, and none shared unlock state, so a locked collection left every
-    // field blank with no signal. Unlock before the loop so the system prompt
-    // fires before our dialog, not under it.
-    let keyring = open_and_unlock_keyring().await;
 
     // Read against the single unlocked handle. Classify the outcome instead
     // of the old `.ok().flatten()`, which conflated *locked/error* with
@@ -114,51 +113,67 @@ pub(crate) async fn request_credentials(
         &slots,
         keyring.as_ref(),
         &cred_store,
-        &cred_key,
-        &config_name,
+        config_path,
+        config_name,
         &mut resolved,
     )
     .await;
 
-    // The user may have taken long to unlock the keyring, and nothing takes down a
-    // window that opens after its session ended or connected.
-    let still_open = slots_still_open(&session, slots).await;
-    if still_open.is_err()
-        && super::leftover_sessions::is_registered(&dbus, &session_path).await == Some(false)
-    {
-        info!("Session {} ended before it was signed in to", session_path);
-        return Ok(());
-    }
-    let Some(slots) = still_open? else {
-        info!("Session {} was signed in to meanwhile", session_path);
-        return Ok(());
-    };
-
-    // Delegate to the dialog loop — never re-queries D-Bus or keyring
-    show_credentials_with_slots(
-        dbus.clone(),
-        session_path.clone(),
-        config_path,
-        config_name,
-        &slots,
-        &resolved,
-    );
-    // Connected just before the window was there to be taken down.
-    if is_connected(&session).await.unwrap_or(false) {
-        crate::dialogs::close_credentials_dialog(&session_path);
-    }
+    ask(dbus, &session, config_path, config_name, &slots, &resolved).await;
     Ok(())
 }
 
-/// Whether the session itself says that it is up.
-async fn is_connected(session: &SessionProxy<'_>) -> zbus::Result<bool> {
-    let (major, minor, _) = session.status().await?;
-    Ok(SessionStatus::new(major, minor, String::new()).is_connected())
+/// Show the sign-in window for what `session` waits for, unless that has changed by
+/// the time it is there: whatever ends or connects the session takes down only a
+/// window that is open already.
+async fn ask(
+    dbus: &zbus::Connection,
+    session: &SessionProxy<'_>,
+    config_path: &str,
+    config_name: &str,
+    slots: &[CredentialSlot],
+    prefilled: &HashMap<String, String>,
+) {
+    let session_path = session.inner().path().as_str();
+    show_credentials_with_slots(
+        dbus.clone(),
+        session_path.to_string(),
+        config_path.to_string(),
+        config_name.to_string(),
+        slots,
+        prefilled,
+    );
+    // Without a clear answer it stays: the session may well need it.
+    if let Ok(None) = still_wanted(dbus, session, slots.to_vec()).await {
+        crate::dialogs::close_credentials_dialog(session_path);
+    }
+}
+
+/// [`slots_still_open`], and `None` as well for a session that has ended: its
+/// `SessDestroyed` is what offers to reconnect.
+async fn still_wanted(
+    dbus: &zbus::Connection,
+    session: &SessionProxy<'_>,
+    asked: Vec<CredentialSlot>,
+) -> anyhow::Result<Option<Vec<CredentialSlot>>> {
+    let path = session.inner().path().as_str();
+    let open = slots_still_open(session, asked).await;
+    if let Err(e) = &open
+        && super::leftover_sessions::is_registered(dbus, path).await == Some(false)
+    {
+        info!("Session {} ended before it was signed in to: {}", path, e);
+        return Ok(None);
+    }
+    if let Ok(None) = &open {
+        info!("Session {} needs no sign-in any more", path);
+    }
+    open
 }
 
 /// What `session` still waits for, asked again after `asked` was read and time has
 /// passed. `None` if nothing: all of it was entered meanwhile, through another
-/// window, or the session is up. Cancelling one more window would disconnect it.
+/// window, or the session is under way. Cancelling one more window would disconnect
+/// it.
 ///
 /// OpenVPN3 lists only what has not been provided yet, but keeps listing a code
 /// when the sign-in was approved in another way. Hence the status. A session that
@@ -170,7 +185,8 @@ async fn slots_still_open(
     let type_groups = session.UserInputQueueGetTypeGroup().await?;
     // It may want something else by now, e.g. a code after the password.
     let now = collect_credential_slots(session, &type_groups).await;
-    if is_connected(session).await? {
+    let (major, minor, _) = session.status().await?;
+    if SessionStatus::new(major, minor, String::new()).is_under_way() {
         return Ok(None);
     }
     let open = type_groups
@@ -473,6 +489,39 @@ mod tests {
                 assert_eq!(names(still).unwrap(), ["auth_pending"]);
             },
         );
+    }
+
+    #[test]
+    fn a_session_under_way_gets_no_window_for_an_old_code() {
+        // Approved on a phone, then paused and resumed: still in the queue.
+        with_queue(
+            Some(vec![(6, "auth_pending")]),
+            async |dbus, session, state| {
+                let first = asked(&session).await;
+                // Connecting, reconnecting, pausing, paused, resuming
+                for minor in [6, 12, 13, 14, 15] {
+                    state.lock().unwrap().status = (2, minor);
+                    let still = still_wanted(dbus, &session, first.clone()).await;
+                    assert!(still.unwrap().is_none(), "2/{minor}");
+                }
+                // Asked for something, which the server always announces.
+                state.lock().unwrap().status = INPUT_REQUIRED;
+                let still = still_wanted(dbus, &session, first).await.unwrap();
+                assert_eq!(names(still).unwrap(), ["auth_pending"]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_session_that_ended_wants_nothing_but_one_that_cannot_be_asked_is_unknown() {
+        with_queue(None, async |dbus, session, state| {
+            let first = vec![CredentialSlot::named("password", true)];
+            // Listed, so it is there: the window must not be taken for settled.
+            assert!(still_wanted(dbus, &session, first.clone()).await.is_err());
+            state.lock().unwrap().listed = false;
+            let still = still_wanted(dbus, &session, first).await;
+            assert!(still.unwrap().is_none());
+        });
     }
 
     #[test]

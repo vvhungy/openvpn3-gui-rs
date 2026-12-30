@@ -114,6 +114,18 @@
       </description>
     </key>
 
+    <key name="restart-on-network-change" type="b">
+      <default>false</default>
+      <summary>Restart the VPN when the network changes</summary>
+      <description>
+        When the network a VPN was connected over is lost, the VPN is restarted
+        as soon as there is a network again, be it another one or the same. It
+        would otherwise keep trying to reach its server by the old way until it
+        times out. The sign-in is reused; a server that wants a new one-time code
+        asks again.
+      </description>
+    </key>
+
     <key name="enable-kill-switch" type="b">
       <default>false</default>
       <summary>Enable kill-switch firewall enforcement</summary>
@@ -131,9 +143,10 @@
       <default>true</default>
       <summary>Allow LAN access while kill-switch is active</summary>
       <description>
-        When the kill-switch is engaged, also permit traffic to RFC1918
-        private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) so
-        local devices like printers and NAS keep working. Disable for
+        When the kill-switch is engaged, also permit traffic to private
+        addresses (IPv4: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16; IPv6:
+        fe80::/10, fc00::/7) so local devices like printers and NAS keep
+        working. Disable for
         strictest isolation.
       </description>
     </key>

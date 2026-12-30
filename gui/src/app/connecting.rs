@@ -74,17 +74,8 @@ fn next_step(status: &SessionStatus) -> NextStep {
         )
     {
         NextStep::Replace
-    } else if status.major == StatusMajor::Connection
-        && matches!(
-            status.minor,
-            ConnInit
-                | ConnConnecting
-                | ConnConnected
-                | ConnReconnecting
-                | ConnPausing
-                | ConnPaused
-                | ConnResuming
-        )
+    } else if status.is_under_way()
+        || (status.major == StatusMajor::Connection && status.minor == ConnInit)
     {
         NextStep::Leave
     } else {
@@ -160,11 +151,13 @@ pub(super) async fn continue_open_session(
             close_replaced(dbus, vec![path]).await;
             Ok(OpenSession::None)
         }
-        NextStep::Start => Ok(if super::session_ops::start_session(&session).await? {
-            OpenSession::Settled
-        } else {
-            OpenSession::NeedsCredentials(path)
-        }),
+        NextStep::Start => match super::session_ops::start_session(&session).await {
+            Ok(true) => Ok(OpenSession::Settled),
+            Ok(false) => Ok(OpenSession::NeedsCredentials(path)),
+            Err(e) => {
+                super::session_ops::unless_ended_on_purpose(&path, e).map(|()| OpenSession::Settled)
+            }
+        },
     }
 }
 

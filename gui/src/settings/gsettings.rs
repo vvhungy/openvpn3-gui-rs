@@ -288,30 +288,48 @@ impl Settings {
         }
     }
 
-    /// The settings, if their installed schema knows `log-level`. Reading a key it
-    /// lacks aborts the app, and this one is read first thing at startup: a new
-    /// build next to an older installed schema must still start.
-    fn with_log_level(&self) -> Option<&GioSettings> {
+    /// The settings, if their installed schema knows `key`. Reading a key it lacks
+    /// aborts the app: a new build next to an older installed schema must still run.
+    fn with_key(&self, key: &str) -> Option<&GioSettings> {
         self.settings
             .as_ref()
-            .filter(|s| s.settings_schema().is_some_and(|s| s.has_key("log-level")))
+            .filter(|s| s.settings_schema().is_some_and(|s| s.has_key(key)))
+    }
+
+    /// Whether the VPN is restarted when the network changes (default false)
+    pub fn restart_on_network_change(&self) -> bool {
+        self.with_key("restart-on-network-change")
+            .is_some_and(|s| s.boolean("restart-on-network-change"))
+    }
+
+    /// Whether [`Self::restart_on_network_change`] can be stored.
+    pub fn has_restart_on_network_change(&self) -> bool {
+        self.with_key("restart-on-network-change").is_some()
+    }
+
+    pub fn set_restart_on_network_change(&self, enabled: bool) {
+        if let Some(settings) = self.with_key("restart-on-network-change")
+            && let Err(e) = settings.set_boolean("restart-on-network-change", enabled)
+        {
+            error!("Failed to set restart-on-network-change: {}", e);
+        }
     }
 
     /// Whether the log level can be stored.
     pub fn has_log_level(&self) -> bool {
-        self.with_log_level().is_some()
+        self.with_key("log-level").is_some()
     }
 
     /// How much the app logs, as a `LogLevel` id; empty if it can't be read
     pub fn log_level(&self) -> String {
-        self.with_log_level()
+        self.with_key("log-level")
             .map(|s| s.string("log-level").to_string())
             .unwrap_or_default()
     }
 
     /// Set how much the app logs
     pub fn set_log_level(&self, id: &str) {
-        if let Some(settings) = self.with_log_level()
+        if let Some(settings) = self.with_key("log-level")
             && let Err(e) = settings.set_string("log-level", id)
         {
             error!("Failed to set log-level: {}", e);
@@ -321,7 +339,7 @@ impl Settings {
     /// Call `changed` with the new id whenever the log level is changed, by
     /// Preferences or from outside the app.
     pub fn connect_log_level_changed(&self, changed: impl Fn(&str) + 'static) {
-        if let Some(settings) = self.with_log_level() {
+        if let Some(settings) = self.with_key("log-level") {
             settings.connect_changed(Some("log-level"), move |s, key| changed(&s.string(key)));
             // GSettings reports changes only for keys read after connecting.
             let _ = settings.string("log-level");

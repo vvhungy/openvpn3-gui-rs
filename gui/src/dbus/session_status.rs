@@ -88,6 +88,26 @@ impl SessionStatus {
     pub fn is_paused(&self) -> bool {
         self.major == StatusMajor::Connection && self.minor == StatusMinor::ConnPaused
     }
+
+    /// True once the session has been started and has all it asked for so far: up,
+    /// paused, or on its way from one to the other.
+    ///
+    /// OpenVPN3 (v27) starts a session only with every value provided, and announces
+    /// each one it wants later with "input required". What its input queue still
+    /// lists in these states is a request that was settled in another way.
+    pub fn is_under_way(&self) -> bool {
+        use StatusMinor::*;
+        self.major == StatusMajor::Connection
+            && matches!(
+                self.minor,
+                ConnConnecting
+                    | ConnConnected
+                    | ConnReconnecting
+                    | ConnPausing
+                    | ConnPaused
+                    | ConnResuming
+            )
+    }
 }
 
 impl Default for SessionStatus {
@@ -122,6 +142,22 @@ mod tests {
         assert!(SessionStatus::new(2, 7, String::new()).is_connected());
         assert!(!SessionStatus::new(2, 6, String::new()).is_connected());
         assert!(!SessionStatus::new(3, 7, String::new()).is_connected());
+    }
+
+    #[test]
+    fn a_session_is_under_way_only_while_it_wants_nothing() {
+        // Connecting, connected, reconnecting, pausing, paused, resuming
+        for minor in [6, 7, 12, 13, 14, 15] {
+            assert!(SessionStatus::new(2, minor, String::new()).is_under_way());
+        }
+        // Configuration OK, input required, disconnecting, disconnected, failed,
+        // sign-in refused, done; challenge, web sign-in; no status, unknown
+        let others = [(2, 2), (2, 4), (2, 8), (2, 9), (2, 10), (2, 11), (2, 16)];
+        let more = [(3, 21), (3, 22), (0, 0), (3, 7), (2, 99)];
+        for (major, minor) in others.into_iter().chain(more) {
+            let status = SessionStatus::new(major, minor, String::new());
+            assert!(!status.is_under_way(), "{major}/{minor}");
+        }
     }
 
     #[test]

@@ -205,13 +205,33 @@ via priority-space analysis. Range **100–101** reserved for split-tunnel
    split-tunneling.* Default `rp_filter=1` (strict) drops bypass replies
    whose return path differs from arrival interface. Helper sets
    `rp_filter=2` (loose) on physical bypass iface during apply, captures
-   original value, restores on remove. **Signal:** `nstat | grep -i martian`
+   original value, restores on remove. Calls that change routes run one at a
+   time (`helper/src/routes.rs`): two at once would record the loose value as
+   the original. **Signal:** `nstat | grep -i martian`
    rises; outbound visible in `mtr` but no reply.
+   IPv6 has no such setting, and its default route may use another interface, or
+   no gateway (e.g. PPP); each family is captured on its own. Default routes
+   through a VPN interface are passed over. On a network without IPv6, the IPv6
+   entries of the list are reported as failed ("Split Tunneling Partially
+   Applied"), as nothing bypasses them there.
 4. **Conntrack stale entries.** New rule applies to new flows only —
    existing tun0-flows persist. Helper invokes `conntrack -D -d <cidr>`
    after rule add. **Signal:** existing flows tun0, new flows physical.
 5. **Pre-VPN gateway becomes stale.** Roaming Wi-Fi invalidates captured
-   gateway. Out of scope for PoC 1; handled in D5.
+   gateway. Out of scope for PoC 1; handled in D5 for Resume, and otherwise by
+   `RefreshBypassRoutes`: when an interface loses its last IPv4 address, the
+   kernel drops our IPv4 route along with it, while the rules stay. Bypassed
+   networks then go through the VPN without any error. The IPv6 route stays and
+   points to the old router. The helper compares the default routes and its own
+   routes and rules with what it installed (`Routes::refresh`), and makes them
+   again only if they differ. The app asks for that 2 s after GLib's
+   `NetworkMonitor` has reported the last change, and with every statistics
+   refresh. The comparison is needed: the monitor also reports changes to our own
+   table, and misses a new gateway on the same subnet. The user is notified only
+   if the result is a different one. What fails is tried once more with the next
+   refresh. A helper that was restarted has no routes and says so, and the app
+   applies them again. **Signal:** `ip route show table 100` is empty while
+   `ip rule show priority 100` is not.
 
 **PoC 1 pass criteria** (with kill-switch ON, bypass CIDR `8.8.8.8/32`):
 - `mtr 8.8.8.8` shows physical interface, no tun0
@@ -250,7 +270,7 @@ flush-and-rewrite, not delta).
 **Drift prevention:** scoped to priority 100–101 + `bypass` table only.
 External admin rules at other priorities untouched.
 
-## D4 — Lifecycle ordering: 7 entry points, independent layers
+## D4 — Lifecycle ordering: 8 entry points, independent layers
 
 **Coupling decision:** bypass routing layer (ip rule + ip route) is gated on
 *tunnel up + bypass list non-empty*. Bypass firewall layer (nft `@bypass_set`)
@@ -267,11 +287,12 @@ surprising side-effects when KS toggles.
 |---|---|---|
 | 1 | `dbus_init.rs` cold-start | Apply KS (if on) + apply bypass (if list non-empty) |
 | 2 | `killswitch_glue::on_connected` | Same as #1 |
-| 3 | `killswitch_glue::on_paused` | Bypass follows `kill-switch-block-during-pause` (D5) |
+| 3 | `killswitch_glue::on_paused` | None: the routes stay (D5) |
 | 4 | `signal_handlers.rs` user disconnect | Tear down bypass + tear down KS table |
 | 5 | `notification/mod.rs` Dismiss reconnect | Same as #4 |
 | 6 | `preferences/mod.rs` KS ON/OFF toggle | KS→ON: re-apply KS + re-add bypass set. KS→OFF: remove KS table; bypass routes persist. |
 | 7 | `preferences/mod.rs` Bypass list Save (**new**) | `SetBypassCidrs(new_list)` — full replace |
+| 8 | `network_watch.rs`, `stats_poller` | `RefreshBypassRoutes`: made again only if the network or the routes have changed |
 
 **State transitions** (KS × bypass — 4 cells, all defined):
 
@@ -286,11 +307,13 @@ meaningful). Revisit S23+ only if user demand emerges.
 
 ## D5 — Pause/Resume: re-capture gateway on every Resume
 
-Bypass inherits kill-switch's `kill-switch-block-during-pause` setting:
-- `true` → routes + nft set retained across pause; gateway re-captured on
-  Resume and routes replaced if changed (idempotent per D3).
-- `false` → both removed at Pause edge; full re-apply on Resume with fresh
-  gateway capture.
+The nft set goes with the kill-switch's `kill-switch-block-during-pause` setting:
+- `true` → retained across pause.
+- `false` → removed with the table at the Pause edge, applied again on Resume.
+
+The routes don't depend on the kill-switch (D4) and stay in both cases. The gateway
+is captured again on Resume, and with every refresh while paused (D2, failure
+mode 5).
 
 **Stale-gateway hazard** (the keystone D5 issue): captured pre-VPN gateway
 can go stale across a pause via Wi-Fi roam or DHCP lease renewal. Failure

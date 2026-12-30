@@ -55,6 +55,7 @@ assert_eq "enable-kill-switch default"             "false" "$(gsc_get enable-kil
 assert_eq "kill-switch-allow-lan default"          "true"  "$(gsc_get kill-switch-allow-lan)"
 assert_eq "show-first-run-help default"            "true"  "$(gsc_get show-first-run-help)"
 assert_eq "kill-switch-block-during-pause default" "false" "$(gsc_get kill-switch-block-during-pause)"
+assert_eq "restart-on-network-change default"      "false" "$(gsc_get restart-on-network-change)"
 
 # --- Unsigned int keys ---
 assert_eq "stats-refresh-interval default"     "uint32 30" "$(gsc_get stats-refresh-interval)"

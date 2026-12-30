@@ -101,7 +101,7 @@ fn build_drop_window(
     vbox.append(&make_button_row(
         release_label,
         "Reconnect",
-        send_and_close(TrayAction::DismissDrop),
+        send_and_close(TrayAction::DismissDrop(Some(config_path.clone()))),
         send_and_close(TrayAction::Connect(config_path)),
     ));
 

@@ -4,18 +4,19 @@
 //! Per Sprint 22 T4 D2 the routing layer is independent from the kill-switch
 //! firewall layer — this module ships symmetric v4+v6 rule install (closing
 //! the T5 PoC IPv6-leak finding), atomic teardown that matches on structural
-//! identifiers (table number) per CLAUDE.md, and `rp_filter` toggling with
-//! restore.
+//! identifiers (table number) per CLAUDE.md, and `rp_filter` access.
 //!
-//! All commands are spawned via `tokio::process::Command`. No public function
-//! holds the caller's `std::sync::Mutex<State>` lock across `.await` — that
-//! is the caller's responsibility.
+//! Single steps only: their order, and what is undone when one fails, is up to
+//! [`crate::routes`]. All commands are spawned via `tokio::process::Command`.
 
+use crate::ip;
+use crate::tool::{self, TOOL_TIMEOUT};
+use crate::uplink::{self, CapturedNet, Hop, NoHop};
 use crate::validation::MAX_BYPASS_CIDRS;
 use anyhow::{Context, Result, bail};
 use std::net::IpAddr;
-use std::process::Stdio;
 use tokio::process::Command;
+use tokio::time::error::Elapsed;
 use tracing::{info, warn};
 
 pub const TABLE_ID: u32 = 100;
@@ -23,25 +24,8 @@ pub const TABLE_NAME: &str = "openvpn3-bypass";
 pub const RULE_PRIORITY: u32 = 100;
 pub const RT_TABLES_FILE: &str = "/etc/iproute2/rt_tables.d/openvpn3-bypass.conf";
 
-// Absolute tool paths — a root service must not trust ambient `PATH` (matches
-// `NFT_BIN` in service.rs). `/usr/sbin` is the install location on all target
-// distros (Debian ≥bookworm, Fedora, Arch): under usr-merge `/sbin` is a
-// symlink to `/usr/sbin`, so `/usr/sbin/{ip,conntrack}` resolves everywhere
-// supported. Debian bullseye (non-usr-merge) keeps `ip` at `/sbin/ip` and is
-// unsupported (EOL June 2026). If a future target is non-usr-merge, these
-// constants need a runtime path probe — do not hardcode a second path.
-const IP_BIN: &str = "/usr/sbin/ip";
+// Absolute path: see `ip::IP_BIN`.
 const CONNTRACK_BIN: &str = "/usr/sbin/conntrack";
-
-/// Captured pre-VPN network attachment. v6 fields are optional — many
-/// networks are v4-only, in which case `gateway_v6` is `None` and the v6
-/// default route in table 100 is skipped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapturedNet {
-    pub gateway_v4: Option<String>,
-    pub gateway_v6: Option<String>,
-    pub iface: String,
-}
 
 /// Idempotently register `<TABLE_ID> <TABLE_NAME>` in rt_tables.d so the
 /// table name resolves in `ip route ... table <name>`. Helper runs as root,
@@ -64,123 +48,19 @@ pub async fn ensure_rt_tables_entry() -> Result<()> {
     Ok(())
 }
 
-/// Capture the current default gateway + outgoing interface for both
-/// families. Parses `ip -j route show default` JSON. The v4 default is
-/// required; v6 is optional (returns `None` when absent).
-pub async fn capture_default_gateway() -> Result<CapturedNet> {
-    let (gw4, iface) = capture_default_one_family(false)
-        .await
-        .context("capture v4 default route")?
-        .ok_or_else(|| anyhow::anyhow!("no IPv4 default route on this system"))?;
-
-    let v6 = capture_default_one_family(true)
-        .await
-        .context("capture v6 default route")?;
-    let gateway_v6 = v6.map(|(gw, _)| gw);
-
-    Ok(CapturedNet {
-        gateway_v4: Some(gw4),
-        gateway_v6,
-        iface,
-    })
-}
-
-async fn capture_default_one_family(v6: bool) -> Result<Option<(String, String)>> {
-    let mut cmd = Command::new(IP_BIN);
-    if v6 {
-        cmd.arg("-6");
-    }
-    cmd.args(["-j", "route", "show", "default"]);
-    let output = cmd.output().await.context("spawn ip route show default")?;
-    if !output.status.success() {
-        // ip prints to stderr only when the syntax is wrong; an empty
-        // default-route set returns success with `[]` stdout.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ip route show default failed: {}", stderr.trim());
-    }
-    let routes: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("parse ip -j route show default JSON")?;
-    let first = match routes.as_array().and_then(|a| a.first()) {
-        Some(r) => r,
-        None => return Ok(None),
-    };
-    let gateway = first
-        .get("gateway")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("default route missing 'gateway' field"))?
-        .to_string();
-    let dev = first
-        .get("dev")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("default route missing 'dev' field"))?
-        .to_string();
-    Ok(Some((gateway, dev)))
-}
-
-/// Read current rp_filter for the iface, switch to "2" (loose), return the
-/// original value so the caller can restore on teardown. Loose mode is
-/// required because bypass return traffic arrives on the physical iface
-/// while a rule routes the outgoing leg through the same iface — strict
-/// mode (1) drops the asymmetric replies as martians (D2 failure mode #3).
-pub async fn set_rp_filter_loose(iface: &str) -> Result<String> {
+pub async fn read_rp_filter(iface: &str) -> Result<String> {
     let path = rp_filter_path(iface);
-    let original = tokio::fs::read_to_string(&path)
+    let value = tokio::fs::read_to_string(&path)
         .await
-        .with_context(|| format!("read {path}"))?
-        .trim()
-        .to_string();
-    if original != "2" {
-        tokio::fs::write(&path, "2\n")
-            .await
-            .with_context(|| format!("write {path}"))?;
-        info!(iface, original = %original, "rp_filter switched to loose (2)");
-    }
-    Ok(original)
+        .with_context(|| format!("read {path}"))?;
+    Ok(value.trim().to_string())
 }
 
-pub async fn restore_rp_filter(iface: &str, original: &str) -> Result<()> {
+pub async fn write_rp_filter(iface: &str, value: &str) -> Result<()> {
     let path = rp_filter_path(iface);
-    tokio::fs::write(&path, format!("{}\n", original))
+    tokio::fs::write(&path, format!("{value}\n"))
         .await
-        .with_context(|| format!("write {path}"))?;
-    info!(iface, restored = %original, "rp_filter restored");
-    Ok(())
-}
-
-/// Restore every recorded iface to its pre-apply rp_filter value. Best-effort
-/// per iface — an iface may have vanished since capture (e.g. WiFi unplugged
-/// mid-VPN); such failures are logged and skipped so one gone iface can't abort
-/// the rest. Replaces the three single-slot teardown sites that each previously
-/// held one `(iface, value)` pair; the apply path now records one entry per
-/// *touched* iface, so teardown must walk all of them to restore each original
-/// (G1: a physical switch wlan0→eth0 leaves both ifaces' originals recorded).
-pub async fn restore_rp_filter_all(originals: impl IntoIterator<Item = (String, String)>) {
-    for (iface, value) in originals {
-        if let Err(e) = restore_rp_filter(&iface, &value).await {
-            warn!(iface = %iface, err = ?e, "rp_filter restore failed (iface gone?)");
-        }
-    }
-}
-
-/// The rp_filter-restore-then-routing-teardown sequence shared by the two
-/// teardown paths (shutdown `cleanup_rules`, vanish `teardown_bypass_on_vanish`)
-/// — D6. Restores each recorded iface first (a leftover loose(2) survives a
-/// routing teardown, which only deletes ip-rules + flushes table 100), then
-/// tears the routing layer down. Returns the routing-teardown error so each
-/// caller can log at its own severity (shutdown = warn, vanish = error).
-/// `originals` is drained by the caller from the per-iface map.
-///
-/// Contract relied on by the vanish path: routing infrastructure (table 100,
-/// the priority-100 ip-rules) is torn down UNCONDITIONALLY — an empty
-/// `originals` skips only the rp_filter restore, not `teardown_routing`. So a
-/// caller that applied routing but has no rp_filter originals to restore still
-/// passes an empty iterator and gets a full routing teardown (no stale
-/// table/rules left behind on a GUI crash).
-pub async fn teardown_bypass_state(
-    originals: impl IntoIterator<Item = (String, String)>,
-) -> Result<()> {
-    restore_rp_filter_all(originals).await;
-    teardown_routing().await
+        .with_context(|| format!("write {path}"))
 }
 
 fn rp_filter_path(iface: &str) -> String {
@@ -198,14 +78,23 @@ fn rp_filter_path(iface: &str) -> String {
 /// succeeded; `failed` carries `(cidr, reason)` for ones that did not. Caller
 /// surfaces granular status; the all-or-nothing system-wide steps
 /// (gateway capture, rp_filter, table populate) still fail fast upstream.
+/// Once `ip` hangs, the remaining CIDRs fail without being tried.
 pub async fn install_rules(cidrs: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     let mut applied = Vec::new();
     let mut failed = Vec::new();
+    let mut hangs = false;
     for cidr in cidrs {
+        if hangs {
+            failed.push((cidr.clone(), "not tried: ip hangs".to_string()));
+            continue;
+        }
         match cidr_is_v6(cidr) {
             Ok(v6) => match ip_rule_add(cidr, v6).await {
                 Ok(()) => applied.push(cidr.clone()),
-                Err(e) => failed.push((cidr.clone(), format!("{e:#}"))),
+                Err(e) => {
+                    hangs = e.is::<Elapsed>();
+                    failed.push((cidr.clone(), format!("{e:#}")));
+                }
             },
             Err(e) => failed.push((cidr.clone(), format!("classify: {e:#}"))),
         }
@@ -214,10 +103,7 @@ pub async fn install_rules(cidrs: &[String]) -> (Vec<String>, Vec<(String, Strin
 }
 
 async fn ip_rule_add(cidr: &str, v6: bool) -> Result<()> {
-    let mut cmd = Command::new(IP_BIN);
-    if v6 {
-        cmd.arg("-6");
-    }
+    let mut cmd = ip::command(v6);
     cmd.args([
         "rule",
         "add",
@@ -228,45 +114,48 @@ async fn ip_rule_add(cidr: &str, v6: bool) -> Result<()> {
         "priority",
         &RULE_PRIORITY.to_string(),
     ]);
-    run_ip(cmd, &format!("ip rule add to {cidr}")).await
+    ip::run(cmd, &format!("ip rule add to {cidr}")).await
 }
 
-/// Populate table `<TABLE_ID>` with default routes for both families,
-/// pointing at the captured pre-VPN gateway. v6 default is added only when
-/// `net.gateway_v6` is `Some` — many networks are v4-only.
-pub async fn populate_table(net: &CapturedNet) -> Result<()> {
-    if let Some(gw) = &net.gateway_v4 {
-        let mut cmd = Command::new(IP_BIN);
-        cmd.args([
-            "route",
-            "add",
-            "default",
-            "via",
-            gw,
-            "dev",
-            &net.iface,
-            "table",
-            &TABLE_ID.to_string(),
-        ]);
-        run_ip(cmd, "ip route add default v4").await?;
-    }
-    if let Some(gw) = &net.gateway_v6 {
-        let mut cmd = Command::new(IP_BIN);
-        cmd.args([
-            "-6",
-            "route",
-            "add",
-            "default",
-            "via",
-            gw,
-            "dev",
-            &net.iface,
-            "table",
-            &TABLE_ID.to_string(),
-        ]);
-        run_ip(cmd, "ip route add default v6").await?;
+/// Populate table `<TABLE_ID>` with the default routes captured before. If only the
+/// IPv6 one can't be added, that becomes the reason in `net.v6`.
+pub async fn populate_table(net: &mut CapturedNet) -> Result<()> {
+    add_default_route(false, &net.v4).await?;
+    if let Ok(Some(hop)) = &net.v6
+        && let Err(e) = add_default_route(true, hop).await
+    {
+        net.v6 = Err(NoHop::Unusable(format!("{e:#}")));
     }
     Ok(())
+}
+
+async fn add_default_route(v6: bool, hop: &Hop) -> Result<()> {
+    let mut cmd = ip::command(v6);
+    cmd.args(["route", "add", "default"]);
+    if let Some(gateway) = &hop.gateway {
+        cmd.args(["via", gateway]);
+    }
+    cmd.args(["dev", &hop.iface, "table", &TABLE_ID.to_string()]);
+    if hop.onlink {
+        cmd.arg("onlink");
+    }
+    ip::run(cmd, &format!("ip route add default (IPv6: {v6})")).await
+}
+
+const NO_IPV6: &str = "no IPv6 default route outside the VPN";
+
+/// Split off the CIDRs that can't be bypassed on `net`, with the reason. Pure (I6).
+pub fn without_route(cidrs: &[String], net: &CapturedNet) -> (Vec<String>, Vec<(String, String)>) {
+    let reason = match &net.v6 {
+        Ok(Some(_)) => return (cidrs.to_vec(), Vec::new()),
+        Ok(None) => NO_IPV6.to_string(),
+        Err(reason) => reason.to_string(),
+    };
+    let (v6, rest): (Vec<_>, Vec<_>) = cidrs
+        .iter()
+        .cloned()
+        .partition(|cidr| cidr_is_v6(cidr).unwrap_or(false));
+    (rest, v6.into_iter().map(|c| (c, reason.clone())).collect())
 }
 
 /// Scoped conntrack flush per D2 failure mode #4. We call `conntrack -D -d
@@ -283,7 +172,7 @@ pub async fn flush_conntrack_scoped(cidrs: &[String]) {
     for cidr in cidrs {
         let mut cmd = Command::new(CONNTRACK_BIN);
         cmd.args(["-D", "-d", cidr]);
-        match cmd.output().await {
+        match tool::run(cmd, "conntrack -D", "", TOOL_TIMEOUT).await {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr);
@@ -291,7 +180,11 @@ pub async fn flush_conntrack_scoped(cidrs: &[String]) {
                     warn!(cidr, stderr = %stderr.trim(), "conntrack -D non-zero exit");
                 }
             }
-            Err(e) => warn!(cidr, err = %e, "conntrack spawn failed (tool missing?)"),
+            Err(e) if e.is::<Elapsed>() => {
+                warn!(cidr, err = %e, "conntrack hangs; skipping the rest");
+                return;
+            }
+            Err(e) => warn!(cidr, err = ?e, "conntrack failed (tool missing?)"),
         }
     }
 }
@@ -300,49 +193,193 @@ pub async fn flush_conntrack_scoped(cidrs: &[String]) {
 /// We match on `priority <RULE_PRIORITY>` + `lookup <TABLE_ID>` (structural
 /// identifiers) rather than the CIDR text, per CLAUDE.md — `ip rule show`
 /// strips `/32` on v4 host routes which would break string matching.
+///
+/// A step that fails doesn't keep the others from being tried, unless `ip` hangs.
+/// The first error is returned.
 pub async fn teardown_routing() -> Result<()> {
-    for v6 in [false, true] {
-        // Repeated `ip rule del` removes one rule at a time; loop until exit
-        // status is non-zero ("No such rule"). Cap at MAX_BYPASS_CIDRS*2 so
-        // we don't spin forever if `ip` ever changes its semantics.
-        //
-        // Cap invariant: `install_rules` emits exactly one rule per bypass
-        // CIDR (classified v4 or v6 via `cidr_is_v6`, never both), so the max
-        // rules per family is MAX_BYPASS_CIDRS. The per-family cap here is
-        // MAX_BYPASS_CIDRS*2 (2× headroom) — always ≥ the most rules any apply
-        // could have created, so teardown never truncates and leaves orphans.
-        // If a future change makes one CIDR create >1 rule per family, raise
-        // this cap to match.
-        for _ in 0..(MAX_BYPASS_CIDRS * 2) {
-            let mut cmd = Command::new(IP_BIN);
-            if v6 {
-                cmd.arg("-6");
-            }
-            cmd.args([
-                "rule",
-                "del",
-                "priority",
-                &RULE_PRIORITY.to_string(),
-                "lookup",
-                &TABLE_ID.to_string(),
-            ]);
-            let output = cmd.output().await.context("spawn ip rule del")?;
-            if !output.status.success() {
-                break;
-            }
+    // Rules first: without them nothing uses the table.
+    let steps = [(true, false), (true, true), (false, false), (false, true)];
+    try_all(steps, async |(rules, v6)| {
+        if rules {
+            delete_rules(v6).await
+        } else {
+            flush_table(v6).await
+        }
+    })
+    .await
+}
+
+/// Run `step` for each item even if one fails, and return the first error. Stops at
+/// one that hangs, as the others would too.
+async fn try_all<T>(
+    items: impl IntoIterator<Item = T>,
+    step: impl AsyncFn(T) -> Result<()>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for item in items {
+        let done = step(item).await;
+        let hangs = done.as_ref().is_err_and(|e| e.is::<Elapsed>());
+        result = result.and(done);
+        if hangs {
+            break;
         }
     }
-    // Flush both families' default routes from table 100. Errors here are
-    // expected on a clean system (table already empty).
-    for v6 in [false, true] {
-        let mut cmd = Command::new(IP_BIN);
-        if v6 {
-            cmd.arg("-6");
+    result
+}
+
+/// Delete all our rules of one address family.
+async fn delete_rules(v6: bool) -> Result<()> {
+    // Repeated `ip rule del` removes one rule at a time; loop until exit
+    // status is non-zero ("No such rule"). Cap at MAX_BYPASS_CIDRS*2 so
+    // we don't spin forever if `ip` ever changes its semantics.
+    //
+    // Cap invariant: `install_rules` emits exactly one rule per bypass
+    // CIDR (classified v4 or v6 via `cidr_is_v6`, never both), so the max
+    // rules per family is MAX_BYPASS_CIDRS. The per-family cap here is
+    // MAX_BYPASS_CIDRS*2 (2× headroom) — always ≥ the most rules any apply
+    // could have created, so teardown never truncates and leaves orphans.
+    // If a future change makes one CIDR create >1 rule per family, raise
+    // this cap to match.
+    for _ in 0..(MAX_BYPASS_CIDRS * 2) {
+        let mut cmd = ip::command(v6);
+        cmd.args([
+            "rule",
+            "del",
+            "priority",
+            &RULE_PRIORITY.to_string(),
+            "lookup",
+            &TABLE_ID.to_string(),
+        ]);
+        let output = tool::run(cmd, "ip rule del", "", TOOL_TIMEOUT).await?;
+        if !output.status.success() {
+            break;
         }
-        cmd.args(["route", "flush", "table", &TABLE_ID.to_string()]);
-        let _ = cmd.output().await;
     }
-    Ok(())
+    // The failure can also mean that a rule is there and couldn't be deleted.
+    if v6 && !ip::has_ipv6() {
+        return Ok(());
+    }
+    match rules_left(v6).await? {
+        0 => Ok(()),
+        left => bail!("{left} bypass rule(s) could not be deleted (IPv6: {v6})"),
+    }
+}
+
+/// Empty our table for one address family.
+async fn flush_table(v6: bool) -> Result<()> {
+    let table = TABLE_ID.to_string();
+    let mut cmd = ip::command(v6);
+    cmd.args(["route", "flush", "table", &table]);
+    // Fails on a clean system too: there is no such table then.
+    tool::run(cmd, "ip route flush", "", TOOL_TIMEOUT).await?;
+
+    let mut cmd = ip::command(v6);
+    cmd.args(["-j", "route", "show", "table", &table]);
+    let output = tool::run(cmd, "ip route show", "", TOOL_TIMEOUT).await?;
+    match routes_left(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+    ) {
+        Ok(0) => Ok(()),
+        Ok(left) => bail!("{left} bypass route(s) could not be deleted (IPv6: {v6})"),
+        // Not worth failing an apply for: without rules nothing uses the table, and
+        // adding a route that is still there fails by itself.
+        Err(e) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(v6, err = ?e, stderr = %stderr.trim(), "can't tell whether the bypass table is empty");
+            Ok(())
+        }
+    }
+}
+
+/// What the kernel has of our routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routing {
+    /// The default routes in our table.
+    pub v4: Option<Hop>,
+    pub v6: Option<Hop>,
+    /// How many rules lead there, for IPv4 and IPv6.
+    pub rules: [usize; 2],
+}
+
+impl Routing {
+    /// What there should be once `cidrs` have rules and `net` its routes. Pure (I6).
+    pub fn expected(cidrs: &[String], net: &CapturedNet) -> Self {
+        let v6 = cidrs.iter().filter(|c| cidr_is_v6(c).unwrap_or(false));
+        let v6 = v6.count();
+        Self {
+            v4: Some(net.v4.clone()),
+            v6: net.v6.clone().ok().flatten(),
+            rules: [cidrs.len() - v6, v6],
+        }
+    }
+}
+
+/// Read our routes and rules back.
+pub async fn routing() -> Result<Routing> {
+    let (v6, v6_rules) = if ip::has_ipv6() {
+        (table_route(true).await?, rules_left(true).await?)
+    } else {
+        (None, 0)
+    };
+    Ok(Routing {
+        v4: table_route(false).await?,
+        v6,
+        rules: [rules_left(false).await?, v6_rules],
+    })
+}
+
+/// The default route in our table.
+async fn table_route(v6: bool) -> Result<Option<Hop>> {
+    let mut cmd = ip::command(v6);
+    cmd.args(["-j", "route", "show", "table", &TABLE_ID.to_string()]);
+    let output = tool::run(cmd, "ip route show", "", TOOL_TIMEOUT).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Tells an empty table from no answer.
+    routes_left(output.status.success(), &stdout)?;
+    uplink::parse_default_route(&stdout, &[])
+}
+
+/// How many routes `ip -j route show table` lists. It also fails if there is no such
+/// table, but prints an empty list then. Pure (I6).
+fn routes_left(success: bool, stdout: &str) -> Result<usize> {
+    if !success && stdout.trim().is_empty() {
+        bail!("ip route show failed");
+    }
+    Ok(ip::json_list(stdout)?.len())
+}
+
+/// How many of our rules the kernel still has.
+pub async fn rules_left(v6: bool) -> Result<usize> {
+    let mut cmd = ip::command(v6);
+    // -N: another file may give our table a different name.
+    cmd.args([
+        "-N",
+        "-j",
+        "rule",
+        "show",
+        "priority",
+        &RULE_PRIORITY.to_string(),
+    ]);
+    let output = tool::run(cmd, "ip rule show", "", TOOL_TIMEOUT).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ip rule show failed: {}", stderr.trim());
+    }
+    count_our_rules(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Count the rules for our table in `ip -j rule show`. Others may use the same
+/// priority. Pure (I6).
+fn count_our_rules(json: &str) -> Result<usize> {
+    let rules = ip::json_list(json)?;
+    // Older versions of `ip` may print the name in spite of -N.
+    let number = TABLE_ID.to_string();
+    let ours = |rule: &&serde_json::Value| {
+        let table = rule.get("table").and_then(|t| t.as_str());
+        table == Some(TABLE_NAME) || table == Some(number.as_str())
+    };
+    Ok(rules.iter().filter(ours).count())
 }
 
 /// Classify a canonical CIDR by family. Parses locally (only the address
@@ -380,21 +417,75 @@ pub fn split_by_family(cidrs: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     Ok((v4, v6))
 }
 
-async fn run_ip(mut cmd: Command, ctx: &str) -> Result<()> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = cmd.output().await.with_context(|| format!("spawn {ctx}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("{ctx} failed ({}): {}", output.status, stderr.trim());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Printed by iproute2 6.19.0.
+    const RULES_V4: &str = r#"[{"priority":100,"src":"all","dst":"10.9.0.0","dstlen":16,"table":"openvpn3-bypass"},{"priority":100,"src":"all","dst":"1.2.3.4","table":"200"}]"#;
+    const RULES_V6: &str = r#"[{"priority":100,"src":"all","dst":"2001:db8::","dstlen":32,"table":"openvpn3-bypass"}]"#;
+    const RULES_OF_OTHERS: &str = r#"[{"priority":100,"src":"all","dst":"1.2.3.4","table":"200"}]"#;
+
+    #[test]
+    fn rules_left_behind_are_seen() {
+        assert_eq!(count_our_rules(RULES_V4).unwrap(), 1);
+        assert_eq!(count_our_rules(RULES_V6).unwrap(), 1);
+        // As it prints a table that has no name.
+        let unnamed = RULES_V6.replace(TABLE_NAME, "100");
+        assert_eq!(count_our_rules(&unnamed).unwrap(), 1);
+    }
+
+    #[test]
+    fn no_rules_or_only_those_of_others_are_none_of_ours() {
+        assert_eq!(count_our_rules("[]\n").unwrap(), 0);
+        assert_eq!(count_our_rules("").unwrap(), 0);
+        assert_eq!(count_our_rules(RULES_OF_OTHERS).unwrap(), 0);
+    }
+
+    #[test]
+    fn routes_left_behind_are_seen() {
+        let left = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"wifi0","flags":[]}]"#;
+        assert_eq!(routes_left(true, left).unwrap(), 1);
+        assert_eq!(routes_left(true, "[]\n").unwrap(), 0, "empty table");
+        assert_eq!(routes_left(false, "[]\n").unwrap(), 0, "no such table");
+        assert!(routes_left(false, "").is_err(), "no answer at all");
+    }
+
+    /// Which steps `try_all` runs, and what it returns, if they end like this.
+    async fn tried(ends: &[&str]) -> (usize, String) {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let result = try_all(ends, async |end| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match *end {
+                "ok" => Ok(()),
+                "hangs" => {
+                    let never = std::future::pending::<()>();
+                    let limit = std::time::Duration::from_millis(1);
+                    tokio::time::timeout(limit, never).await.context("hangs")
+                }
+                other => bail!("{other}"),
+            }
+        });
+        let result = result
+            .await
+            .map_or_else(|e| e.to_string(), |()| "ok".into());
+        (count.into_inner(), result)
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fails_does_not_stop_the_others_unless_it_hangs() {
+        assert_eq!(tried(&["ok", "ok", "ok"]).await, (3, "ok".into()));
+        assert_eq!(tried(&["v4", "v6", "ok"]).await, (3, "v4".into()));
+        assert_eq!(tried(&["hangs", "ok"]).await, (1, "hangs".into()));
+        // Also after another error, which is still the one returned.
+        assert_eq!(tried(&["v4", "hangs", "ok"]).await, (2, "v4".into()));
+    }
+
+    #[test]
+    fn an_answer_that_makes_no_sense_is_not_none() {
+        assert!(count_our_rules("RTNETLINK answers: ...").is_err());
+        assert!(count_our_rules("{}").is_err());
+    }
 
     #[test]
     fn split_by_family_partitions_v4_and_v6() {
@@ -491,25 +582,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn captured_net_structure() {
-        let n = CapturedNet {
-            gateway_v4: Some("192.168.1.1".into()),
-            gateway_v6: Some("fe80::1".into()),
-            iface: "wlan0".into(),
-        };
-        assert_eq!(n.gateway_v4.unwrap(), "192.168.1.1");
-        assert_eq!(n.iface, "wlan0");
+    fn hop(gateway: Option<&str>, iface: &str) -> Hop {
+        Hop {
+            gateway: gateway.map(Into::into),
+            iface: iface.into(),
+            onlink: false,
+        }
     }
 
     #[test]
-    fn captured_net_v4_only_network() {
-        let n = CapturedNet {
-            gateway_v4: Some("10.0.0.1".into()),
-            gateway_v6: None,
-            iface: "eth0".into(),
+    fn an_ipv6_problem_only_concerns_ipv6_networks() {
+        let cidrs = ["10.0.0.0/8", "2001:db8::/32", "192.168.7.0/24"].map(String::from);
+        let mut net = CapturedNet {
+            v4: hop(Some("192.168.1.1"), "wlan0"),
+            v6: Err(NoHop::Unreadable("no idea".into())),
         };
-        assert!(n.gateway_v6.is_none());
+        let (usable, failed) = without_route(&cidrs, &net);
+        assert_eq!(usable, ["10.0.0.0/8", "192.168.7.0/24"]);
+        assert_eq!(failed, [("2001:db8::/32".into(), "no idea".into())]);
+        net.v6 = Ok(Some(hop(None, "ppp0")));
+        assert_eq!(without_route(&cidrs, &net), (cidrs.to_vec(), vec![]));
+    }
+
+    #[test]
+    fn ipv6_networks_are_not_bypassed_on_a_network_without_ipv6() {
+        let cidrs = ["10.0.0.0/8", "2001:db8::/32"].map(String::from);
+        let net = CapturedNet {
+            v4: hop(Some("192.168.1.1"), "wlan0"),
+            v6: Ok(None),
+        };
+        let (usable, failed) = without_route(&cidrs, &net);
+        assert_eq!(usable, ["10.0.0.0/8"]);
+        assert_eq!(failed, [("2001:db8::/32".into(), NO_IPV6.into())]);
+        // An IPv4-only list has nothing to report there.
+        assert_eq!(without_route(&usable, &net), (usable.clone(), vec![]));
     }
 
     #[tokio::test]

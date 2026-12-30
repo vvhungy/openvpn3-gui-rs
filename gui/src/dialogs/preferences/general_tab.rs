@@ -23,6 +23,7 @@ pub(super) struct GeneralWidgets {
     pub stall_spin: SpinButton,
     pub auto_reconnect_check: CheckButton,
     pub auto_reconnect_spin: SpinButton,
+    pub restart_on_change_check: CheckButton,
     pub log_level_combo: ComboBoxText,
 }
 
@@ -176,6 +177,13 @@ pub(super) fn build(settings: &Settings, configs: &[ConfigInfo]) -> (GtkBox, Gen
     stall_row.append(&stall_label);
     stall_row.append(&stall_spin);
     general.append(&stall_row);
+    let stall_hint = Label::builder()
+        .label("Shown in the tray; also reconnects if auto-reconnect is on")
+        .margin_start(INDENT)
+        .halign(gtk4::Align::Start)
+        .build();
+    stall_hint.add_css_class("dim-label");
+    general.append(&stall_hint);
 
     {
         let stall_spin = stall_spin.clone();
@@ -210,6 +218,20 @@ pub(super) fn build(settings: &Settings, configs: &[ConfigInfo]) -> (GtkBox, Gen
             spin.set_sensitive(btn.is_active());
         });
     }
+
+    let restart_on_change_check = CheckButton::builder()
+        .label("Restart VPN when the network changes")
+        .active(settings.restart_on_network_change())
+        .sensitive(settings.has_restart_on_network_change())
+        .build();
+    general.append(&restart_on_change_check);
+    let restart_on_change_hint = Label::builder()
+        .label("VPNs that use one-time codes may ask for a new one")
+        .margin_start(INDENT)
+        .halign(gtk4::Align::Start)
+        .build();
+    restart_on_change_hint.add_css_class("dim-label");
+    general.append(&restart_on_change_hint);
 
     general.append(&Separator::new(Orientation::Horizontal));
 
@@ -250,6 +272,7 @@ pub(super) fn build(settings: &Settings, configs: &[ConfigInfo]) -> (GtkBox, Gen
         stall_spin,
         auto_reconnect_check,
         auto_reconnect_spin,
+        restart_on_change_check,
         log_level_combo,
     };
 

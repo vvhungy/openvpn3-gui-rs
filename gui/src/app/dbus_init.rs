@@ -345,6 +345,7 @@ async fn build_session_entry(session: &SessionProxy<'_>, path: &str) -> ScannedS
             config_name,
             status,
             connected_at,
+            up_since: connected_at,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,
@@ -366,7 +367,7 @@ async fn build_session_entry(session: &SessionProxy<'_>, path: &str) -> ScannedS
 /// helper snapshots `state.bypass_cidrs` inside `AddRules` and bakes it
 /// into the nft script (bypass accept rules + MSS clamp). Two independent
 /// spawns would race — if KS won, the firewall would drop bypassed
-/// traffic until the next manual reconnect.
+/// traffic until the rules are loaded again.
 async fn reapply_firewall_on_startup(
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
@@ -389,19 +390,13 @@ async fn reapply_firewall_on_startup(
 
         if ks_enabled {
             match super::status_handler::sync_kill_switch(&dbus_clone, &tray_clone).await {
-                Ok(KillSwitchSync::Applied(_)) => {
-                    crate::dialogs::show_killswitch_active_notification();
-                }
-                Ok(KillSwitchSync::HelperMissing | KillSwitchSync::NoTunnel) => {}
+                Ok(KillSwitchSync::Applied(_)) => super::status_handler::tell_applied(&tray_clone),
+                Ok(_) => {}
                 Err(e) => {
                     warn!("kill-switch: startup re-apply failed: {}", e);
-                    crate::dialogs::show_error_notification(
-                        "Kill-Switch Re-Apply Failed",
-                        &format!(
-                            "Firewall rules could not be re-applied after restart: {}",
-                            e
-                        ),
-                    );
+                    crate::dialogs::show_killswitch_failed_notification(&format!(
+                        "Firewall rules could not be re-applied after restart: {e}"
+                    ));
                 }
             }
         }
@@ -526,6 +521,7 @@ mod tests {
             config_name: format!("name of {config_path}"),
             status: SessionStatus::new(2, minor, String::new()),
             connected_at: None,
+            up_since: None,
             bytes_in: 0,
             bytes_out: 0,
             last_bytes_in: 0,

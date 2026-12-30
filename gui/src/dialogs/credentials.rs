@@ -62,8 +62,8 @@ pub fn show_credentials_dialog<F, C>(
     });
 }
 
-/// Take down the dialog for the session at `key`, which has ended. Unlike closing
-/// it by hand this doesn't cancel: there is no session left to disconnect.
+/// Take down the dialog for the session at `key`, which has ended or needs no sign-in
+/// any more. Unlike closing it by hand this doesn't cancel, i.e. disconnect.
 pub fn close_credentials_dialog(key: &str) {
     super::singleton::dismiss_keyed(key);
 }
