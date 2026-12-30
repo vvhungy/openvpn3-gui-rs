@@ -15,6 +15,9 @@ use crate::dbus::{
 };
 use crate::tray::{SessionInfo, Survivors, VpnTray};
 
+use super::lost_vpn::Loss;
+use super::session_ops::EndedSession;
+
 /// Handles a newly created session: enables log forwarding and adds it to the tray.
 async fn handle_session_created(
     dbus: &zbus::Connection,
@@ -209,7 +212,8 @@ fn was_replaced(user_initiated: bool, marked_replaced: bool) -> bool {
 enum DropAction {
     /// Wanted, or nothing left to protect — run the teardown decision.
     Expected,
-    /// The tunnel was lost — keep the firewall; auto-reconnect or prompt.
+    /// The tunnel was lost, or never came up and nothing said why — keep the
+    /// firewall; auto-reconnect or prompt. See [`loss`].
     Unexpected,
     /// The attempt never came up while an earlier drop's firewall still stands.
     /// Keep it and prompt, but don't auto-reconnect: a broken profile or a
@@ -237,6 +241,16 @@ fn classify_drop(
         // With a protected VPN up the rules are its own, and it isn't blocked.
         Some(false) if rules_active && !protected_survivor => DropAction::PromptOnly,
         Some(false) => DropAction::Expected,
+    }
+}
+
+/// How the VPN of a session with this drop was lost. `was_up`: the session had been
+/// connected. If not, nothing was lost, only an attempt failed. Pure (I6).
+fn loss(action: &DropAction, was_up: bool) -> Loss {
+    match action {
+        DropAction::Unexpected if was_up => Loss::Dropped,
+        DropAction::Unexpected => Loss::NeverUp,
+        DropAction::Expected | DropAction::PromptOnly => Loss::Ask,
     }
 }
 
@@ -346,25 +360,27 @@ fn handle_session_destroyed(
     let markers = super::session_ops::take_end_markers(&session_path);
     let (session_info, protected_survivor, only_cancelled) = tray
         .update(|t| {
+            // Taken before the entry is changed below.
             let info = t
                 .sessions
                 .get(&session_path)
-                .map(|s| (s.config_path.clone(), s.config_name.clone()))
+                .map(EndedSession::from)
                 .or(cached);
             if let Some(s) = t.sessions.get_mut(&session_path) {
                 mark_destroyed(s);
             }
-            let config_path = info.as_ref().map_or("", |(path, _)| path);
+            let config_path = info.as_ref().map_or("", |ended| &ended.config_path);
             // The VPN, not only this session: it may have been on its way back.
             let session = t.sessions.get(&session_path);
-            let was_up = session.is_none_or(|s| s.connected_at.is_some()) || t.is_lost(config_path);
+            let vpn_was_up =
+                session.is_none_or(|s| s.connected_at.is_some()) || t.is_lost(config_path);
             if markers.by_user {
                 t.forget_vpn(Some(&session_path), config_path);
             } else {
                 t.end_is_known(&session_path, config_path);
             }
             // Whoever cancels an attempt for one VPN hasn't given up another, lost one.
-            let only_cancelled = !was_up && t.has_lost_vpn();
+            let only_cancelled = !vpn_was_up && t.has_lost_vpn();
             (info, t.has_protected_tunnel(), only_cancelled)
         })
         .unwrap_or((None, false, false));
@@ -399,24 +415,24 @@ fn handle_session_destroyed(
         // Release the rules so the user's internet keeps working, unless another VPN
         // needs them: they are a single global table (H2).
         settle(dbus, tray, Survivors::All, only_cancelled);
-    } else if let Some((config_path, config_name)) = session_info.as_ref()
-        && !config_path.is_empty()
+    } else if let Some(ended) = session_info.as_ref()
+        && !ended.config_path.is_empty()
     {
         // Unexpected drop — keep rules in place; the notification's
         // Reconnect/Dismiss handlers manage their lifecycle from here.
-        let may_retry = action == DropAction::Unexpected;
+        let was_up = ended.was_up || markers.failure == Some(true);
         super::lost_vpn::reconnect_or_prompt(
             dbus,
             tray,
             action_tx,
-            config_path,
-            config_name,
-            may_retry,
+            &ended.config_path,
+            &ended.config_name,
+            loss(&action, was_up),
         );
     } else if action == DropAction::PromptOnly
         && let Some((path, name)) = super::lost_vpn::last_lost()
     {
-        super::lost_vpn::reconnect_or_prompt(dbus, tray, action_tx, &path, &name, false);
+        super::lost_vpn::reconnect_or_prompt(dbus, tray, action_tx, &path, &name, Loss::Ask);
     } else {
         // Deliberate no-op, logged so it isn't silent (H4): either we have no
         // captured identity for this path, or its config_path is empty — the
@@ -424,10 +440,10 @@ fn handle_session_destroyed(
         // landed before the drop. With nothing to reconnect to, there's no
         // notification or auto-reconnect to fire.
         match session_info.as_ref() {
-            Some((cp, cn)) if cp.is_empty() => {
+            Some(ended) if ended.config_path.is_empty() => {
                 info!(
                     "Unexpected drop for '{}' has no config_path (backfill not yet complete); reconnect suppressed",
-                    cn
+                    ended.config_name
                 );
             }
             None => {
@@ -440,7 +456,7 @@ fn handle_session_destroyed(
 
 #[cfg(test)]
 mod tests {
-    use super::{DropAction, answered_for, classify_drop, was_replaced};
+    use super::{DropAction, EndedSession, Loss, answered_for, classify_drop, loss, was_replaced};
 
     fn session_with_status(major: u32, minor: u32) -> crate::tray::SessionInfo {
         crate::tray::SessionInfo {
@@ -474,6 +490,21 @@ mod tests {
         let mut s = session_with_status(2, 10);
         super::mark_destroyed(&mut s);
         assert!(s.status.is_error());
+    }
+
+    #[test]
+    fn an_ended_session_is_remembered_with_whether_it_was_up() {
+        let mut s = session_with_status(2, 6);
+        s.kill_switch_active = false;
+        assert!(!EndedSession::from(&s).was_up);
+        s.connected_at = Some(std::time::Instant::now());
+        super::mark_destroyed(&mut s);
+        let ended = EndedSession::from(&s);
+        assert!(ended.was_up);
+        assert_eq!(
+            (&*ended.config_path, &*ended.config_name),
+            ("/c/work", "Work")
+        );
     }
 
     // classify_drop(user_initiated, auth_retry, failure, rules_active, protected_survivor)
@@ -540,6 +571,16 @@ mod tests {
             classify_drop(false, false, Some(false), true, true),
             DropAction::Expected
         );
+    }
+
+    #[test]
+    fn only_a_vpn_that_was_up_counts_as_dropped() {
+        assert_eq!(loss(&DropAction::Unexpected, true), Loss::Dropped);
+        // OpenVPN3 also ends a session without a reason that it failed to set up.
+        assert_eq!(loss(&DropAction::Unexpected, false), Loss::NeverUp);
+        for was_up in [true, false] {
+            assert_eq!(loss(&DropAction::PromptOnly, was_up), Loss::Ask);
+        }
     }
 
     const A: &str = "/net/openvpn/v3/sessions/aaaa";

@@ -108,6 +108,11 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// Whether this session has ever been connected. The rules cover only such ones.
+    pub fn was_up(&self) -> bool {
+        self.connected_at.is_some() || self.kill_switch_active
+    }
+
     /// `firewall_broken`: see [`VpnTray::firewall_broken`].
     pub fn status_label(&self, firewall_broken: bool) -> String {
         let desc = get_status_description(self.status.major, self.status.minor);

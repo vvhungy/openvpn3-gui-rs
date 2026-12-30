@@ -18,8 +18,8 @@ use crate::dbus::session::SessionManagerProxy;
 use crate::tray::{SessionInfo, VpnTray};
 
 use super::session_ops::{
-    AUTH_RETRY_SESSIONS, RECENT_DESTROYED_SESSIONS, USER_DISCONNECTED, record_session_failure,
-    session_action, take_session_failure,
+    AUTH_RETRY_SESSIONS, EndedSession, RECENT_DESTROYED_SESSIONS, USER_DISCONNECTED,
+    record_session_failure, session_action, take_session_failure,
 };
 
 /// How long an ended session stays in the tray, so that the notifications about
@@ -33,7 +33,7 @@ const ENDED_SESSION_LINGER_SECS: u32 = 3;
 fn find_leftovers(
     config_path: &str,
     tracked: &HashMap<String, SessionInfo>,
-    recent: &HashMap<String, (String, String)>,
+    recent: &HashMap<String, EndedSession>,
 ) -> Vec<String> {
     let ended = tracked
         .iter()
@@ -41,7 +41,7 @@ fn find_leftovers(
         .map(|(path, _)| path);
     let untracked = recent
         .iter()
-        .filter(|(path, (config, _))| config == config_path && !tracked.contains_key(*path))
+        .filter(|(path, ended)| ended.config_path == config_path && !tracked.contains_key(*path))
         .map(|(path, _)| path);
     ended.chain(untracked).cloned().collect()
 }
@@ -53,9 +53,7 @@ fn take_if_ended(tracked: &mut HashMap<String, SessionInfo>, path: &str) -> Opti
     if !tracked.get(path)?.status.is_disconnected() {
         return None;
     }
-    tracked
-        .remove(path)
-        .map(|s| s.connected_at.is_some() || s.kill_switch_active)
+    tracked.remove(path).map(|s| s.was_up())
 }
 
 /// [`take_if_ended`] for the tray. If the VPN was protected it still is: its
@@ -217,11 +215,12 @@ mod tests {
             .collect()
     }
 
-    fn recent(entries: &[(&str, &str)]) -> HashMap<String, (String, String)> {
-        entries
-            .iter()
-            .map(|(path, config)| (path.to_string(), (config.to_string(), "VPN".into())))
-            .collect()
+    fn recent(entries: &[(&str, &str)]) -> HashMap<String, EndedSession> {
+        let ended = |(path, config): &(&str, &str)| {
+            let session = EndedSession::from(&session(config, 9));
+            (path.to_string(), session)
+        };
+        entries.iter().map(ended).collect()
     }
 
     /// Its SessDestroyed may be to come, and nobody has given it up.

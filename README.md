@@ -12,7 +12,7 @@ A system tray GUI for [OpenVPN3 Linux](https://github.com/OpenVPN/openvpn3-linux
 - Launch on login (XDG autostart toggle in Preferences)
 - Auto-connect on startup: most-recent session, a specific profile, or disabled
 - Desktop notifications on status changes (grouped per connection, deduplicated)
-- Auto-reconnect prompt when a session drops unexpectedly
+- When a session drops unexpectedly: a prompt to reconnect, or automatic reconnect (Preferences → General), which asks after 3 failed attempts in a row
 - Optional restart of the VPN when the network changes, e.g. another Wi-Fi or back from sleep (Preferences → General, off by default)
 - Connection-stall detection — flags an idle tunnel in the tray menu and icon when traffic stops flowing, and reconnects it if auto-reconnect is on
 - Kill-switch — block all non-VPN traffic via nftables when a tunnel drops (requires the `openvpn3-killswitch-helper` package); always-visible state row (🔒/🔓) in the tray menu, with **Unblock Internet** while traffic is blocked and no VPN is connected; lock indicator (🔒) in the session menu label when active; rules that another program removes are restored, with a notification; notifications on rule apply (persistent) and removal; notification and Preferences hint when the helper is not installed; quit confirmation warns before removing rules

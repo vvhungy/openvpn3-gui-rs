@@ -6,6 +6,7 @@
 
 use tracing::warn;
 
+use crate::app::session_ops::EndedSession;
 use crate::dbus::types::{SessionStatus, StatusMajor, StatusMinor};
 use crate::tray::{SessionInfo, VpnTray};
 
@@ -180,22 +181,18 @@ pub(super) fn schedule_disconnected_removal(
     tray: &ksni::blocking::Handle<VpnTray>,
     path: &str,
 ) {
-    // Cache (config_path, config_name) so the SessDestroyed handler can still
+    // Cache what it was so the SessDestroyed handler can still
     // fire its reconnect notification after removal (SessDestroyed can arrive
     // several seconds after the 3s removal below).
     let path_for_cache = path.to_string();
     let tray_for_cache = tray.clone();
-    if let Some((cp, cn)) = tray_for_cache
-        .update(|t| {
-            t.sessions
-                .get(&path_for_cache)
-                .map(|s| (s.config_path.clone(), s.config_name.clone()))
-        })
+    if let Some(ended) = tray_for_cache
+        .update(|t| t.sessions.get(&path_for_cache).map(EndedSession::from))
         .flatten()
-        && !cp.is_empty()
+        && !ended.config_path.is_empty()
         && let Ok(mut map) = crate::app::session_ops::RECENT_DESTROYED_SESSIONS.lock()
     {
-        map.insert(path_for_cache, (cp, cn));
+        map.insert(path_for_cache, ended);
     }
 
     crate::app::leftover_sessions::schedule_removal(conn, tray, path);
@@ -401,12 +398,8 @@ fn disconnect_failed_session(
 
 /// Whether this session's tunnel was ever up.
 fn had_connected(tray: &ksni::blocking::Handle<VpnTray>, path: &str) -> bool {
-    tray.update(|t| {
-        t.sessions
-            .get(path)
-            .is_some_and(|s| s.connected_at.is_some() || s.kill_switch_active)
-    })
-    .unwrap_or(false)
+    tray.update(|t| t.sessions.get(path).is_some_and(SessionInfo::was_up))
+        .unwrap_or(false)
 }
 
 /// Connection failure on `path`: disconnect the session with a user-facing message.

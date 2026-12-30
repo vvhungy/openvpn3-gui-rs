@@ -90,12 +90,15 @@ fn spawn_session_action(
 /// Connect, and if that fails while the firewall from an earlier drop still
 /// blocks everything, offer Reconnect/Dismiss again: the notification that led
 /// here is gone, and with it the way to lift the block.
+///
+/// For the user's own Connect and Reconnect, so earlier failed attempts are forgotten.
 async fn connect_or_prompt(
     dbus: &zbus::Connection,
     config_path: &str,
     tray: &ksni::blocking::Handle<VpnTray>,
     settings: &Settings,
 ) -> anyhow::Result<()> {
+    super::lost_vpn::start_over(config_path);
     let result = connect_to_config(dbus, config_path, tray, settings).await;
     if result.is_err() && crate::dbus::killswitch::rules_active() {
         let action_tx = tray

@@ -20,6 +20,8 @@ use crate::settings::Settings;
 use crate::tray::{ActionSender, VpnTray};
 
 use super::dbus_init::{handle_startup_connect, init_dbus};
+use super::lost_vpn::Loss;
+use super::session_ops::EndedSession;
 
 /// Set when OpenVPN3 was unavailable at launch, so the startup auto-connect is
 /// still owed. Consumed once: later service restarts must not reconnect a VPN
@@ -195,15 +197,15 @@ fn firewall_stays(rules_active: bool, lost: &[LostSession], needed: bool) -> boo
 /// protected. Pure.
 fn unreported(
     tray: &VpnTray,
-    recent: &HashMap<String, (String, String)>,
+    recent: &HashMap<String, EndedSession>,
 ) -> Vec<(String, LostSession)> {
-    let gone = recent.iter().filter(|(path, (config, _))| {
-        !tray.sessions.contains_key(*path) && tray.end_is_open(config)
+    let gone = recent.iter().filter(|(path, ended)| {
+        !tray.sessions.contains_key(*path) && tray.end_is_open(&ended.config_path)
     });
-    let lost = |(path, (config, name)): (&String, &(String, String))| {
+    let lost = |(path, ended): (&String, &EndedSession)| {
         let session = LostSession {
-            config_path: config.clone(),
-            config_name: name.clone(),
+            config_path: ended.config_path.clone(),
+            config_name: ended.config_name.clone(),
             connected: true,
             protected: true,
             ended: false,
@@ -291,13 +293,18 @@ async fn handle_sessions_service_lost(
     if keep {
         for s in lost.iter().filter(|s| !s.ended && !s.user_ended) {
             if !s.config_path.is_empty() {
+                let loss = if s.connected {
+                    Loss::Dropped
+                } else {
+                    Loss::Ask
+                };
                 super::lost_vpn::reconnect_or_prompt(
                     dbus,
                     tray,
                     action_tx,
                     &s.config_path,
                     &s.config_name,
-                    s.connected,
+                    loss,
                 );
             }
         }
@@ -376,8 +383,12 @@ mod tests {
     #[test]
     fn a_vpn_whose_end_was_not_reported_is_followed_up() {
         let recent = |config: &str| {
-            let identity = (config.to_string(), "Work".to_string());
-            HashMap::from([("/s/b".to_string(), identity)])
+            let ended = EndedSession {
+                config_path: config.to_string(),
+                config_name: "Work".to_string(),
+                was_up: true,
+            };
+            HashMap::from([("/s/b".to_string(), ended)])
         };
         let mut tray = VpnTray::new(futures::channel::mpsc::unbounded().0);
         assert!(

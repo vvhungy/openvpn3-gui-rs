@@ -28,6 +28,7 @@ produces. **Fixed in S24** marks issues closed this sprint.
 | 18 | refresh_configs fails (config manager unreachable) | unchanged | stale config list | none | — | error | No (S25) |
 | 19 | Service restart re-init fails after 5 attempts | unchanged | stale state | none | — | warn | No (S25) |
 | 20 | Server ends the session (e.g. it expired while paused); OpenVPN3 keeps the dead session and refuses to connect the profile again | changes via signal | session removed after 3s | same as #14/#15 once the app has closed the dead session | — | info | **Yes** |
+| 21 | Auto-reconnect: attempts end before the VPN is up, and OpenVPN3 gives no reason | changes via signal | session removed after 3s | after 3 in a row same as #14/#15; the kill-switch stays on. Counted anew once the VPN was up, or the user connects or dismisses | — | warn | **Yes** |
 
 ## Fixes applied Sprint 24
 

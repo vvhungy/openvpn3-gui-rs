@@ -317,7 +317,7 @@ Two other markers cover sessions the app itself ends:
 | At `SessDestroyed` | Firewall | Follow-up |
 |--------------------|----------|-----------|
 | User disconnect | Released (or rebound to another protected session) | — |
-| No marker, or failure of a tunnel that had been up | Kept | Auto-reconnect or Reconnect/Dismiss prompt |
+| No marker, or failure of a tunnel that had been up | Kept | Auto-reconnect or Reconnect/Dismiss prompt; also a prompt after 3 attempts in a row that never came up (`lost_vpn.rs`) |
 | Failure before connecting, rules from an earlier drop still up | Kept | Reconnect/Dismiss prompt, no auto-reconnect |
 | Failure before connecting, no rules up | Nothing to keep | Error notification only |
 
