@@ -177,6 +177,13 @@ pub(super) fn build(settings: &Settings, configs: &[ConfigInfo]) -> (GtkBox, Gen
     stall_row.append(&stall_label);
     stall_row.append(&stall_spin);
     general.append(&stall_row);
+    let stall_hint = Label::builder()
+        .label("Shown in the tray; also reconnects if auto-reconnect is on")
+        .margin_start(INDENT)
+        .halign(gtk4::Align::Start)
+        .build();
+    stall_hint.add_css_class("dim-label");
+    general.append(&stall_hint);
 
     {
         let stall_spin = stall_spin.clone();
