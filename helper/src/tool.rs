@@ -115,7 +115,8 @@ mod tests {
     async fn a_tool_that_hangs_is_gone_when_the_call_returns() {
         let pid_file = std::env::temp_dir().join(format!("helper-tool-{}", std::process::id()));
         let cmd = sh(&format!("echo $$ > {}; exec sleep 30", pid_file.display()));
-        let err = run(cmd, "sleep", "", Duration::from_millis(300)).await;
+        // Long enough for `sh` to write its number, also on a busy machine.
+        let err = run(cmd, "sleep", "", Duration::from_secs(2)).await;
         // Callers that wrap it still have to recognise it.
         assert!(err.unwrap_err().context("outer").is::<Elapsed>());
         let pid = std::fs::read_to_string(&pid_file).unwrap();

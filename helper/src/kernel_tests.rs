@@ -94,8 +94,11 @@ async fn only_our_own_rules_are_counted_and_deleted() {
     two_uplinks_and_a_vpn();
     sh("ip rule add to 1.2.3.4/32 lookup 200 priority 100");
     let ours = cidrs(&["10.9.0.0/16", "10.7.0.1/32", "2001:db8:9::/48"]);
-    let (_, failed) = bypass::install_rules(&ours).await;
-    assert_eq!(failed, vec![]);
+    // One that is malformed doesn't stop those after it.
+    let list = [cidrs(&["not-a-cidr"]), ours.clone()].concat();
+    let (applied, failed) = bypass::install_rules(&list).await;
+    assert_eq!(applied, ours);
+    assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(bypass::rules_left(false).await.unwrap(), 2);
     assert_eq!(bypass::rules_left(true).await.unwrap(), 1);
 
