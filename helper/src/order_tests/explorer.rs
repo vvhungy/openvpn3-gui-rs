@@ -155,6 +155,9 @@ impl System for Sys {
         }
         Ok(())
     }
+    async fn nft_table(&self) -> Result<Option<String>> {
+        self.step("read firewall", |w| w.firewall.clone()).await
+    }
     async fn teardown_routing(&self) -> Result<()> {
         self.step("teardown", |w| {
             self.check_owner(w.routes_of.take(), w);
@@ -302,6 +305,12 @@ pub enum Call {
     LoadUnwatched(&'static str),
     /// `RemoveRules`.
     Unload,
+    /// Another program empties the firewall.
+    Flush,
+    /// `RefreshRules` from this client.
+    Keep(&'static str),
+    /// The same, but this step fails. The second one is nft, which is run again.
+    KeepFails(&'static str, usize),
     /// `ApplyBypassRoutes` from this client.
     Apply(&'static str),
     /// The same, but this step fails.
@@ -344,7 +353,7 @@ impl Call {
             Load(c) | LoadFails(c) | LoadCutShort(c) | LoadCleanupFails(c) | LoadUnwatched(c) => {
                 Some(c)
             }
-            Refresh(c) | RefreshFails(c, _) => Some(c),
+            Refresh(c) | RefreshFails(c, _) | Keep(c) | KeepFails(c, _) => Some(c),
             Apply(c) | ApplyFails(c, _) | ApplyUndoFails(c) | ApplyCleanupFails(c, _) => Some(c),
             _ => None,
         }
@@ -433,6 +442,8 @@ impl Run {
             ApplyUndoFails(_) => 5..8,
             // The helper tries it twice.
             LoadFails(_) => 0..2,
+            KeepFails(_, 0) => 0..1,
+            KeepFails(_, step) => step..step + 2,
             ShutDownFailsAt(step) | RemoveFails(step) | RefreshFails(_, step) => step..step + 1,
             _ => 0..0,
         };
@@ -469,6 +480,18 @@ impl Run {
                 Refresh(client) | RefreshFails(client, _) => {
                     let _ = installed.routes.refresh(&sys, client).await;
                     client
+                }
+                Keep(client) | KeepFails(client, _) => {
+                    let _ = installed.firewall.refresh(&sys, client).await;
+                    // The service doesn't watch the client again.
+                    return;
+                }
+                Flush => {
+                    sys.log.borrow_mut().push("firewall is flushed".into());
+                    let mut world = sys.world.borrow_mut();
+                    world.firewall = None;
+                    world.unconfirmed = false;
+                    return;
                 }
                 Unload => return installed.firewall.remove(&sys).await.unwrap(),
                 Remove => return installed.routes.remove(&sys).await.unwrap(),

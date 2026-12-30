@@ -19,10 +19,13 @@ use handlers::{
 
 mod handlers;
 mod killswitch_glue;
+mod rules_check;
+
+pub(crate) use rules_check::check_rules;
 
 pub(crate) use killswitch_glue::{
     KillSwitchSync, protection_snapshot, release_kill_switch, release_kill_switch_after,
-    sync_kill_switch,
+    reload_without, sync_kill_switch,
 };
 
 /// Update a session's status and reset the stats/idle baseline when the

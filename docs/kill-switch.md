@@ -25,8 +25,8 @@ Two-layer system for protecting user traffic when a VPN tunnel drops:
 
 A system D-Bus service running as root, activated on first call.
 
-- **`service.rs`** — D-Bus interface with `ApplyRules` and `RemoveRules`
-  methods (plus `AddRules`, the single-tunnel form older GUIs call).
+- **`service.rs`** — D-Bus interface with `ApplyRules`, `RefreshRules` and
+  `RemoveRules` methods (plus `AddRules`, the single-tunnel form older GUIs call).
   Validates all inputs before generating nft rules.
 - **`nft.rs`** — Pure nft rule generator. Produces nft scripts for a
   dedicated `inet openvpn3_killswitch` table.
@@ -188,6 +188,34 @@ quitting asks first.
 Closing the sign-in window of a reconnect only ends that attempt, and asks again
 with Reconnect/Dismiss. So does a reconnect that fails to start. The OpenVPN3
 sessions service exits by itself after a few idle minutes; that changes nothing.
+
+### When something else removes the rules
+
+Anything that runs as root can do that: `nft flush ruleset`, another firewall that
+starts, a helper that ends. With every statistics refresh (`stats-refresh-interval`)
+the GUI calls `RefreshRules`, for as long as the rules should be up, also without a VPN
+(`status_handler/rules_check.rs`). The helper compares the table with what it read back
+right after loading it, and loads it again if it is gone or differs in any way. A helper
+that has started since says that it knows of no rules, and the GUI loads them again: for
+the VPNs that are up or, without any, the last ones. So it does after a load that failed
+while older rules were up. What the GUI keeps up is what it last wanted to load; that
+ends before the rules are removed, so a removal that fails doesn't bring them back. If
+the rules can't be reloaded when one of several VPNs ends or pauses, the ones from
+before stay up until a check has loaded the new ones.
+
+- **Restored** — a persistent notification says that traffic may have leaked. If it keeps
+  happening, the user is told again only after the rules have stayed up for 10 minutes.
+- **Not possible** — the tray shows "Kill-switch: Not working", a persistent
+  notification says so, and it is tried again with every refresh.
+- **Can't be told** — nothing changes; the GUI logs it once.
+
+Restored without asking, because protection ends only on the user's decision, and nobody
+may be looking. So `nft flush ruleset` doesn't get a blocked user back online for long;
+Unblock Internet does.
+
+The gap of up to one refresh interval remains. nftables could close it with a table that
+only its owner may change (`flags owner`), but the owner has to stay connected to the
+kernel, and the helper runs `nft` for each change.
 
 ### On pause
 

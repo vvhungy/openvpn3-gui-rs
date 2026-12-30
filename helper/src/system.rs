@@ -3,10 +3,11 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 
 use crate::bypass::{self, Routing};
+use crate::nft;
 use crate::tool::{self, TOOL_TIMEOUT};
 use crate::uplink::{self, CapturedNet};
 
@@ -25,6 +26,10 @@ pub trait System {
     /// Run an nft script, which takes effect as a whole or not at all. After an
     /// error it may still have: nft can be stopped just as it is done.
     async fn run_nft(&self, script: &str) -> Result<()>;
+
+    /// The kill-switch table as the kernel has it, in nft's JSON. `None` if there is
+    /// none. The same rules, loaded again, read differently: they get other handles.
+    async fn nft_table(&self) -> Result<Option<String>>;
 
     async fn teardown_routing(&self) -> Result<()>;
     async fn ensure_rt_tables_entry(&self) -> Result<()>;
@@ -55,6 +60,15 @@ impl System for Kernel {
         }
         Ok(())
     }
+    async fn nft_table(&self) -> Result<Option<String>> {
+        // First the names: listing a table that isn't there fails like anything else.
+        let tables = nft_list(&["list", "tables", "inet"]).await?;
+        if !nft::has_table(&tables)? {
+            return Ok(None);
+        }
+        let table = nft_list(&["list", "table", "inet", nft::TABLE]).await?;
+        nft::without_metainfo(&table).map(Some)
+    }
     async fn teardown_routing(&self) -> Result<()> {
         bypass::teardown_routing().await
     }
@@ -82,6 +96,17 @@ impl System for Kernel {
     async fn routing(&self) -> Result<Routing> {
         bypass::routing().await
     }
+}
+
+async fn nft_list(args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(NFT_BIN);
+    cmd.arg("-j").args(args);
+    let output = tool::run(cmd, "nft list", "", TOOL_TIMEOUT).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("nft list exit {}: {}", output.status, stderr.trim());
+    }
+    String::from_utf8(output.stdout).context("nft list")
 }
 
 /// Soon at first, as the user may be offline until then; at most a minute.

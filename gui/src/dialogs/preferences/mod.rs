@@ -240,10 +240,9 @@ async fn apply_live_changes(
         Ok(_) => {}
         Err(e) => {
             tracing::warn!("kill-switch: apply from preferences failed: {}", e);
-            crate::dialogs::show_error_notification(
-                "Kill-Switch Failed",
-                &format!("Firewall rules could not be applied: {}", e),
-            );
+            crate::dialogs::show_killswitch_failed_notification(&format!(
+                "Firewall rules could not be applied: {e}"
+            ));
         }
     }
 }

@@ -44,7 +44,9 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     let mut items: Vec<MenuItem<VpnTray>> = Vec::new();
 
     let blocking = tray.is_blocking();
-    let label = if blocking {
+    let label = if tray.firewall_broken {
+        "⚠️ Kill-switch: Not working".to_string()
+    } else if blocking {
         "🔒 Kill-switch: Blocking all traffic".to_string()
     } else if tray.kill_switch_enabled {
         "🔒 Kill-switch: On".to_string()
@@ -61,7 +63,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     );
 
     // The notification that offers this can be closed or dropped by the desktop.
-    if blocking {
+    if tray.can_unblock() {
         items.push(
             StandardItem {
                 label: "Unblock Internet".into(),
@@ -106,7 +108,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     for session in tray.sessions.values() {
         items.push(
             SubMenu {
-                label: session.status_label(),
+                label: session.status_label(tray.firewall_broken),
                 submenu: session_submenu(session),
                 ..Default::default()
             }
@@ -322,6 +324,29 @@ mod tests {
         assert_eq!(labels[0], "🔒 Kill-switch: Blocking all traffic");
         assert_eq!(labels[1], UNBLOCK);
         assert_eq!(labels[2], "🌐 Split tunnel: Off");
+    }
+
+    #[test]
+    fn a_firewall_that_is_gone_is_not_shown_as_on() {
+        let mut tray = make_tray();
+        tray.kill_switch_enabled = true;
+        tray.firewall_up = true;
+        tray.firewall_broken = true;
+        assert!(!tray.is_blocking());
+        let labels = menu_labels(&build_menu(&tray));
+        assert_eq!(labels[0], "⚠️ Kill-switch: Not working");
+        // It may be back any moment.
+        assert_eq!(labels[1], UNBLOCK);
+        let mut vpn = make_session("/s/1", "/c/1", "VPN", StatusMinor::ConnConnected);
+        vpn.kill_switch_active = true;
+        tray.sessions.insert("/s/1".into(), vpn);
+        let labels = menu_labels(&build_menu(&tray));
+        assert!(
+            !labels.iter().any(|label| label.contains('🔒')),
+            "{labels:?}"
+        );
+        assert_eq!(labels[0], "⚠️ Kill-switch: Not working");
+        assert!(!labels.contains(&UNBLOCK.into()));
     }
 
     #[test]

@@ -8,8 +8,9 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 use crate::bypass::{self, Routing};
+use crate::firewall::{Firewall, Refreshed};
 use crate::nft;
-use crate::system::{Kernel, System};
+use crate::system::{Kernel, NFT_BIN, System};
 use crate::uplink::{self, Hop};
 
 /// Stop rather than change the real network.
@@ -427,4 +428,49 @@ async fn nft_takes_the_script_with_everything_in_it() {
     assert!(rules.contains("nd-neighbor-solicit"), "{rules}");
     Kernel.run_nft(nft::remove_rules_script()).await.unwrap();
     assert_eq!(sh("nft list tables"), "");
+}
+
+/// Whatever another program does to our table, and only that.
+#[tokio::test]
+#[ignore = "needs a private network: tests/helper_kernel_test.sh"]
+async fn rules_that_others_remove_or_change_are_restored() {
+    private_network();
+    let firewall = Firewall::default();
+    let script = nft::add_rules_script(
+        &["tun0"],
+        &["203.0.113.1"],
+        &[],
+        true,
+        &["10.9.0.0/16", "10.7.0.1/32"],
+        &["2001:db8:9::/48"],
+    );
+    assert_eq!(Kernel.nft_table().await.unwrap(), None);
+    firewall.load(&Kernel, "A", &script).await.unwrap();
+    let refresh = async || firewall.refresh(&Kernel, "A").await.unwrap();
+    assert_eq!(refresh().await, Refreshed::Unchanged);
+    // Tables of others don't matter.
+    sh(&format!("{NFT_BIN} add table inet other"));
+    assert_eq!(refresh().await, Refreshed::Unchanged);
+
+    let table = nft::TABLE;
+    for change in [
+        "flush ruleset".to_string(),
+        format!("delete table inet {table}"),
+        format!("flush chain inet {table} output"),
+        format!("insert rule inet {table} output accept"),
+        format!("add chain inet {table} output '{{ policy accept; }}'"),
+        format!("delete element inet {table} bypass_set '{{ 10.9.0.0/16 }}'"),
+    ] {
+        sh(&format!("{NFT_BIN} {change}"));
+        assert_eq!(refresh().await, Refreshed::Restored, "{change}");
+        assert_eq!(refresh().await, Refreshed::Unchanged, "{change}");
+        let rules = sh(&format!("{NFT_BIN} list table inet {table}"));
+        for part in ["policy drop", "203.0.113.1", "10.9.0.0/16", "tun0"] {
+            assert!(rules.contains(part), "{change}: no {part} in {rules}");
+        }
+    }
+
+    firewall.remove(&Kernel).await.unwrap();
+    assert_eq!(refresh().await, Refreshed::NoneWanted);
+    assert_eq!(Kernel.nft_table().await.unwrap(), None);
 }

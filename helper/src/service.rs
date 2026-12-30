@@ -6,19 +6,17 @@
 //! when the client leaves. This module is async D-Bus glue with no unit-testable
 //! pure surface.
 
-use anyhow::{Result, bail};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::process::Command;
 use tracing::{debug, info, warn};
 use zbus::Connection;
 use zbus::fdo;
 use zbus::interface;
 
+use crate::firewall;
 use crate::installed::Installed;
 use crate::routes::Refreshed;
-use crate::system::{Kernel, NFT_BIN};
-use crate::tool::{self, TOOL_TIMEOUT};
+use crate::system::{Kernel, System};
 use crate::validation::{
     collapse_contained, split_ips, validate_bypass_cidrs, validate_interfaces,
 };
@@ -174,6 +172,38 @@ impl KillSwitch {
         Ok(())
     }
 
+    /// Load the caller's kill-switch rules again if something else has removed or
+    /// changed them. Meant to be called often: it changes nothing if they are right,
+    /// or if they aren't the caller's. An error means that they had to be loaded, but that
+    /// failed. Returns what it did:
+    ///   - `unchanged`
+    ///   - `none`: nobody has loaded rules with this helper
+    ///   - `unknown`: they can't be read or compared; nothing was changed
+    ///   - `restored`
+    async fn refresh_rules(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> fdo::Result<&'static str> {
+        // The caller is watched since it loaded them.
+        let sender = caller(&hdr)?;
+        match self.installed.firewall.refresh(&Kernel, &sender).await {
+            Ok(firewall::Refreshed::Unchanged) => Ok("unchanged"),
+            Ok(firewall::Refreshed::NoneWanted) => Ok("none"),
+            Ok(firewall::Refreshed::Unknown(reason)) => {
+                debug!(reason, "can't tell whether the kill-switch rules are right");
+                Ok("unknown")
+            }
+            Ok(firewall::Refreshed::Restored) => {
+                info!("kill-switch rules restored");
+                Ok("restored")
+            }
+            Err(e) => {
+                warn!(err = ?e, "kill-switch rules can't be restored");
+                Err(fdo::Error::Failed(format!("nft add: {e:#}")))
+            }
+        }
+    }
+
     /// Set the bypass CIDR list. Replace-all semantics per T4 D3.
     /// Validates input at the trust boundary; rejects loopback, multicast,
     /// link-local, unspecified, and `/0` prefixes. Stores only — actual rule
@@ -221,14 +251,7 @@ impl KillSwitch {
     /// boundary (`validate_bypass_cidrs`) so untrusted CIDR strings never
     /// reach the comparison.
     ///
-    /// A missing/unparseable table is reported as "everything missing"
-    /// (absent table ⇒ no live sets ⇒ every desired CIDR is missing). The GUI
-    /// poller only runs this while the kill-switch is already `Active`/
-    /// `Drifted`, so it never reaches the table-gone branch through normal
-    /// polling — and it treats any non-clean report as drift unconditionally
-    /// (no "all-missing ⇒ kill-switch-off" special case). A torn-down table
-    /// surfacing here would read as drift, but that path is not exercised in
-    /// practice because the poll is gated on a live kill-switch state.
+    /// A missing table is an error, not drift: that is for `RefreshRules`.
     async fn verify_bypass_set(
         &self,
         desired_v4: Vec<String>,
@@ -247,9 +270,11 @@ impl KillSwitch {
         let dv4: Vec<&str> = desired_v4.iter().map(|s| s.as_str()).collect();
         let dv6: Vec<&str> = desired_v6.iter().map(|s| s.as_str()).collect();
 
-        let live_json = run_nft_list()
+        let live_json = Kernel
+            .nft_table()
             .await
-            .map_err(|e| fdo::Error::Failed(format!("nft list: {e:#}")))?;
+            .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?
+            .ok_or_else(|| fdo::Error::Failed("no kill-switch table".into()))?;
         let report = nft::diff_bypass_set((dv4.as_slice(), dv6.as_slice()), &live_json);
         Ok((report.v4_missing, report.v6_missing, report.extra))
     }
@@ -338,21 +363,4 @@ fn caller(hdr: &zbus::message::Header<'_>) -> fdo::Result<String> {
     hdr.sender()
         .map(ToString::to_string)
         .ok_or_else(|| fdo::Error::Failed("missing sender".into()))
-}
-
-/// Capture the live kill-switch nft table as JSON (`nft -j list table inet
-/// openvpn3_killswitch`). Used by `VerifyBypassSet` to diff against the desired
-/// bypass list. Empty stdout (exit 0) means the table is absent — the caller
-/// treats that as kill-switch-off, not drift. A non-zero exit (e.g. table
-/// deleted between the check and the list) is surfaced as an error so the GUI
-/// skips this poll rather than reporting a false clean.
-async fn run_nft_list() -> Result<String> {
-    let mut cmd = Command::new(NFT_BIN);
-    cmd.args(["-j", "list", "table", "inet", nft::TABLE]);
-    let output = tool::run(cmd, "nft list", "", TOOL_TIMEOUT).await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("nft list exit {}: {}", output.status, stderr.trim());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

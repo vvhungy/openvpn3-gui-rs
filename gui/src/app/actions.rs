@@ -105,7 +105,8 @@ async fn connect_or_prompt(
         if let Some(action_tx) = action_tx {
             let name = crate::tray::resolve_config_name(tray, config_path);
             let path = config_path.to_string();
-            crate::dialogs::show_reconnect_notification(path, name, true, action_tx);
+            let blocked = crate::tray::is_blocking(tray);
+            crate::dialogs::show_reconnect_notification(path, name, blocked, action_tx);
         }
     }
     result

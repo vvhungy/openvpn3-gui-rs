@@ -107,9 +107,11 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
-    pub fn status_label(&self) -> String {
+    /// `firewall_broken`: see [`VpnTray::firewall_broken`].
+    pub fn status_label(&self, firewall_broken: bool) -> String {
         let desc = get_status_description(self.status.major, self.status.minor);
-        let ks = if self.kill_switch_active { " 🔒" } else { "" };
+        let protected = self.kill_switch_active && !firewall_broken;
+        let ks = if protected { " 🔒" } else { "" };
         if self.status.is_connected() {
             if let Some(since) = self.idle_since {
                 let secs = since.elapsed().as_secs();
@@ -176,6 +178,9 @@ pub struct VpnTray {
     /// Whether the kill-switch rules are loaded. They outlive the session that
     /// brought them, so the per-session flags can't tell.
     pub firewall_up: bool,
+    /// Whether something has removed or changed those rules and they can't be loaded
+    /// again: nothing is blocked, or not the right things.
+    pub firewall_broken: bool,
     /// Bypass (split-tunnel) state — system-wide, not per-session.
     /// Reflects the *install* state of routes, not the configured-list state.
     pub bypass_state: BypassState,
@@ -190,6 +195,7 @@ impl VpnTray {
             action_tx,
             kill_switch_enabled: false,
             firewall_up: false,
+            firewall_broken: false,
             bypass_state: BypassState::Off,
         }
     }
@@ -197,6 +203,12 @@ impl VpnTray {
     /// Whether the kill-switch is holding back all traffic: its rules are loaded
     /// and no VPN is up to carry any.
     pub(crate) fn is_blocking(&self) -> bool {
+        self.can_unblock() && !self.firewall_broken
+    }
+
+    /// Whether the kill-switch is meant to hold back all traffic, even if it can't
+    /// right now: it is tried again until the user goes on without it.
+    pub(super) fn can_unblock(&self) -> bool {
         self.firewall_up && !self.sessions.values().any(|s| s.status.is_connected())
     }
 
@@ -341,7 +353,7 @@ mod tests {
     #[test]
     fn test_status_label_format() {
         let s = make_session(StatusMajor::Connection, StatusMinor::ConnConnected, "MyVPN");
-        assert_eq!(s.status_label(), "MyVPN: Connected");
+        assert_eq!(s.status_label(false), "MyVPN: Connected");
     }
 
     #[test]
@@ -349,7 +361,10 @@ mod tests {
         let mut s = make_session(StatusMajor::Connection, StatusMinor::ConnConnected, "MyVPN");
         s.bytes_in = 1024 * 1024 * 42; // 42 MB
         s.bytes_out = 1024 * 1024 * 33; // 33 MB
-        assert_eq!(s.status_label(), "MyVPN: Connected ↓ 42.0 MB ↑ 33.0 MB");
+        assert_eq!(
+            s.status_label(false),
+            "MyVPN: Connected ↓ 42.0 MB ↑ 33.0 MB"
+        );
     }
 
     #[test]
@@ -359,14 +374,14 @@ mod tests {
             StatusMinor::ConnDisconnected,
             "Work VPN",
         );
-        assert_eq!(s.status_label(), "Work VPN: Disconnected");
+        assert_eq!(s.status_label(false), "Work VPN: Disconnected");
     }
 
     #[test]
     fn test_status_label_kill_switch_marker_connected() {
         let mut s = make_session(StatusMajor::Connection, StatusMinor::ConnConnected, "MyVPN");
         s.kill_switch_active = true;
-        assert_eq!(s.status_label(), "MyVPN: Connected 🔒");
+        assert_eq!(s.status_label(false), "MyVPN: Connected 🔒");
     }
 
     #[test]
@@ -375,19 +390,22 @@ mod tests {
         s.kill_switch_active = true;
         s.bytes_in = 1024 * 1024;
         s.bytes_out = 2 * 1024 * 1024;
-        assert_eq!(s.status_label(), "MyVPN: Connected 🔒 ↓ 1.0 MB ↑ 2.0 MB");
+        assert_eq!(
+            s.status_label(false),
+            "MyVPN: Connected 🔒 ↓ 1.0 MB ↑ 2.0 MB"
+        );
     }
 
     #[test]
     fn test_status_label_kill_switch_marker_paused() {
         let mut s = make_session(StatusMajor::Connection, StatusMinor::ConnPaused, "MyVPN");
         s.kill_switch_active = true;
-        assert_eq!(s.status_label(), "MyVPN: Paused 🔒");
+        assert_eq!(s.status_label(false), "MyVPN: Paused 🔒");
     }
 
     #[test]
     fn test_status_label_no_marker_when_inactive() {
         let s = make_session(StatusMajor::Connection, StatusMinor::ConnConnected, "MyVPN");
-        assert!(!s.status_label().contains('🔒'));
+        assert!(!s.status_label(false).contains('🔒'));
     }
 }

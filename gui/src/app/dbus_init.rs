@@ -393,16 +393,12 @@ async fn reapply_firewall_on_startup(
                 Ok(KillSwitchSync::Applied(_)) => {
                     crate::dialogs::show_killswitch_active_notification();
                 }
-                Ok(KillSwitchSync::HelperMissing | KillSwitchSync::NoTunnel) => {}
+                Ok(_) => {}
                 Err(e) => {
                     warn!("kill-switch: startup re-apply failed: {}", e);
-                    crate::dialogs::show_error_notification(
-                        "Kill-Switch Re-Apply Failed",
-                        &format!(
-                            "Firewall rules could not be re-applied after restart: {}",
-                            e
-                        ),
-                    );
+                    crate::dialogs::show_killswitch_failed_notification(&format!(
+                        "Firewall rules could not be re-applied after restart: {e}"
+                    ));
                 }
             }
         }

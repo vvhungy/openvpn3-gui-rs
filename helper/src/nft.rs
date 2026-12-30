@@ -13,6 +13,8 @@
 
 use std::fmt::Write as _;
 
+use anyhow::{Context, Result};
+
 pub const TABLE: &str = "openvpn3_killswitch";
 const LAN_V4: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"; // RFC 1918
 const LAN_V6: &str = "fe80::/10, fc00::/7"; // link-local, unique local (RFC 4193)
@@ -140,6 +142,28 @@ pub fn add_rules_script(
 /// the rules may still be up.
 pub const fn remove_rules_script() -> &'static str {
     "add table inet openvpn3_killswitch\ndelete table inet openvpn3_killswitch\n"
+}
+
+/// Whether our table is among those in `nft -j list tables inet`. Pure (I6).
+pub fn has_table(json: &str) -> Result<bool> {
+    let parsed: serde_json::Value = serde_json::from_str(json).context("nft list tables")?;
+    let objects = parsed.get("nftables").and_then(|list| list.as_array());
+    let name = |object: &serde_json::Value| object.pointer("/table/name") == Some(&TABLE.into());
+    Ok(objects
+        .context("nft list tables: no list")?
+        .iter()
+        .any(name))
+}
+
+/// `nft -j list …` without the version of nft, which changes with an update. Pure (I6).
+pub fn without_metainfo(json: &str) -> Result<String> {
+    let mut parsed: serde_json::Value = serde_json::from_str(json).context("nft list")?;
+    let list = parsed
+        .get_mut("nftables")
+        .and_then(|list| list.as_array_mut());
+    let list = list.context("nft list: no list")?;
+    list.retain(|object| object.get("metainfo").is_none());
+    Ok(parsed.to_string())
 }
 
 /// Drift report: the difference between the *desired* bypass CIDR list (what
@@ -323,6 +347,38 @@ fn prefix_element_to_cidr(obj: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_version_of_nft_is_no_change_of_the_rules() {
+        let list = |version: &str, table: &str| {
+            let json = format!(
+                r#"{{"nftables": [{{"metainfo": {{"version": "{version}", "json_schema_version": 1}}}}, {{"table": {{"family": "inet", "name": "{table}", "handle": 3}}}}]}}"#
+            );
+            without_metainfo(&json).unwrap()
+        };
+        assert_eq!(list("1.1.6", TABLE), list("1.1.7", TABLE));
+        assert_ne!(list("1.1.6", TABLE), list("1.1.6", "other"));
+        assert!(without_metainfo("").is_err() && without_metainfo("{}").is_err());
+    }
+
+    #[test]
+    fn our_table_is_found_among_others() {
+        // Printed by nft 1.1.6.
+        let list = |tables: &str| {
+            format!(
+                r#"{{"nftables": [{{"metainfo": {{"version": "1.1.6", "release_name": "Commodore Bullmoose #7", "json_schema_version": 1}}}}{tables}]}}"#
+            )
+        };
+        let other = r#", {"table": {"family": "inet", "name": "firewalld", "handle": 1}}"#;
+        let ours = r#", {"table": {"family": "inet", "name": "openvpn3_killswitch", "handle": 3}}"#;
+        assert!(!has_table(&list("")).unwrap());
+        assert!(!has_table(&list(other)).unwrap());
+        assert!(has_table(&list(&format!("{other}{ours}"))).unwrap());
+        // No answer isn't "no table".
+        for nonsense in ["", "{}", r#"{"nftables": 1}"#] {
+            assert!(has_table(nonsense).is_err(), "{nonsense}");
+        }
+    }
 
     #[test]
     fn remove_script_succeeds_without_a_table() {

@@ -15,8 +15,6 @@ use crate::dbus::{
 };
 use crate::tray::{SessionInfo, VpnTray};
 
-use super::status_handler::KillSwitchSync;
-
 /// Handles a newly created session: enables log forwarding and adds it to the tray.
 async fn handle_session_created(
     dbus: &zbus::Connection,
@@ -300,14 +298,6 @@ fn mark_destroyed(session: &mut SessionInfo) {
     }
 }
 
-/// Release the kill-switch and any unused bypass routes even though a survivor
-/// is protected, because the rules can't be reloaded for it.
-/// Impure (D-Bus + tray + notification); no test surface.
-async fn full_killswitch_teardown(tray: &ksni::blocking::Handle<VpnTray>) {
-    super::status_handler::release_kill_switch(tray).await;
-    remove_unused_bypass(tray).await;
-}
-
 /// Remove the bypass routes once no tunnel uses them. They don't depend on the
 /// kill-switch (D4). Impure; no test surface.
 async fn remove_unused_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
@@ -341,25 +331,10 @@ async fn run_teardown(
     }
     // Keep the firewall up for the tunnels that remain, dropping the gone
     // session's interface from it. Bypass routes are global and independent —
-    // leave them in place. If the reload fails, the table would stay bound to
-    // the dead interface with the survivor flagged active (leak), so fall back
-    // to a full teardown.
-    match super::status_handler::sync_kill_switch(dbus, tray).await {
-        Ok(KillSwitchSync::Applied(_)) => {
-            tray.update(|t| {
-                if let Some(s) = t.sessions.get_mut(gone) {
-                    s.kill_switch_active = false;
-                }
-            });
-        }
-        Ok(_) => {
-            warn!("kill-switch: no tunnel or helper left to reload for; full teardown");
-            full_killswitch_teardown(tray).await;
-        }
-        Err(e) => {
-            warn!("kill-switch: reload for remaining tunnels failed: {e}; full teardown");
-            full_killswitch_teardown(tray).await;
-        }
+    // leave them in place.
+    if !super::status_handler::reload_without(dbus, tray, gone).await {
+        super::status_handler::release_kill_switch(tray).await;
+        remove_unused_bypass(tray).await;
     }
 }
 
@@ -368,11 +343,8 @@ async fn run_teardown(
 /// persistent, so decide from the sessions that are up now: a tunnel connected
 /// since then keeps its protection.
 pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
-    info!("The user goes on without the lost VPN");
-    // Answered. Prompts still up are closed once the block is really lifted.
-    if let Ok(mut last) = LAST_LOST.lock() {
-        *last = None;
-    }
+    // Prompts still up are closed once the block is really lifted.
+    super::lost_vpn::go_on_without();
     let sessions = super::status_handler::protection_snapshot(tray);
     // No path to exclude: a destroyed session no longer reads as connected.
     let teardown = decide_kill_switch_teardown("", false, sessions);
@@ -489,11 +461,18 @@ fn handle_session_destroyed(
         // Unexpected drop — keep rules in place; the notification's
         // Reconnect/Dismiss handlers manage their lifecycle from here.
         let may_retry = action == DropAction::Unexpected;
-        reconnect_or_prompt(dbus, tray, action_tx, config_path, config_name, may_retry);
+        super::lost_vpn::reconnect_or_prompt(
+            dbus,
+            tray,
+            action_tx,
+            config_path,
+            config_name,
+            may_retry,
+        );
     } else if action == DropAction::PromptOnly
-        && let Some((path, name)) = LAST_LOST.lock().ok().and_then(|last| last.clone())
+        && let Some((path, name)) = super::lost_vpn::last_lost()
     {
-        reconnect_or_prompt(dbus, tray, action_tx, &path, &name, false);
+        super::lost_vpn::reconnect_or_prompt(dbus, tray, action_tx, &path, &name, false);
     } else {
         // Deliberate no-op, logged so it isn't silent (H4): either we have no
         // captured identity for this path, or its config_path is empty — the
@@ -513,81 +492,6 @@ fn handle_session_destroyed(
             _ => {}
         }
     }
-}
-
-/// `(config_path, config_name)` of the VPN last lost, for a follow-up attempt
-/// that ends before its own profile is known. While the firewall blocks
-/// everything the user must be asked, even then.
-static LAST_LOST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
-
-/// Follow up on a lost VPN: reconnect by itself if that is enabled and
-/// `may_retry`, otherwise ask with Reconnect/Dismiss. Impure; no test surface.
-pub(super) fn reconnect_or_prompt(
-    dbus: &zbus::Connection,
-    tray: &ksni::blocking::Handle<VpnTray>,
-    action_tx: &crate::tray::ActionSender,
-    config_path: &str,
-    config_name: &str,
-    may_retry: bool,
-) {
-    let (path, name) = (config_path.to_string(), config_name.to_string());
-    if let Ok(mut last) = LAST_LOST.lock() {
-        *last = Some((path.clone(), name.clone()));
-    }
-    let settings = crate::settings::Settings::new();
-    if may_retry && settings.auto_reconnect() {
-        // Pass only the resolved delay: the spawned future rebuilds
-        // Settings::new() itself, so capturing a whole Settings here would hold
-        // a live GSettings client for the reconnect window for nothing.
-        let delay = settings.auto_reconnect_delay_seconds();
-        spawn_auto_reconnect(dbus, tray, action_tx, path, name, delay);
-    } else {
-        // Logged at the default level: if it doesn't show up, this tells whether
-        // the app or the desktop is to blame.
-        warn!("'{}' was lost, showing reconnect notification", name);
-        let blocked = crate::tray::is_blocking(tray);
-        crate::dialogs::show_reconnect_notification(path, name, blocked, action_tx.clone());
-    }
-}
-
-/// On an unexpected session drop with auto-reconnect enabled, wait `delay`
-/// seconds then try to re-establish the tunnel; fall back to a reconnect
-/// notification on failure. Impure (spawned future + D-Bus); no test surface.
-fn spawn_auto_reconnect(
-    dbus: &zbus::Connection,
-    tray: &ksni::blocking::Handle<VpnTray>,
-    action_tx: &crate::tray::ActionSender,
-    config_path: String,
-    config_name: String,
-    delay: u32,
-) {
-    info!(
-        "Unexpected session drop for '{}', auto-reconnect in {}s",
-        config_name, delay
-    );
-    let dbus = dbus.clone();
-    let tray = tray.clone();
-    let action_tx = action_tx.clone();
-    glib::spawn_future_local(async move {
-        glib::timeout_future_seconds(delay).await;
-        let settings = crate::settings::Settings::new();
-        match super::session_ops::connect_to_config(&dbus, &config_path, &tray, &settings).await {
-            Ok(()) => info!("Auto-reconnect of '{}' is under way", config_name),
-            Err(e) => {
-                warn!(
-                    "Auto-reconnect failed for '{}': {}; falling back to notification",
-                    config_name, e
-                );
-                let blocked = crate::tray::is_blocking(&tray);
-                crate::dialogs::show_reconnect_notification(
-                    config_path,
-                    config_name,
-                    blocked,
-                    action_tx,
-                );
-            }
-        }
-    });
 }
 
 #[cfg(test)]

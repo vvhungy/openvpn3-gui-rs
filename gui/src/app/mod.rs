@@ -32,6 +32,7 @@ mod credential_handler;
 mod dbus_init;
 mod leftover_sessions;
 pub(crate) mod log_buffer;
+mod lost_vpn;
 mod network_watch;
 mod service_watcher;
 mod session_ops;

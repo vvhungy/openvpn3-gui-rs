@@ -12,6 +12,8 @@
 //! A persistent system-bus connection is kept alive for the GUI process
 //! lifetime so the helper's watcher does not auto-clean rules prematurely.
 
+use super::killswitch_rules::rules;
+pub use super::killswitch_rules::{RulesCheck, refresh_rules, rules_active, rules_to_keep};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::OnceCell;
@@ -20,7 +22,7 @@ use zbus::fdo;
 use zbus::proxy::CacheProperties;
 
 const BUS_NAME: &str = "net.openvpn.v3.killswitch";
-const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
+pub(super) const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
 
 /// Persistent system-bus connection shared across all kill-switch calls.
 /// Kept alive for the GUI process lifetime so the helper's watcher sees
@@ -33,7 +35,7 @@ const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
 /// silently disabling kill-switch enforcement until the GUI restarts.
 static SYSTEM_BUS: OnceCell<zbus::Connection> = OnceCell::const_new();
 
-async fn system_bus() -> Option<&'static zbus::Connection> {
+pub(super) async fn system_bus() -> Option<&'static zbus::Connection> {
     match SYSTEM_BUS
         .get_or_try_init(|| async { zbus::Connection::system().await })
         .await
@@ -70,6 +72,9 @@ pub trait KillSwitch {
         allow_lan: bool,
     ) -> zbus::Result<()>;
 
+    /// Returns what it did. Helpers before 0.5.1 lack it.
+    fn RefreshRules(&self) -> zbus::Result<String>;
+
     fn RemoveRules(&self) -> zbus::Result<()>;
 
     fn SetBypassCidrs(&self, cidrs: Vec<String>) -> zbus::Result<()>;
@@ -105,7 +110,7 @@ pub trait KillSwitch {
     fn version(&self) -> zbus::Result<String>;
 }
 
-async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwitchProxy<'_>> {
+pub(super) async fn build_proxy(conn: &zbus::Connection) -> zbus::Result<KillSwitchProxy<'_>> {
     KillSwitchProxy::builder(conn)
         .destination(BUS_NAME)?
         .path(OBJECT_PATH)?
@@ -172,6 +177,8 @@ pub async fn add_rules(
         );
         return Ok(false);
     }
+    // From now on these are the ones that should be up, even if loading them fails.
+    rules().wanted((interfaces.clone(), vpn_server_ips.clone(), allow_lan));
     let proxy = build_proxy(conn).await?;
     let mut reply = proxy
         .ApplyRules(interfaces.clone(), vpn_server_ips.clone(), allow_lan)
@@ -185,7 +192,7 @@ pub async fn add_rules(
         reply = proxy.AddRules(interface, vpn_server_ips, allow_lan).await;
     }
     let applied = add_rules_outcome(reply)?;
-    RULES_ACTIVE.store(true, Ordering::Relaxed);
+    rules().loaded();
     info!(?interfaces, "kill-switch: rules applied");
     Ok(applied)
 }
@@ -209,15 +216,6 @@ fn add_rules_outcome(reply: zbus::Result<()>) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// True while rules this GUI installed are standing. Per-session flags can't
-/// answer that after an unexpected drop: the rules stay up, but the session
-/// that carried the flag is gone.
-static RULES_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub fn rules_active() -> bool {
-    RULES_ACTIVE.load(Ordering::Relaxed)
-}
-
 /// Probe the helper's `Version` property. Returns `None` when the helper
 /// is not installed (bus name not activatable) or the property fetch
 /// fails. Informational — never blocks GUI startup.
@@ -234,6 +232,8 @@ pub async fn probe_version() -> Option<String> {
 /// even if no rules are currently in place. Returns `false` when they may still
 /// be up, which leaves the user's traffic blocked.
 pub async fn remove_rules() -> bool {
+    // First: whatever comes of it, they mustn't be loaded again.
+    rules().unwanted();
     let Some(conn) = system_bus().await else {
         return !rules_active();
     };
@@ -246,7 +246,7 @@ pub async fn remove_rules() -> bool {
     };
     match reply {
         Ok(()) => {
-            RULES_ACTIVE.store(false, Ordering::Relaxed);
+            rules().removed();
             info!("kill-switch: rules removed");
             true
         }
@@ -458,7 +458,7 @@ fn refresh_outcome(reply: zbus::Result<RefreshReply>) -> BypassRefresh {
 }
 
 /// True for the error the helper itself returns if it couldn't do what was asked.
-fn is_helper_failure(err: &zbus::Error) -> bool {
+pub(super) fn is_helper_failure(err: &zbus::Error) -> bool {
     match err {
         zbus::Error::MethodError(name, _, _) => *name == "org.freedesktop.DBus.Error.Failed",
         zbus::Error::FDO(e) => matches!(**e, fdo::Error::Failed(_)),

@@ -42,6 +42,9 @@ pub(super) fn setup_stats_poller(dbus: &zbus::Connection, tray: &ksni::blocking:
             let secs = settings.stats_refresh_interval();
             glib::timeout_future_seconds(secs).await;
 
+            // Also without a VPN: while everything should be blocked it matters most.
+            super::status_handler::check_rules(&dbus_for_stats, &tray_for_timer).await;
+
             let stall_threshold = settings.health_check_stall_seconds();
             let auto_reconnect = settings.auto_reconnect();
             let cooldown_secs = (settings.auto_reconnect_delay_seconds() as u64) * 2;

@@ -255,7 +255,7 @@ async fn handle_sessions_service_lost(
     if keep {
         for s in lost.iter().filter(|s| !s.ended && !s.user_ended) {
             if !s.config_path.is_empty() {
-                super::signal_handlers::reconnect_or_prompt(
+                super::lost_vpn::reconnect_or_prompt(
                     dbus,
                     tray,
                     action_tx,
