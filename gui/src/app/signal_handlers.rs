@@ -268,18 +268,6 @@ fn mark_destroyed(session: &mut SessionInfo) {
     }
 }
 
-/// Remove the bypass routes once no tunnel uses them. They don't depend on the
-/// kill-switch (D4). Impure; no test surface.
-async fn remove_unused_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
-    let bypass_in_use = tray
-        .update(|t| t.sessions.values().any(|s| s.status.is_connected()))
-        .unwrap_or(false);
-    if !bypass_in_use {
-        crate::dbus::killswitch::remove_bypass_routes().await;
-        super::bypass_apply::set_bypass_off(tray);
-    }
-}
-
 /// Bring firewall and bypass routes in line with the VPNs that are left. See
 /// [`settle_rules`](super::status_handler::settle_rules). Impure.
 /// `keep`: the rules have to stay up in any case.
@@ -294,7 +282,7 @@ fn settle(
     let (dbus, tray) = (dbus.clone(), tray.clone());
     glib::spawn_future_local(async move {
         if super::status_handler::settle_rules(&dbus, &tray, survivors, needed).await {
-            remove_unused_bypass(&tray).await;
+            super::bypass_apply::remove_unused_bypass(&tray).await;
         }
     });
 }

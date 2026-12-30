@@ -184,7 +184,7 @@ pub(super) async fn check(dbus: &zbus::Connection, tray: &ksni::blocking::Handle
             restart_sessions(dbus, tray, &lost).await;
         }
     }
-    super::bypass_apply::refresh_bypass(tray).await;
+    super::bypass_apply::refresh_bypass(dbus, tray).await;
 }
 
 /// Restart every VPN that has `lost` its uplink. Impure (D-Bus).

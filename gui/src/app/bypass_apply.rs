@@ -1,6 +1,14 @@
-//! Shared post-apply tray + notification handling for `apply_bypass_routes`.
+//! The split-tunnel routes: applying them, keeping them right, removing them, and what
+//! the tray and the notifications say about it.
 //!
-//! After that the routes are kept right by [`refresh_bypass`].
+//! | State | Regular check ([`refresh_bypass`]) | Left by |
+//! |---|---|---|
+//! | `Off` | nothing | an apply |
+//! | `Active`, `Drifted` | the helper compares and renews; applied again if it has started since | a removal, or a renewal that fails |
+//! | `Failed` | the same, but the user hears of it only once it works | the same, or an apply that works |
+//! | `StillOn` | removed again | a removal that works, or an apply |
+//!
+//! Every change waits for its [`TURN`].
 //!
 //! Three sites call the helper to install bypass routes (cold-start re-apply,
 //! mid-session preferences toggle, status-change connect glue). Each must:
@@ -15,6 +23,14 @@ use tracing::{info, warn};
 
 use crate::dbus::killswitch::{BypassApplyOutcome, BypassRefresh};
 use crate::tray::{BypassState, VpnTray};
+
+/// Held from the first call to the helper until the tray shows what came of it. The helper
+/// has a queue of its own, but without this one the tray could end up with the older of two
+/// changes, e.g. "Off" for a VPN that connected during a removal.
+///
+/// Whoever holds it may wait for the lock of the kill-switch rules, never the other way
+/// round.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Map a bypass-apply outcome to the tray state.
 ///
@@ -38,21 +54,10 @@ fn outcome_to_state(outcome: &Option<BypassApplyOutcome>) -> BypassState {
     }
 }
 
-/// Update tray + send the matching notification for a bypass-apply outcome.
+/// The log line and the notification for a bypass-apply outcome.
 ///
 /// `context` is a short string logged on failure paths so the journal shows
 /// which call site reported (e.g. "startup re-apply", "preferences toggle").
-pub(crate) fn apply_bypass_outcome_to_tray(
-    tray: &ksni::blocking::Handle<VpnTray>,
-    outcome: Option<BypassApplyOutcome>,
-    context: &str,
-) {
-    let state = outcome_to_state(&outcome);
-    tray.update(move |t| t.bypass_state = state);
-    report_outcome(outcome, context);
-}
-
-/// The log line and the notification for a bypass-apply outcome.
 fn report_outcome(outcome: Option<BypassApplyOutcome>, context: &str) {
     match outcome {
         Some(out) if out.failed.is_empty() => {
@@ -78,40 +83,63 @@ fn report_outcome(outcome: Option<BypassApplyOutcome>, context: &str) {
     }
 }
 
+/// What the regular check has to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Task {
+    Nothing,
+    /// Have the helper compare the routes, and renew them if needed.
+    Refresh,
+    /// Routes that nobody wants any more couldn't be removed.
+    Remove,
+}
+
+/// Pure (I6).
+fn task(state: &BypassState) -> Task {
+    match state {
+        BypassState::Off => Task::Nothing,
+        BypassState::StillOn => Task::Remove,
+        BypassState::Active { .. } | BypassState::Drifted { .. } | BypassState::Failed => {
+            Task::Refresh
+        }
+    }
+}
+
+fn current(tray: &ksni::blocking::Handle<VpnTray>) -> BypassState {
+    let state = tray.update(|t| t.bypass_state.clone());
+    state.unwrap_or(BypassState::Off)
+}
+
+fn is_vpn_up(tray: &ksni::blocking::Handle<VpnTray>) -> bool {
+    tray.update(|t| t.sessions.values().any(|s| s.status.is_connected()))
+        .unwrap_or(false)
+}
+
 /// Have the helper renew the bypass routes if the network has changed or they are gone,
 /// and show it if that made a difference. Also without a connected VPN: the routes stay
-/// while it is paused, or after a drop.
-pub(crate) async fn refresh_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
-    let in_use = |t: &VpnTray| may_have_routes(&t.bypass_state);
-    if !tray.update(|t| in_use(t)).unwrap_or(false) {
-        return;
+/// while it is paused, or after a drop. Routes that couldn't be removed are removed.
+pub(crate) async fn refresh_bypass(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) {
+    let _turn = TURN.lock().await;
+    match task(&current(tray)) {
+        Task::Nothing => return,
+        Task::Remove => return remove_in_turn(tray).await,
+        Task::Refresh => {}
     }
     let outcome = match crate::dbus::killswitch::refresh_bypass_routes().await {
         BypassRefresh::Nothing => return,
         BypassRefresh::Renewed(outcome) => Some(outcome),
         BypassRefresh::Failed => None,
         BypassRefresh::Forgotten => {
-            let again = tray.update(|t| {
-                let connected = t.sessions.values().any(|s| s.status.is_connected());
-                needs_apply_again(&t.bypass_state, connected)
-            });
-            if again.unwrap_or(false) {
-                let settings = crate::settings::Settings::new();
-                let cidrs = crate::settings::enabled_cidrs(
-                    &settings.bypass_cidrs(),
-                    &settings.bypass_cidrs_disabled(),
-                );
-                apply_bypass(tray, cidrs, "helper restarted").await;
+            if needs_apply_again(&current(tray), is_vpn_up(tray)) {
+                apply_again(dbus, tray).await;
             }
             return;
         }
     };
     let new = outcome_to_state(&outcome);
     let news = tray.update(move |t| {
-        // Split tunneling may have been turned off during the call.
-        if !in_use(t) {
-            return false;
-        }
         let (state, news) = after_refresh(&t.bypass_state, new);
         t.bypass_state = state;
         news
@@ -142,22 +170,79 @@ fn after_refresh(current: &BypassState, new: BypassState) -> (BypassState, bool)
     }
 }
 
-/// Whether to apply the routes again that the helper has forgotten. Without a connected
-/// VPN they are just being removed, or not needed. After a failure it would fail with
-/// every poll, and tell the user each time. Pure (I6).
+/// Whether to apply the routes that the helper doesn't know of: it has started since, or
+/// was gone when they were applied. Without a connected VPN they are not needed. Pure (I6).
 fn needs_apply_again(state: &BypassState, connected: bool) -> bool {
-    connected
-        && matches!(
-            state,
-            BypassState::Active { .. } | BypassState::Drifted { .. }
-        )
+    connected && task(state) == Task::Refresh
 }
 
-/// Show split tunneling as off: the tray row, and no toast left over from
-/// before. Every path that turns it off ends here.
-pub(crate) fn set_bypass_off(tray: &ksni::blocking::Handle<VpnTray>) {
-    tray.update(|t| t.bypass_state = BypassState::Off);
+/// Whether the user has to hear that the routes were applied again. Not if it fails as
+/// before: that would come with every check. Pure (I6).
+fn is_news(before: &BypassState, now: &BypassState) -> bool {
+    !(*before == BypassState::Failed && *now == BypassState::Failed)
+}
+
+/// Apply the routes that the helper doesn't know of. The caller holds [`TURN`].
+async fn apply_again(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
+    let settings = crate::settings::Settings::new();
+    let cidrs =
+        crate::settings::enabled_cidrs(&settings.bypass_cidrs(), &settings.bypass_cidrs_disabled());
+    if cidrs.is_empty() {
+        return turn_off_in_turn(tray).await;
+    }
+    let before = current(tray);
+    let outcome = set_and_apply(cidrs).await;
+    let now = outcome_to_state(&outcome);
+    if before == BypassState::Failed
+        && now != BypassState::Failed
+        && crate::dbus::killswitch::rules_active()
+        // The rules may have been loaded while the helper didn't have the list, and would
+        // block these networks. Before the tray shows the routes, or the drift check would
+        // report them. A failure is reported by the regular check of the rules.
+        && let Err(e) = super::status_handler::resync_kill_switch(dbus, tray).await
+    {
+        warn!("kill-switch: reload with the bypass list failed: {}", e);
+    }
+    let news = is_news(&before, &now);
+    tray.update(move |t| t.bypass_state = now);
+    if news {
+        report_outcome(outcome, "helper is back");
+    }
+}
+
+/// What the tray shows after a removal; `removed`: no routes are left. Pure (I6).
+fn after_removal(removed: bool) -> BypassState {
+    if removed {
+        BypassState::Off
+    } else {
+        BypassState::StillOn
+    }
+}
+
+/// Remove the routes and show what came of it: the tray row, and no toast left over from
+/// before. Every path that turns split tunneling off ends here. The caller holds [`TURN`].
+async fn remove_in_turn(tray: &ksni::blocking::Handle<VpnTray>) {
+    let state = after_removal(crate::dbus::killswitch::remove_bypass_routes().await);
+    tray.update(move |t| t.bypass_state = state);
     crate::dialogs::withdraw_bypass_notification();
+}
+
+/// The user has emptied the list. The caller holds [`TURN`].
+async fn turn_off_in_turn(tray: &ksni::blocking::Handle<VpnTray>) {
+    if may_have_routes(&current(tray)) {
+        remove_in_turn(tray).await;
+    }
+    crate::dbus::killswitch::clear_bypass_cidrs().await;
+}
+
+/// Remove the bypass routes once no tunnel uses them. They don't depend on the
+/// kill-switch (D4). Impure; no test surface.
+pub(crate) async fn remove_unused_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
+    let _turn = TURN.lock().await;
+    // Asked now: another VPN may have connected during the wait.
+    if !is_vpn_up(tray) {
+        remove_in_turn(tray).await;
+    }
 }
 
 /// Whether this app may have routes in place for `state`. Removing them flushes
@@ -181,27 +266,24 @@ pub(crate) async fn apply_bypass(
     cidrs: Vec<String>,
     context: &str,
 ) {
+    let _turn = TURN.lock().await;
     if cidrs.is_empty() {
-        if tray
-            .update(|t| may_have_routes(&t.bypass_state))
-            .unwrap_or(false)
-        {
-            crate::dbus::killswitch::remove_bypass_routes().await;
-        }
-        crate::dbus::killswitch::clear_bypass_cidrs().await;
-        set_bypass_off(tray);
-        return;
+        return turn_off_in_turn(tray).await;
     }
-    // Gate ApplyBypassRoutes on SetBypassCidrs success — if validation rejects
-    // the list the helper retains its prior state and applying would install
-    // routes for the wrong CIDRs.
-    let set_ok = crate::dbus::killswitch::set_bypass_cidrs(cidrs).await;
-    let outcome = if set_ok {
-        crate::dbus::killswitch::apply_bypass_routes().await
-    } else {
-        None
-    };
-    apply_bypass_outcome_to_tray(tray, outcome, context);
+    let outcome = set_and_apply(cidrs).await;
+    let state = outcome_to_state(&outcome);
+    tray.update(move |t| t.bypass_state = state);
+    report_outcome(outcome, context);
+}
+
+/// Gate ApplyBypassRoutes on SetBypassCidrs success — if validation rejects
+/// the list the helper retains its prior state and applying would install
+/// routes for the wrong CIDRs. The caller holds [`TURN`].
+async fn set_and_apply(cidrs: Vec<String>) -> Option<BypassApplyOutcome> {
+    if !crate::dbus::killswitch::set_bypass_cidrs(cidrs).await {
+        return None;
+    }
+    crate::dbus::killswitch::apply_bypass_routes().await
 }
 
 #[cfg(test)]
@@ -223,6 +305,7 @@ mod tests {
         // Removal flushes table 100, which other tools may use too.
         assert!(!may_have_routes(&BypassState::Off));
         assert!(may_have_routes(&BypassState::Failed));
+        assert!(may_have_routes(&BypassState::StillOn));
         assert!(may_have_routes(&BypassState::Active {
             applied: 1,
             failed: 0
@@ -253,16 +336,56 @@ mod tests {
         assert_eq!(still_failed, (BypassState::Failed, false));
     }
 
+    const ACTIVE: BypassState = BypassState::Active {
+        applied: 1,
+        failed: 0,
+    };
+    const DRIFTED: BypassState = BypassState::Drifted {
+        missing: 1,
+        extra: 0,
+        prev_applied: 1,
+        prev_failed: 0,
+    };
+
     #[test]
-    fn forgotten_routes_are_applied_again_only_if_they_should_be_up() {
-        let active = BypassState::Active {
-            applied: 1,
-            failed: 0,
-        };
-        assert!(needs_apply_again(&active, true));
-        assert!(!needs_apply_again(&active, false));
-        assert!(!needs_apply_again(&BypassState::Off, true));
-        assert!(!needs_apply_again(&BypassState::Failed, true));
+    fn routes_the_helper_does_not_know_are_applied_only_if_they_should_be_up() {
+        // Failed: the helper was gone when the VPN connected.
+        for wanted in [ACTIVE, DRIFTED, BypassState::Failed] {
+            assert!(needs_apply_again(&wanted, true), "{wanted:?}");
+            assert!(!needs_apply_again(&wanted, false), "{wanted:?}");
+        }
+        // Not wanted, whatever is left of them.
+        for unwanted in [BypassState::Off, BypassState::StillOn] {
+            assert!(!needs_apply_again(&unwanted, true), "{unwanted:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_that_goes_on_is_told_once_and_its_end_too() {
+        let failed = BypassState::Failed;
+        assert!(!is_news(&failed, &failed));
+        assert!(is_news(&failed, &ACTIVE));
+        for before in [ACTIVE, DRIFTED] {
+            assert!(is_news(&before, &failed));
+            assert!(is_news(&before, &ACTIVE), "the helper has started again");
+        }
+    }
+
+    /// Every state that isn't as the user wants it is worked on until it is.
+    #[test]
+    fn the_regular_check_works_on_every_state_but_off() {
+        assert_eq!(task(&BypassState::Off), Task::Nothing);
+        for state in [ACTIVE, DRIFTED, BypassState::Failed] {
+            assert_eq!(task(&state), Task::Refresh, "{state:?}");
+        }
+        // Until the removal works, and then no more.
+        let mut state = after_removal(false);
+        for removed in [false, false, true] {
+            assert_eq!(task(&state), Task::Remove);
+            state = after_removal(removed);
+        }
+        assert_eq!(state, BypassState::Off);
+        assert_eq!(task(&state), Task::Nothing);
     }
 
     #[test]

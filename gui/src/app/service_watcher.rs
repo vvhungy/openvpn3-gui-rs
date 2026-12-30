@@ -282,8 +282,7 @@ async fn handle_sessions_service_lost(
 
     if !keep {
         super::status_handler::release_kill_switch(tray).await;
-        crate::dbus::killswitch::remove_bypass_routes().await;
-        super::bypass_apply::set_bypass_off(tray);
+        super::bypass_apply::remove_unused_bypass(tray).await;
     }
 
     for path in &paths {

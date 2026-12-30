@@ -266,6 +266,9 @@ pub async fn remove_rules() -> bool {
     }
 }
 
+/// Whether the last `SetBypassCidrs` failed, which has been logged then.
+static SET_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Ask the helper to replace its bypass CIDR list with `cidrs` (replace-all
 /// semantics per S22 T4 D3). The helper canonicalises and validates each
 /// entry at the trust boundary — invalid entries cause the whole call to
@@ -290,11 +293,15 @@ pub async fn set_bypass_cidrs(cidrs: Vec<String>) -> bool {
     };
     match proxy.SetBypassCidrs(cidrs).await {
         Ok(()) => {
+            SET_FAILED.store(false, Ordering::Relaxed);
             info!("kill-switch: bypass CIDR list set");
             true
         }
         Err(e) => {
-            warn!("kill-switch: SetBypassCidrs failed: {}", e);
+            // Tried again with every poll: say it once, until it works again.
+            if !SET_FAILED.swap(true, Ordering::Relaxed) {
+                warn!("kill-switch: SetBypassCidrs failed: {}", e);
+            }
             false
         }
     }
@@ -373,6 +380,10 @@ pub struct BypassApplyOutcome {
     pub failed: Vec<(String, String)>,
 }
 
+/// Whether bypass routes may be up: the helper was asked for some, and hasn't said since
+/// that they are gone.
+static ROUTES_MAYBE_UP: AtomicBool = AtomicBool::new(false);
+
 /// Ask the helper to install bypass routing (ip rules + secondary table +
 /// conntrack flush). The helper captures the pre-VPN gateway at apply-time
 /// (ephemeral, network-bound TTL). Must be preceded by `set_bypass_cidrs`
@@ -394,6 +405,8 @@ pub async fn apply_bypass_routes() -> Option<BypassApplyOutcome> {
             return None;
         }
     };
+    // First: also after an error some may be left.
+    ROUTES_MAYBE_UP.store(true, Ordering::Relaxed);
     match proxy.ApplyBypassRoutes().await {
         Ok((applied, failed)) => {
             info!(
@@ -543,26 +556,38 @@ pub async fn verify_bypass_set(
     }
 }
 
+/// Whether the last removal of the routes failed, which has been logged then.
+static ROUTE_REMOVAL_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Ask the helper to tear down bypass routing (ip rules + secondary table).
-/// Idempotent — safe to call even if no routes are installed. No-op when
-/// the helper isn't installed.
-pub async fn remove_bypass_routes() {
+/// Idempotent — safe to call even if no routes are installed. Returns `false` when
+/// some may still be up: those networks then go around the VPN.
+pub async fn remove_bypass_routes() -> bool {
+    let nothing_up = || !ROUTES_MAYBE_UP.load(Ordering::Relaxed);
     let Some(conn) = system_bus().await else {
-        return;
+        return nothing_up();
     };
     if helper_missing(conn).await {
-        return;
+        return nothing_up();
     }
-    let proxy = match build_proxy(conn).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("kill-switch: proxy build failed: {}", e);
-            return;
-        }
+    let reply = match build_proxy(conn).await {
+        Ok(proxy) => proxy.RemoveBypassRoutes().await,
+        Err(e) => Err(e),
     };
-    match proxy.RemoveBypassRoutes().await {
-        Ok(()) => info!("kill-switch: bypass routes removed"),
-        Err(e) => warn!("kill-switch: RemoveBypassRoutes failed: {}", e),
+    match reply {
+        Ok(()) => {
+            ROUTES_MAYBE_UP.store(false, Ordering::Relaxed);
+            ROUTE_REMOVAL_FAILED.store(false, Ordering::Relaxed);
+            info!("kill-switch: bypass routes removed");
+            true
+        }
+        Err(e) => {
+            // Tried again with every poll: say it once, until it works again.
+            if !ROUTE_REMOVAL_FAILED.swap(true, Ordering::Relaxed) {
+                warn!("kill-switch: RemoveBypassRoutes failed: {}", e);
+            }
+            nothing_up()
+        }
     }
 }
 

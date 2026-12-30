@@ -35,7 +35,11 @@ pub enum BypassState {
         applied: usize,
         failed: usize,
     },
+    /// Applying failed. Tried again with the regular check.
     Failed,
+    /// Nobody wants the routes any more, but they couldn't be removed: those networks may
+    /// still go around the VPN. Tried again with the regular check.
+    StillOn,
     Drifted {
         missing: usize,
         extra: usize,

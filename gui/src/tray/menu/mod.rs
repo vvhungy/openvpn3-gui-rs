@@ -80,6 +80,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
         BypassState::Off => "🌐 Split tunnel: Off".to_string(),
         BypassState::Active { applied, failed } => format_bypass_active(*applied, *failed),
         BypassState::Failed => "⚠️ Split tunnel: Apply failed".to_string(),
+        BypassState::StillOn => "⚠️ Split tunnel: Could not be turned off".to_string(),
         BypassState::Drifted { missing, extra, .. } => format_bypass_drifted(*missing, *extra),
     };
     items.push(
@@ -440,6 +441,14 @@ mod tests {
         tray.bypass_state = BypassState::Failed;
         let labels = menu_labels(&build_menu(&tray));
         assert_eq!(labels[1], "⚠️ Split tunnel: Apply failed");
+    }
+
+    #[test]
+    fn test_bypass_row_routes_that_could_not_be_removed() {
+        let mut tray = make_tray();
+        tray.bypass_state = BypassState::StillOn;
+        let labels = menu_labels(&build_menu(&tray));
+        assert_eq!(labels[1], "⚠️ Split tunnel: Could not be turned off");
     }
 
     #[test]
