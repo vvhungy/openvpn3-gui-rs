@@ -148,6 +148,12 @@ pub(crate) fn is_blocking(tray: &Handle<VpnTray>) -> bool {
     tray.update(|t| t.is_blocking()).unwrap_or(false)
 }
 
+/// Whether the user is offered to unblock the Internet, i.e. nothing gets out or in
+/// ([`VpnTray::can_unblock`]). Unlike [`is_blocking`] also while that doesn't work.
+pub(crate) fn can_unblock(tray: &Handle<VpnTray>) -> bool {
+    tray.update(|t| t.can_unblock()).unwrap_or(false)
+}
+
 /// Whether `config_path` is in the tray's loaded config list, or `false` if
 /// the tray handle itself is gone. Thin adapter over the blocking `Handle`;
 /// used by the startup-connect existence gate.

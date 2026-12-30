@@ -58,8 +58,9 @@ pub enum TrayAction {
     ForgetCredentials(String), // config D-Bus path — forget saved creds, keep config
     /// "Dismiss" on the unexpected-disconnect notification, or "Unblock Internet"
     /// in the menu: release what the dropped tunnel left behind, sparing tunnels
-    /// that are still up.
-    DismissDrop,
+    /// that are still up. The config D-Bus path of the VPN that the user was asked
+    /// about; `None` for the menu.
+    DismissDrop(Option<String>),
     /// (config_path, config_name): ask in a window what to do about a lost VPN.
     AskAfterDrop(String, String),
     ImportConfig,
@@ -181,6 +182,8 @@ pub struct VpnTray {
     /// Whether something has removed or changed those rules and they can't be loaded
     /// again: nothing is blocked, or not the right things.
     pub firewall_broken: bool,
+    /// Which VPNs those rules are for.
+    pub(super) protection: super::protection::Protection,
     /// Bypass (split-tunnel) state — system-wide, not per-session.
     /// Reflects the *install* state of routes, not the configured-list state.
     pub bypass_state: BypassState,
@@ -196,6 +199,7 @@ impl VpnTray {
             kill_switch_enabled: false,
             firewall_up: false,
             firewall_broken: false,
+            protection: Default::default(),
             bypass_state: BypassState::Off,
         }
     }

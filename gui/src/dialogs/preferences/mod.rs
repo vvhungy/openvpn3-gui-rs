@@ -198,8 +198,7 @@ fn firewall_change(was_on: bool, now_on: bool, inputs_changed: bool) -> Firewall
 
 /// Whether a new bypass list is applied right away, or by the next connect. Routes stay
 /// while the VPN is paused or has dropped, so turning split tunneling off must reach them.
-/// But the firewall, if it is still up then, can't take in another list without a tunnel:
-/// a new network would be reported as bypassed and be blocked. Pure (I6).
+/// Another list has to wait: its routes are only set up with a tunnel. Pure (I6).
 fn takes_effect_now(connected: bool, routes_up: bool, enabled: &[String]) -> bool {
     connected || (routes_up && enabled.is_empty())
 }
@@ -230,9 +229,9 @@ async fn apply_live_changes(
         FirewallChange::TurnOff => return crate::app::release_kill_switch(&tray).await,
         FirewallChange::TurnOn | FirewallChange::Refresh => {}
     }
-    match crate::app::sync_kill_switch(&dbus, &tray).await {
+    match crate::app::resync_kill_switch(&dbus, &tray).await {
         Ok(KillSwitchSync::Applied(_)) if firewall == FirewallChange::TurnOn => {
-            crate::dialogs::show_killswitch_active_notification();
+            crate::app::tell_applied(&tray);
         }
         Ok(KillSwitchSync::HelperMissing) if firewall == FirewallChange::TurnOn => {
             crate::dialogs::show_helper_missing_notification();

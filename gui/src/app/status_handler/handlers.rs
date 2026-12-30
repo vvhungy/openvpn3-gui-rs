@@ -312,7 +312,10 @@ pub(super) fn handle_auth_failed(
         let sp_for_disconnect = session_path;
         let dbus_for_disconnect = dbus_conn.clone();
         let action_tx = action_tx.clone();
+        let returning = crate::tray::Returning::expect(&config_path);
+        let turn = crate::app::lost_vpn::turn(&config_path);
         glib::spawn_future_local(async move {
+            let _returning = returning;
             // Disconnect the failed session on D-Bus to prevent orphan
             // sessions from accumulating.
             if let Err(e) = crate::app::session_ops::session_action(
@@ -333,6 +336,9 @@ pub(super) fn handle_auth_failed(
             .await
             {
                 tracing::error!("Auto-reconnect after auth failure failed: {}", e);
+                if crate::app::lost_vpn::turn(&config_path) != turn {
+                    return; // decided meanwhile, or lost again and followed up there
+                }
                 // The old session's firewall was kept for a replacement that
                 // isn't coming; without this the user has no way out.
                 let blocked = crate::tray::is_blocking(&tray_for_retry);

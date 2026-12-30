@@ -4,22 +4,17 @@
 //! to per-session connection-state transitions lives here, so the main loop
 //! stays focused on connection-lifecycle dispatch + auth fan-out.
 //!
-//! Most of this module is async D-Bus glue + side effects (notifications,
-//! firewall calls) with no testable pure surface; the pause-teardown gate is
-//! the exception and is extracted as [`should_teardown_on_pause`] so it is
-//! unit-testable in isolation. Whether a *survivor* keeps the firewall up on
-//! pause is not decided here — [`on_paused`] delegates to
-//! [`decide_kill_switch_teardown`], the same pure
-//! decision the destroy path uses, so both lifecycles hold one invariant.
-//! One-shot semantics are covered indirectly by the status_handler integration
-//! smoke test.
+//! Which VPNs the rules are for, and when somebody still needs them, is decided in
+//! [`crate::tray`] (`protection.rs`), without D-Bus and tested there. Here is what
+//! follows from it: async D-Bus glue and side effects (notifications, firewall calls)
+//! with no testable pure surface but [`should_teardown_on_pause`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
-use crate::app::signal_handlers::{KillSwitchTeardown, decide_kill_switch_teardown};
-use crate::tray::VpnTray;
+use super::rules_check;
+use crate::tray::{Endpoint, Survivors, VpnTray, is_returning};
 
 /// One-shot flag — fire the "helper missing" notification at most once per
 /// app session. The Preferences hint label persists as the visual reminder.
@@ -27,8 +22,8 @@ static HELPER_MISSING_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 /// Result of [`sync_kill_switch`].
 pub(crate) enum KillSwitchSync {
-    /// Rules are loaded and cover these session paths.
-    Applied(Vec<String>),
+    /// Rules are loaded.
+    Applied(Change),
     /// The helper package is not installed.
     HelperMissing,
     /// No VPN is connected; nothing was changed.
@@ -37,16 +32,24 @@ pub(crate) enum KillSwitchSync {
     TurnedOff,
 }
 
+/// What loading the rules has changed.
+#[derive(Default)]
+pub(crate) struct Change {
+    /// The sessions that were read, and are covered as they are now.
+    covered: HashMap<String, Endpoint>,
+    /// They didn't work before.
+    was_broken: bool,
+    /// A VPN had been left out, and none is now.
+    completed: bool,
+}
+
 /// Serializes loading and releasing rules. Each load replaces the global table
 /// with the sessions it read, so an older one finishing last would cut off a
 /// VPN that connected in between.
 pub(super) static RULES_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Tunnel interface and server address of a connected session.
-async fn tunnel_endpoint(
-    conn: &zbus::Connection,
-    session_path: &str,
-) -> anyhow::Result<(String, String)> {
+async fn tunnel_endpoint(conn: &zbus::Connection, session_path: &str) -> anyhow::Result<Endpoint> {
     let proxy = crate::dbus::session::SessionProxy::builder(conn)
         .path(session_path)?
         .cache_properties(zbus::proxy::CacheProperties::No)
@@ -63,39 +66,135 @@ async fn tunnel_endpoint(
     Ok((device_name, server_ip))
 }
 
-/// Load kill-switch rules covering every connected session, and flag those
-/// sessions as protected.
+/// Load kill-switch rules covering every connected session, and every protected VPN
+/// that isn't up, and flag the connected ones as protected.
 ///
 /// The helper's table is global and blocks everything it doesn't list, so it is
-/// always built from all connected sessions, never just the one that changed.
-/// A session whose tunnel can't be read is left out (its traffic is blocked,
-/// not leaked). `Err` means the rules could not be loaded — the caller must
-/// surface it.
+/// always built from all of them, never just the one that changed.
+/// A session whose tunnel can't be read is covered as it was last known, or left out
+/// (its traffic is blocked, not leaked), and the regular check tries again. `Err` means
+/// the rules could not be loaded — the caller must surface it.
 pub(crate) async fn sync_kill_switch(
     conn: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
 ) -> anyhow::Result<KillSwitchSync> {
     let _guard = RULES_LOCK.lock().await;
-    // Asked here: it may have been turned off since the caller looked.
-    if !crate::settings::Settings::new().enable_kill_switch() {
-        return Ok(KillSwitchSync::TurnedOff);
-    }
-    let was_broken = tray.update(|t| t.firewall_broken).unwrap_or(false);
     let synced = sync_locked(conn, tray).await;
+    follow_up_sync(tray, synced)
+}
+
+/// The same after a change of the settings. If everything is blocked because no VPN is
+/// left, the last rules are loaded again, so that they follow the settings, too.
+pub(crate) async fn resync_kill_switch(
+    conn: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> anyhow::Result<KillSwitchSync> {
+    let _guard = RULES_LOCK.lock().await;
+    let synced = sync_or_last_locked(conn, tray).await;
+    follow_up_sync(tray, synced)
+}
+
+/// Keep track of whether the rules work, for the regular check.
+fn follow_up_sync(
+    tray: &ksni::blocking::Handle<VpnTray>,
+    synced: anyhow::Result<KillSwitchSync>,
+) -> anyhow::Result<KillSwitchSync> {
     match &synced {
-        // Replaces the warning, unless the caller has something else to say.
-        Ok(KillSwitchSync::Applied(_)) if was_broken => super::rules_check::tell_restored(tray),
+        Ok(KillSwitchSync::Applied(change)) => {
+            // Replaces the warning, unless the caller has something else to say.
+            if change.was_broken {
+                rules_check::tell_restored(tray);
+            } else if change.completed {
+                crate::dialogs::show_killswitch_active_notification();
+            }
+            rules_check::seen_up();
+        }
         // What is up now, if anything, isn't what should be. The regular check tries
         // again.
-        Err(_) if crate::dbus::killswitch::rules_to_keep().is_some() => {
-            tray.update(|t| t.firewall_broken = true);
+        Err(_) => {
+            let was_broken = tray.update(|t| std::mem::replace(&mut t.firewall_broken, true));
+            if was_broken == Some(false) && crate::dbus::killswitch::rules_to_keep().is_none() {
+                rules_check::needed_from_now();
+            }
         }
-        _ => {}
-    }
-    if matches!(synced, Ok(KillSwitchSync::Applied(_))) {
-        super::rules_check::seen_up();
+        Ok(_) => {}
     }
     synced
+}
+
+/// [`sync_locked`], or if there is no VPN to cover, the last rules, so that everything
+/// stays blocked. The caller holds [`RULES_LOCK`].
+pub(super) async fn sync_or_last_locked(
+    conn: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> anyhow::Result<KillSwitchSync> {
+    let synced = sync_locked(conn, tray).await?;
+    let (KillSwitchSync::NoTunnel, Some((interfaces, servers, _))) =
+        (&synced, crate::dbus::killswitch::rules_to_keep())
+    else {
+        return Ok(synced);
+    };
+    let allow_lan = crate::settings::Settings::new().kill_switch_allow_lan();
+    if !crate::dbus::killswitch::add_rules(interfaces, servers, allow_lan).await? {
+        return Ok(KillSwitchSync::HelperMissing);
+    }
+    let was_broken = tray.update(|t| std::mem::take(&mut t.firewall_broken));
+    Ok(KillSwitchSync::Applied(Change {
+        was_broken: was_broken.unwrap_or(false),
+        ..Change::default()
+    }))
+}
+
+/// Cover the sessions that were left out, as far as they can be read now. Returns
+/// whether that made the rules complete; `Err` if they couldn't be loaded. The caller
+/// holds [`RULES_LOCK`].
+pub(super) async fn cover_left_out(
+    conn: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> anyhow::Result<bool> {
+    let still_up = |t: &mut VpnTray| {
+        let up = |path: &String| {
+            t.sessions
+                .get(path)
+                .is_some_and(|s| s.status.is_connected())
+        };
+        let left: BTreeSet<_> = t.unread().iter().filter(|path| up(path)).cloned().collect();
+        t.set_unread(left.clone());
+        left
+    };
+    let left = tray.update(still_up).unwrap_or_default();
+    let mut readable = false;
+    // First, or the same rules would be loaded with every check.
+    for path in &left {
+        readable |= tunnel_endpoint(conn, path).await.is_ok();
+    }
+    if !readable {
+        return Ok(false);
+    }
+    let synced = sync_locked(conn, tray).await?;
+    Ok(matches!(synced, KillSwitchSync::Applied(_)) && !left_out(tray))
+}
+
+/// Whether a VPN that is up couldn't be read, so that the rules don't cover it as it is.
+pub(super) fn left_out(tray: &ksni::blocking::Handle<VpnTray>) -> bool {
+    tray.update(|t| !t.unread().is_empty()).unwrap_or(false)
+}
+
+/// Whether the rules can be made: a VPN that is up can be read, or some were up before.
+pub(super) async fn can_load(
+    conn: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> bool {
+    if crate::dbus::killswitch::rules_to_keep().is_some() {
+        return true;
+    }
+    let plan = tray.update(|t| t.rules_plan()).unwrap_or_default();
+    for (path, _) in plan.ask {
+        if tunnel_endpoint(conn, &path).await.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Body of [`sync_kill_switch`]. The caller holds [`RULES_LOCK`].
@@ -103,118 +202,132 @@ pub(super) async fn sync_locked(
     conn: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
 ) -> anyhow::Result<KillSwitchSync> {
-    let paths: Vec<String> = tray
-        .update(|t| {
-            t.sessions
-                .iter()
-                .filter(|(_, s)| s.status.is_connected())
-                .map(|(p, _)| p.clone())
-                .collect()
-        })
+    // Asked here: it may have been turned off since the caller looked.
+    if !crate::settings::Settings::new().enable_kill_switch() {
+        return Ok(KillSwitchSync::TurnedOff);
+    }
+    let (plan, unread_before) = tray
+        .update(|t| (t.rules_plan(), t.unread().clone()))
         .unwrap_or_default();
 
-    let mut protected = Vec::new();
-    // Sets: two VPNs may share a server, and nft rejects repeated elements.
-    let mut interfaces = BTreeSet::new();
-    let mut server_ips = BTreeSet::new();
+    let mut read = HashMap::new();
+    let mut unread = BTreeSet::new();
     let mut failure = None;
-    for path in paths {
+    let mut covered = plan.known;
+    for (path, last_known) in plan.ask {
         match tunnel_endpoint(conn, &path).await {
-            Ok((interface, server_ip)) => {
-                interfaces.insert(interface);
-                server_ips.insert(server_ip);
-                protected.push(path);
+            Ok(endpoint) => {
+                covered.push(endpoint.clone());
+                read.insert(path, endpoint);
             }
             Err(e) => {
-                warn!("kill-switch: cannot cover session {}: {}", path, e);
+                // Once, not with every check.
+                if !unread_before.contains(&path) {
+                    warn!("kill-switch: cannot read session {}: {}", path, e);
+                }
+                covered.extend(last_known);
+                unread.insert(path);
                 failure = Some(e);
             }
         }
     }
-    if protected.is_empty() {
+    let complete = unread.is_empty();
+    tray.update(|t| t.set_unread(unread));
+    if covered.is_empty() {
         return failure.map_or(Ok(KillSwitchSync::NoTunnel), Err);
     }
 
+    // Sets: two VPNs may share a server, and nft rejects repeated elements.
+    let (interfaces, mut servers): (BTreeSet<_>, BTreeSet<_>) = covered.into_iter().unzip();
+    servers.extend(plan.servers);
     let allow_lan = crate::settings::Settings::new().kill_switch_allow_lan();
+    let new = tray.update(|t| t.rules_cover(&read)).unwrap_or_default();
     let applied = crate::dbus::killswitch::add_rules(
         interfaces.into_iter().collect(),
-        server_ips.into_iter().collect(),
+        servers.into_iter().collect(),
         allow_lan,
     )
-    .await?;
-    if !applied {
-        return Ok(KillSwitchSync::HelperMissing);
+    .await;
+    if !matches!(applied, Ok(true)) {
+        tray.update(|t| t.rules_not_loaded(&new));
+        return applied.map(|_| KillSwitchSync::HelperMissing);
     }
-    tray.update(|t| {
+    let was_broken = tray.update(|t| {
         t.firewall_up = true;
-        t.firewall_broken = false;
-        for path in &protected {
-            if let Some(s) = t.sessions.get_mut(path) {
-                s.kill_switch_active = true;
-            }
-        }
+        std::mem::take(&mut t.firewall_broken)
     });
-    Ok(KillSwitchSync::Applied(protected))
+    Ok(KillSwitchSync::Applied(Change {
+        covered: read,
+        was_broken: was_broken.unwrap_or(false),
+        completed: complete && !unread_before.is_empty(),
+    }))
 }
 
-/// Release the kill-switch rules and clear every session's flag. Tells the user
-/// if rules were up, or that traffic may stay blocked if they can't be removed.
+/// Release the kill-switch rules, and with them the protection of every VPN. Tells the
+/// user if rules were up, or that traffic may stay blocked if they can't be removed.
 pub(crate) async fn release_kill_switch(tray: &ksni::blocking::Handle<VpnTray>) {
     let _guard = RULES_LOCK.lock().await;
     release_locked(tray).await;
 }
 
-/// Release the rules because the session at `gone` went away, unless another
-/// connected session is protected by them. Returns whether they were released.
+/// Bring the rules in line after a VPN has ended or paused, or the user goes on without
+/// a lost one: release them if none of the `survivors` needs them, else load them for
+/// what is left. Returns whether they were released.
 ///
-/// The caller has already decided this, but from an earlier look: a VPN that was
-/// still loading its rules then may have finished while this waited for the lock,
-/// and releasing would strip it.
-pub(crate) async fn release_kill_switch_after(
+/// `needed_before`: what [`rules_needed`] said when it happened. A VPN that was up then
+/// and has been lost since still counts, because its end is another matter. One that has
+/// come up since counts as well.
+///
+/// Rules that can't be loaded, or that no VPN can be read for, are no reason to release
+/// the ones that are up. They may name a tunnel that is gone, but block everything else,
+/// and the regular check tries again.
+pub(crate) async fn settle_rules(
+    conn: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
-    gone: &str,
+    survivors: Survivors,
+    needed_before: bool,
 ) -> bool {
     let _guard = RULES_LOCK.lock().await;
-    let now = decide_kill_switch_teardown(gone, false, protection_snapshot(tray));
-    if matches!(now, KillSwitchTeardown::RebindTo { .. }) {
-        return false;
+    let enabled = crate::settings::Settings::new().enable_kill_switch();
+    if !enabled || !(needed_before || rules_needed(tray, survivors)) {
+        release_locked(tray).await;
+        return true;
     }
-    release_locked(tray).await;
-    true
+    let synced = sync_locked(conn, tray).await;
+    match follow_up_sync(tray, synced) {
+        Ok(KillSwitchSync::Applied(_)) => {}
+        Ok(_) => warn!("kill-switch: rules kept as they are, nothing to load them for"),
+        Err(e) => {
+            warn!("kill-switch: reload for remaining tunnels failed: {}", e);
+            crate::dialogs::show_killswitch_failed_notification(&format!(
+                "Firewall rules could not be updated: {e}"
+            ));
+        }
+    }
+    false
 }
 
-/// `(path, is_connected, kill_switch_active)` for every session, as
-/// [`decide_kill_switch_teardown`] takes them.
-pub(crate) fn protection_snapshot(
-    tray: &ksni::blocking::Handle<VpnTray>,
-) -> Vec<(String, bool, bool)> {
-    tray.update(|t| {
-        t.sessions
-            .iter()
-            .map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active))
-            .collect()
-    })
-    .unwrap_or_default()
+/// Whether the rules have to stay up for one of the `survivors`.
+pub(crate) fn rules_needed(tray: &ksni::blocking::Handle<VpnTray>, survivors: Survivors) -> bool {
+    crate::settings::Settings::new().enable_kill_switch()
+        && tray
+            .update(|t| t.needs_rules(survivors, is_returning))
+            .unwrap_or(false)
 }
 
 /// Body of [`release_kill_switch`]. The caller holds [`RULES_LOCK`].
 async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
     let had_rules = crate::dbus::killswitch::rules_active();
-    if crate::dbus::killswitch::remove_rules().await {
-        tray.update(|t| {
-            t.firewall_up = false;
-            end_protection(t);
-        });
-        // Drift is about sets that are part of the rules.
-        if crate::app::stats_poller::clear_drift(tray) {
-            crate::dialogs::withdraw_bypass_notification();
-        }
-        if had_rules {
-            crate::dialogs::close_all_drop_prompts();
-            crate::dialogs::show_killswitch_inactive_notification();
-        }
-    } else if had_rules {
-        tray.update(end_protection);
+    let was_broken = tray.update(|t| {
+        let was_broken = t.firewall_broken;
+        t.end_protection();
+        was_broken
+    });
+    if !had_rules && was_broken == Some(true) {
+        // They have never been up: nothing is shown below that would replace the warning.
+        crate::dialogs::withdraw_killswitch_notification();
+    }
+    if !remove_locked(tray, had_rules).await && had_rules {
         // "Active" and "Not working" are both wrong now.
         crate::dialogs::withdraw_killswitch_notification();
         crate::dialogs::show_error_notification(
@@ -225,22 +338,40 @@ async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
     }
 }
 
-/// No VPN counts on the rules any more, even if some couldn't be removed. Otherwise the
-/// next disconnect would load them again for another VPN. Pure.
-fn end_protection(tray: &mut VpnTray) {
-    tray.firewall_broken = false;
-    for session in tray.sessions.values_mut() {
-        session.kill_switch_active = false;
+/// Remove rules that nobody needs any more. Returns whether they are gone. If not, the
+/// regular check tries again. The caller holds [`RULES_LOCK`].
+pub(super) async fn remove_locked(tray: &ksni::blocking::Handle<VpnTray>, had_rules: bool) -> bool {
+    if !crate::dbus::killswitch::remove_rules().await {
+        // Without the helper it can't be told whether they are up: it takes them with it,
+        // unless it was killed.
+        let broken = had_rules && !crate::dbus::killswitch::helper_may_run().await;
+        tray.update(|t| t.firewall_broken = broken);
+        return false;
     }
+    tray.update(|t| {
+        t.firewall_up = false;
+        t.firewall_broken = false;
+    });
+    // Drift is about sets that are part of the rules.
+    if crate::app::stats_poller::clear_drift(tray) {
+        crate::dialogs::withdraw_bypass_notification();
+    }
+    if had_rules {
+        crate::dialogs::close_all_drop_prompts();
+        crate::dialogs::show_killswitch_inactive_notification();
+    }
+    true
 }
 
-/// The session at `path` is gone or paused: the rules needn't cover it any more.
-pub(crate) fn uncover(tray: &ksni::blocking::Handle<VpnTray>, path: &str) {
-    tray.update(|t| {
-        if let Some(s) = t.sessions.get_mut(path) {
-            s.kill_switch_active = false;
-        }
-    });
+const LEFT_OUT: &str = "A VPN's tunnel could not be read, so its traffic may be blocked.";
+
+/// Tell the user that the rules are up, or that they don't cover every VPN.
+pub(crate) fn tell_applied(tray: &ksni::blocking::Handle<VpnTray>) {
+    if left_out(tray) {
+        crate::dialogs::show_killswitch_failed_notification(LEFT_OUT);
+    } else {
+        crate::dialogs::show_killswitch_active_notification();
+    }
 }
 
 pub(super) fn on_connected(
@@ -269,13 +400,11 @@ pub(super) fn on_connected(
             return;
         }
         let problem = match sync_kill_switch(&conn, &tray).await {
-            Ok(KillSwitchSync::Applied(covered)) if covered.contains(&path) => {
-                crate::dialogs::show_killswitch_active_notification();
+            Ok(KillSwitchSync::Applied(change)) if change.covered.contains_key(&path) => {
+                tell_applied(&tray);
                 return;
             }
-            Ok(KillSwitchSync::Applied(_)) => {
-                "This VPN's tunnel could not be read, so its traffic is blocked.".to_string()
-            }
+            Ok(KillSwitchSync::Applied(_)) => LEFT_OUT.to_string(),
             Ok(KillSwitchSync::HelperMissing) => {
                 if !HELPER_MISSING_NOTIFIED.swap(true, Ordering::Relaxed) {
                     crate::dialogs::show_helper_missing_notification();
@@ -291,38 +420,6 @@ pub(super) fn on_connected(
     });
 }
 
-/// Reload the rules for the VPNs that remain when the one at `gone` has ended or paused.
-/// Returns `false` if there is nothing to keep them up for, so that they have to be
-/// released.
-///
-/// If loading fails, the ones from before stay. They still name the tunnel that is gone,
-/// but block everything else, and the regular check tries again. Releasing them would
-/// end the protection of a VPN that the user didn't touch.
-pub(crate) async fn reload_without(
-    conn: &zbus::Connection,
-    tray: &ksni::blocking::Handle<VpnTray>,
-    gone: &str,
-) -> bool {
-    match sync_kill_switch(conn, tray).await {
-        Ok(KillSwitchSync::Applied(_)) => {}
-        Ok(_) => {
-            warn!("kill-switch: no tunnel or helper left to reload for");
-            return false;
-        }
-        Err(e) => {
-            warn!("kill-switch: reload for remaining tunnels failed: {}", e);
-            if crate::dbus::killswitch::rules_to_keep().is_none() {
-                return false;
-            }
-            crate::dialogs::show_killswitch_failed_notification(&format!(
-                "Firewall rules could not be updated: {e}"
-            ));
-        }
-    }
-    uncover(tray, gone);
-    true
-}
-
 /// Pure decision: whether the kill-switch firewall should be torn down when a
 /// session pauses. Returns `true` only when the kill-switch is enabled AND the
 /// user has not set block-during-pause (which keeps rules up to stay protected
@@ -331,17 +428,13 @@ pub(crate) async fn reload_without(
 ///
 /// This gate answers "does pausing release the firewall at all?" — it does not
 /// answer "is anyone else still protected?". That second question is
-/// [`decide_kill_switch_teardown`], shared with the destroy path.
+/// [`settle_rules`], shared with the destroy path.
 fn should_teardown_on_pause(enable_kill_switch: bool, block_during_pause: bool) -> bool {
     enable_kill_switch && !block_during_pause
 }
 
-/// Release the kill-switch on pause — but only as far as the *other* sessions
-/// allow. The helper's kill-switch is a single global nft table, so the old
-/// blanket `remove_rules()` + clear-every-flag stripped protection from a
-/// still-connected, still-protected survivor whenever any one session paused.
-/// Reuses the destroy path's survivor decision so both lifecycles enforce the
-/// same invariant.
+/// Release the kill-switch on pause, as far as the *other* VPNs allow
+/// ([`settle_rules`]).
 ///
 /// Bypass routes are deliberately left alone: they are independent of the
 /// kill-switch (D4) and `on_connected` re-applies them on resume.
@@ -357,60 +450,17 @@ pub(super) fn on_paused(
     ) {
         return;
     }
-    let tray = tray.clone();
-    let conn = conn.clone();
-    let paused = paused_path.to_string();
+    tray.update(|t| t.uncover(paused_path));
+    let needed = rules_needed(tray, Survivors::All);
+    let (tray, conn) = (tray.clone(), conn.clone());
     glib::spawn_future_local(async move {
-        // Survivors are read inside, under the rules lock: the decision must run
-        // against tray state as it is at teardown time, not as it was when the
-        // StatusChange arrived (I7 — captured state has a TTL).
-        if release_kill_switch_after(&tray, &paused).await {
-            return;
-        }
-        // Another tunnel is still connected and protected. Reload the table
-        // without the paused one.
-        if !reload_without(&conn, &tray, &paused).await {
-            release_kill_switch(&tray).await;
-        }
+        settle_rules(&conn, &tray, Survivors::All, needed).await;
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{end_protection, should_teardown_on_pause};
-    use crate::app::signal_handlers::{KillSwitchTeardown, decide_kill_switch_teardown};
-
-    /// The user has turned the kill-switch off, but the rules couldn't be removed.
-    #[test]
-    fn a_disconnect_after_the_end_of_protection_loads_nothing_for_others() {
-        let mut tray = crate::tray::VpnTray::new(futures::channel::mpsc::unbounded().0);
-        let status = crate::dbus::types::SessionStatus::new(2, 7, String::new());
-        for path in ["/s/a", "/s/b"] {
-            let mut session = super::super::handlers::build_unseen_session(path, status.clone());
-            session.kill_switch_active = true;
-            tray.sessions.insert(path.into(), session);
-        }
-        let decide = |tray: &crate::tray::VpnTray| {
-            let sessions = tray.sessions.iter();
-            let snapshot =
-                sessions.map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active));
-            decide_kill_switch_teardown("/s/a", false, snapshot.collect::<Vec<_>>())
-        };
-        assert!(matches!(decide(&tray), KillSwitchTeardown::RebindTo { .. }));
-        end_protection(&mut tray);
-        assert_eq!(
-            decide(&tray),
-            KillSwitchTeardown::Full,
-            "tries to remove them again"
-        );
-    }
-
-    const PAUSED: &str = "/net/openvpn/v3/sessions/paused";
-    const OTHER: &str = "/net/openvpn/v3/sessions/other";
-
-    fn sess(path: &str, connected: bool, ks: bool) -> (String, bool, bool) {
-        (path.to_string(), connected, ks)
-    }
+    use super::*;
 
     #[test]
     fn teardown_on_pause_only_when_enabled_and_not_blocking() {
@@ -421,56 +471,5 @@ mod tests {
         assert!(!should_teardown_on_pause(true, true));
         // Enabled + not blocking → tear the firewall down on pause.
         assert!(should_teardown_on_pause(true, false));
-    }
-
-    // The pause path reuses the destroy path's survivor decision, so these
-    // assert the *pause* wiring holds the same invariant: a connected+protected
-    // survivor must never be stripped by another session pausing (#5).
-
-    #[test]
-    fn pause_with_protected_survivor_rebinds_instead_of_wiping() {
-        let d = decide_kill_switch_teardown(
-            PAUSED,
-            false,
-            vec![sess(PAUSED, false, true), sess(OTHER, true, true)],
-        );
-        assert_eq!(
-            d,
-            KillSwitchTeardown::RebindTo {
-                session_path: OTHER.to_string()
-            },
-            "pausing one session must not tear down a still-protected survivor"
-        );
-    }
-
-    #[test]
-    fn pause_of_only_protected_session_tears_down_fully() {
-        let d = decide_kill_switch_teardown(PAUSED, false, vec![sess(PAUSED, false, true)]);
-        assert_eq!(d, KillSwitchTeardown::Full);
-    }
-
-    #[test]
-    fn pause_with_unprotected_survivor_tears_down_fully() {
-        // A connected but never-kill-switch-protected session has nothing to
-        // preserve, so releasing the firewall on pause is correct.
-        let d = decide_kill_switch_teardown(PAUSED, false, vec![sess(OTHER, true, false)]);
-        assert_eq!(d, KillSwitchTeardown::Full);
-    }
-
-    #[test]
-    fn pause_never_skips_teardown() {
-        // Skip exists only for auth-retry session swaps; a pause always passes
-        // is_auth_retry = false, so the pause path can never reach Skip and
-        // silently leave the firewall bound to the paused tunnel.
-        for survivors in [
-            vec![],
-            vec![sess(PAUSED, false, true)],
-            vec![sess(OTHER, true, true)],
-        ] {
-            assert_ne!(
-                decide_kill_switch_teardown(PAUSED, false, survivors),
-                KillSwitchTeardown::Skip
-            );
-        }
     }
 }

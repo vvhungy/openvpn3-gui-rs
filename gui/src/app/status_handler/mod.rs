@@ -24,8 +24,8 @@ mod rules_check;
 pub(crate) use rules_check::check_rules;
 
 pub(crate) use killswitch_glue::{
-    KillSwitchSync, protection_snapshot, release_kill_switch, release_kill_switch_after,
-    reload_without, sync_kill_switch,
+    KillSwitchSync, release_kill_switch, resync_kill_switch, rules_needed, settle_rules,
+    sync_kill_switch, tell_applied,
 };
 
 /// Update a session's status and reset the stats/idle baseline when the

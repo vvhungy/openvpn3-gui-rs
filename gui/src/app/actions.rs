@@ -51,7 +51,9 @@ pub(crate) fn handle_tray_action(
         TrayAction::ForgetCredentials(config_path) => {
             handle_forget_credentials(config_path, tray, parent)
         }
-        TrayAction::DismissDrop => super::signal_handlers::dismiss_drop(dbus, tray),
+        TrayAction::DismissDrop(config_path) => {
+            super::signal_handlers::dismiss_drop(dbus, tray, config_path.as_deref())
+        }
         TrayAction::AskAfterDrop(config_path, config_name) => {
             handle_ask_after_drop(config_path, config_name, tray, parent)
         }

@@ -154,7 +154,7 @@ use zbus::zvariant::OwnedObjectPath;
 use crate::dbus::session::{SessionManagerProxy, SessionProxy};
 use crate::dbus::types::SessionStatus;
 use crate::settings::Settings;
-use crate::tray::{SessionInfo, VpnTray};
+use crate::tray::{Returning, SessionInfo, VpnTray};
 
 use super::connecting::{ConnectGuard, OpenSession};
 
@@ -222,6 +222,7 @@ pub(crate) async fn connect_to_config(
         info!("Connect skipped: {} is being connected", config_path_str);
         return Ok(());
     };
+    let _returning = Returning::expect(config_path_str);
 
     // Get config name (canonical VpnTray lookup). Fallback is FALLBACK_NAME
     // ("VPN Connection"), NOT UNKNOWN_CONFIG_NAME: this name is persisted as
@@ -257,7 +258,12 @@ pub(crate) async fn connect_to_config(
     {
         let cp = config_path_str.to_string();
         tray.update(move |t| {
-            t.sessions.retain(|_, s| s.config_path != cp);
+            let replaced = t.sessions.values().filter(|s| s.config_path == cp);
+            let paths: Vec<_> = replaced.map(|s| s.session_path.clone()).collect();
+            for path in paths {
+                t.lose(&path, false);
+                t.sessions.remove(&path);
+            }
         });
     }
     super::leftover_sessions::close_replaced(dbus, leftovers).await;

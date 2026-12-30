@@ -132,7 +132,9 @@ fn handle_reconnect_action(
             true
         }
         "dismiss" => {
-            let _ = action_tx.unbounded_send(crate::tray::TrayAction::DismissDrop);
+            let _ = action_tx.unbounded_send(crate::tray::TrayAction::DismissDrop(Some(
+                config_path.to_string(),
+            )));
             true
         }
         _ => false,
@@ -449,10 +451,12 @@ mod tests {
         // up now, so tearing down from here could strip a live one.
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         assert!(handle_reconnect_action("dismiss", "/c/work", "Work", &tx));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(crate::tray::TrayAction::DismissDrop)
-        ));
+        match rx.try_recv() {
+            Ok(crate::tray::TrayAction::DismissDrop(path)) => {
+                assert_eq!(path.as_deref(), Some("/c/work"));
+            }
+            other => panic!("expected DismissDrop, got {other:?}"),
+        }
     }
 
     #[test]

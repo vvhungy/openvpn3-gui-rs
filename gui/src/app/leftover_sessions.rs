@@ -58,6 +58,15 @@ fn take_if_ended(tracked: &mut HashMap<String, SessionInfo>, path: &str) -> Opti
         .map(|s| s.connected_at.is_some() || s.kill_switch_active)
 }
 
+/// [`take_if_ended`] for the tray. If the VPN was protected it still is: its
+/// SessDestroyed, which says what to do about it, may be to come. Pure (I6).
+fn take_out_ended(tray: &mut VpnTray, path: &str) -> Option<bool> {
+    let session = tray.sessions.get(path)?.clone();
+    let was_connected = take_if_ended(&mut tray.sessions, path)?;
+    tray.lose_removed(session);
+    Some(was_connected)
+}
+
 /// Whether the session manager still lists the session; `None` if it can't be
 /// asked. Unlike reading a property of the session, this doesn't disturb it:
 /// OpenVPN3 drops a session with a dead backend on any access.
@@ -149,7 +158,7 @@ pub(super) fn schedule_removal(
     let path = session_path.to_string();
     glib::spawn_future_local(async move {
         glib::timeout_future_seconds(ENDED_SESSION_LINGER_SECS).await;
-        let ended = tray.update(|t| take_if_ended(&mut t.sessions, &path));
+        let ended = tray.update(|t| take_out_ended(t, &path));
         let Some(was_connected) = ended.flatten() else {
             return;
         };
@@ -213,6 +222,20 @@ mod tests {
             .iter()
             .map(|(path, config)| (path.to_string(), (config.to_string(), "VPN".into())))
             .collect()
+    }
+
+    /// Its SessDestroyed may be to come, and nobody has given it up.
+    #[test]
+    fn a_protected_vpn_stays_so_when_its_ended_session_leaves_the_tray() {
+        for (covered, minor, open) in [(true, 9, true), (false, 9, false), (true, 7, false)] {
+            let mut tray = VpnTray::new(futures::channel::mpsc::unbounded().0);
+            let mut ended = session(WORK, minor);
+            ended.kill_switch_active = covered;
+            tray.sessions.insert("/s/1".into(), ended);
+            take_out_ended(&mut tray, "/s/1");
+            assert_eq!(tray.end_is_open(WORK), open);
+            assert_eq!(tray.sessions.is_empty(), minor == 9);
+        }
     }
 
     #[test]

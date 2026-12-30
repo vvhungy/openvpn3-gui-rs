@@ -5,7 +5,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tracing::warn;
 
-use super::killswitch::{build_proxy, is_helper_failure, system_bus};
+use zbus::fdo;
+use zbus::names::BusName;
+
+use super::killswitch::{BUS_NAME, build_proxy, is_helper_failure, system_bus};
 
 /// Interfaces, server addresses, and whether the LAN is allowed.
 pub type RulesInput = (Vec<String>, Vec<String>, bool);
@@ -37,8 +40,8 @@ impl Rules {
         self.maybe_up = false;
     }
 
-    /// The rules to keep up. None before the first load has worked: the user has been
-    /// told then that there is no protection.
+    /// The rules to keep up, also without a VPN. None before the first load has worked:
+    /// then there is nothing to keep, and they are tried again only while a VPN is up.
     fn to_keep(&self) -> Option<&RulesInput> {
         self.wanted.as_ref().filter(|_| self.maybe_up)
     }
@@ -75,7 +78,8 @@ pub enum RulesCheck {
     Unknown,
     /// They had been removed or changed, and are back.
     Restored,
-    /// They had been removed or changed, and can't be loaded.
+    /// They had been removed or changed, and can't be loaded; or the helper is gone,
+    /// which takes them with it when it ends, and can't be started.
     Failed,
     /// The helper knows of no rules: it has started since they were loaded.
     Forgotten,
@@ -84,23 +88,59 @@ pub enum RulesCheck {
 /// Whether the last `RefreshRules` gave no useful answer, which has been logged then.
 static UNCLEAR: AtomicBool = AtomicBool::new(false);
 
+/// Whether the helper was found gone with the last check.
+static GONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the helper runs, after a call that would have started it. If the bus can't
+/// say so, it may.
+async fn may_run(conn: &zbus::Connection) -> bool {
+    let Ok(bus) = fdo::DBusProxy::new(conn).await else {
+        return true;
+    };
+    match BusName::try_from(BUS_NAME) {
+        Ok(name) => bus.name_has_owner(name).await.unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// See [`may_run`].
+pub async fn helper_may_run() -> bool {
+    match system_bus().await {
+        Some(conn) => may_run(conn).await,
+        None => true,
+    }
+}
+
 /// Ask the helper whether the rules are still up, and to load them again if not.
 pub async fn refresh_rules() -> RulesCheck {
     let Some(conn) = system_bus().await else {
         return RulesCheck::Unknown;
     };
+    let (check, reply) = refresh(conn, &GONE).await;
+    // Asked with every poll: say it once, until it works again.
+    let unclear = matches!(check, RulesCheck::Unknown | RulesCheck::Failed);
+    if !UNCLEAR.swap(unclear, Ordering::Relaxed) && unclear {
+        warn!("kill-switch: RefreshRules: {:?}", reply);
+    }
+    check
+}
+
+/// Body of [`refresh_rules`]. `gone`: see [`GONE`].
+async fn refresh(conn: &zbus::Connection, gone: &AtomicBool) -> (RulesCheck, zbus::Result<String>) {
     let reply = match build_proxy(conn).await {
         Ok(proxy) => proxy.RefreshRules().await,
         Err(e) => Err(e),
     };
     let check = rules_check(&reply);
-    // Asked with every poll: say it once, until it works again.
-    let unclear = matches!(check, RulesCheck::Unknown | RulesCheck::Failed);
-    if unclear && !UNCLEAR.swap(unclear, Ordering::Relaxed) {
-        warn!("kill-switch: RefreshRules: {:?}", reply);
-    }
-    UNCLEAR.store(unclear, Ordering::Relaxed);
-    check
+    let is_gone = reply.is_err() && check == RulesCheck::Unknown && !may_run(conn).await;
+    // Not the first time: it may just be starting again.
+    let stays_gone = gone.swap(is_gone, Ordering::Relaxed) && is_gone;
+    let check = if stays_gone {
+        RulesCheck::Failed
+    } else {
+        check
+    };
+    (check, reply)
 }
 
 /// Pure (I6).
@@ -121,7 +161,6 @@ fn rules_check(reply: &zbus::Result<String>) -> RulesCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::fdo;
 
     fn input(interface: &str) -> RulesInput {
         (vec![interface.into()], vec!["203.0.113.1".into()], true)
@@ -199,6 +238,40 @@ mod tests {
         assert_eq!(rules_checked_by(OldHelper), RulesCheck::Unknown);
         let denied = RulesHelper(Err(fdo::Error::AccessDenied("no".into())));
         assert_eq!(rules_checked_by(denied), RulesCheck::Unknown);
+    }
+
+    /// Stands in for the bus daemon, which knows whether the helper runs.
+    struct Daemon(bool);
+
+    #[zbus::interface(name = "org.freedesktop.DBus")]
+    impl Daemon {
+        fn name_has_owner(&self, name: &str) -> bool {
+            assert_eq!(name, BUS_NAME);
+            self.0
+        }
+    }
+
+    /// The first checks with a helper that doesn't answer.
+    fn checks_without_an_answer(runs: bool) -> [RulesCheck; 2] {
+        crate::dbus::stand_in::with_service(
+            |bus| bus.serve_at("/org/freedesktop/DBus", Daemon(runs)),
+            |conn| async move {
+                let gone = AtomicBool::new(false);
+                let first = refresh(&conn, &gone).await.0;
+                [first, refresh(&conn, &gone).await.0]
+            },
+        )
+    }
+
+    #[test]
+    fn rules_count_as_lost_if_the_helper_stays_gone() {
+        let unknown = RulesCheck::Unknown;
+        assert_eq!(checks_without_an_answer(true), [unknown, unknown], "old");
+        assert_eq!(
+            checks_without_an_answer(false),
+            [unknown, RulesCheck::Failed],
+            "it may only be starting again the first time"
+        );
     }
 
     struct OldHelper;

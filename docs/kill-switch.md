@@ -203,10 +203,15 @@ ends before the rules are removed, so a removal that fails doesn't bring them ba
 the rules can't be reloaded when one of several VPNs ends or pauses, the ones from
 before stay up until a check has loaded the new ones.
 
+If the very first rules for a VPN can't be loaded, they are tried again for as long as a
+VPN is up. A VPN whose tunnel couldn't be read is missing in the rules, so its traffic is
+blocked; it is added as soon as a check can read it.
+
 - **Restored** — a persistent notification says that traffic may have leaked. If it keeps
   happening, the user is told again only after the rules have stayed up for 10 minutes.
 - **Not possible** — the tray shows "Kill-switch: Not working", a persistent
-  notification says so, and it is tried again with every refresh.
+  notification says so, and it is tried again with every refresh. This is also shown if
+  the helper is gone and two refreshes in a row can't start it.
 - **Can't be told** — nothing changes; the GUI logs it once.
 
 Restored without asking, because protection ends only on the user's decision, and nobody
@@ -216,6 +221,21 @@ Unblock Internet does.
 The gap of up to one refresh interval remains. nftables could close it with a table that
 only its owner may change (`flags owner`), but the owner has to stay connected to the
 kernel, and the helper runs `nft` for each change.
+
+### When one of several VPNs ends
+
+The rules are one table for all VPNs. They stay up for as long as another VPN needs them
+(`tray/protection.rs`): one that is up, one that is protected and reconnecting, paused with
+blocking on, or waiting for a sign-in, and a lost one that is on its way back as a new
+session, by auto-reconnect or because the user chose Reconnect. The last known servers stay
+allowed, so they can come back, and so does the server of a VPN paused without blocking.
+Until then all traffic is blocked if no VPN is up, and Unblock Internet ends that.
+
+A lost VPN that only waits for an answer to Reconnect/Dismiss doesn't count: it isn't
+coming back by itself, and who disconnects the last VPN then wants to go on without.
+Cancelling an attempt for another VPN that never came up releases nothing.
+
+Rules that can't be removed are tried again with every statistics refresh.
 
 ### On pause
 
@@ -241,7 +261,9 @@ Flipping the kill-switch checkbox in Preferences takes immediate effect:
 
 - **ON** → rules applied for all currently-connected sessions.
 - **OFF** → rules removed immediately.
-- **Allow LAN or the bypass list changed while ON** → rules reloaded. Bypass
+- **Allow LAN or the bypass list changed while ON** → rules reloaded, also while
+  everything is blocked. A new bypass list waits for the next VPN then, unless it is
+  empty. Bypass
   routes and list go first, since loading the rules writes that list into them.
 
 ### Cold start

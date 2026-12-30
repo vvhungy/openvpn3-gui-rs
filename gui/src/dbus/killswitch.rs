@@ -13,7 +13,9 @@
 //! lifetime so the helper's watcher does not auto-clean rules prematurely.
 
 use super::killswitch_rules::rules;
-pub use super::killswitch_rules::{RulesCheck, refresh_rules, rules_active, rules_to_keep};
+pub use super::killswitch_rules::{
+    RulesCheck, helper_may_run, refresh_rules, rules_active, rules_to_keep,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::OnceCell;
@@ -21,7 +23,7 @@ use tracing::{debug, info, warn};
 use zbus::fdo;
 use zbus::proxy::CacheProperties;
 
-const BUS_NAME: &str = "net.openvpn.v3.killswitch";
+pub(super) const BUS_NAME: &str = "net.openvpn.v3.killswitch";
 pub(super) const OBJECT_PATH: &str = "/net/openvpn/v3/killswitch";
 
 /// Persistent system-bus connection shared across all kill-switch calls.
@@ -228,6 +230,9 @@ pub async fn probe_version() -> Option<String> {
     proxy.version().await.ok()
 }
 
+/// Whether the last removal failed, which has been logged then.
+static REMOVAL_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Ask the helper to tear down kill-switch rules. Idempotent — safe to call
 /// even if no rules are currently in place. Returns `false` when they may still
 /// be up, which leaves the user's traffic blocked.
@@ -247,11 +252,15 @@ pub async fn remove_rules() -> bool {
     match reply {
         Ok(()) => {
             rules().removed();
+            REMOVAL_FAILED.store(false, Ordering::Relaxed);
             info!("kill-switch: rules removed");
             true
         }
         Err(e) => {
-            warn!("kill-switch: RemoveRules failed: {}", e);
+            // Tried again with every poll: say it once, until it works again.
+            if !REMOVAL_FAILED.swap(true, Ordering::Relaxed) {
+                warn!("kill-switch: RemoveRules failed: {}", e);
+            }
             false
         }
     }

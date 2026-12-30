@@ -367,7 +367,7 @@ async fn build_session_entry(session: &SessionProxy<'_>, path: &str) -> ScannedS
 /// helper snapshots `state.bypass_cidrs` inside `AddRules` and bakes it
 /// into the nft script (bypass accept rules + MSS clamp). Two independent
 /// spawns would race — if KS won, the firewall would drop bypassed
-/// traffic until the next manual reconnect.
+/// traffic until the rules are loaded again.
 async fn reapply_firewall_on_startup(
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
@@ -390,9 +390,7 @@ async fn reapply_firewall_on_startup(
 
         if ks_enabled {
             match super::status_handler::sync_kill_switch(&dbus_clone, &tray_clone).await {
-                Ok(KillSwitchSync::Applied(_)) => {
-                    crate::dialogs::show_killswitch_active_notification();
-                }
+                Ok(KillSwitchSync::Applied(_)) => super::status_handler::tell_applied(&tray_clone),
                 Ok(_) => {}
                 Err(e) => {
                     warn!("kill-switch: startup re-apply failed: {}", e);

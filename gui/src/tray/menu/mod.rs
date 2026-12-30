@@ -68,7 +68,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
             StandardItem {
                 label: "Unblock Internet".into(),
                 activate: Box::new(|tray: &mut VpnTray| {
-                    tray.send_action(TrayAction::DismissDrop);
+                    tray.send_action(TrayAction::DismissDrop(None));
                 }),
                 ..Default::default()
             }
@@ -386,7 +386,7 @@ mod tests {
         let item = item.expect("offered while blocked");
         assert!(item.enabled);
         (item.activate)(&mut tray);
-        assert!(matches!(rx.try_recv(), Ok(TrayAction::DismissDrop)));
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::DismissDrop(None))));
     }
 
     #[test]

@@ -144,16 +144,12 @@ pub fn show_killswitch_restored_notification(restored: Restored) {
     });
 }
 
-/// The rules could not be loaded. Always shown, like every error. If some should be up
-/// they are tried again, so it goes under the state key: what comes of that replaces it.
+/// The rules could not be loaded, or not for every VPN. Always shown, like every error.
+/// It is tried again, so this goes under the state key: what comes of that replaces it.
 pub fn show_killswitch_failed_notification(problem: &str) {
-    const SUMMARY: &str = "Kill-Switch Failed";
-    if crate::dbus::killswitch::rules_to_keep().is_none() {
-        return super::core::show_error_notification(SUMMARY, problem);
-    }
     let body = problem.to_string();
     glib::spawn_future_local(async move {
-        if let Err(e) = send_killswitch_state(SUMMARY, &body, 2, 0).await {
+        if let Err(e) = send_killswitch_state("Kill-Switch Failed", &body, 2, 0).await {
             warn!("Failed to send kill-switch failed notification: {}", e);
         }
     });

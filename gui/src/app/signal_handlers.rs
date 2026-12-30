@@ -13,7 +13,7 @@ use crate::dbus::{
     session::{SessionManagerProxy, SessionProxy},
     types::{SessionManagerEventType, SessionStatus, StatusMajor, StatusMinor},
 };
-use crate::tray::{SessionInfo, VpnTray};
+use crate::tray::{SessionInfo, Survivors, VpnTray};
 
 /// Handles a newly created session: enables log forwarding and adds it to the tray.
 async fn handle_session_created(
@@ -197,50 +197,6 @@ fn dispatch_session_manager_event(
     }
 }
 
-/// What the kill-switch teardown path should do when a protected session is
-/// destroyed. The helper's kill-switch is a *single global nft table* bound to
-/// one tunnel interface (`AddRules` replaces it wholesale), so tearing it down
-/// on any disconnect strips protection from every *other* still-connected
-/// session — and even leaving it in place would keep the table bound to the
-/// dying interface. The correct response depends on whether a protected
-/// survivor remains.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum KillSwitchTeardown {
-    /// No protected session remains — release rules + bypass and clear all flags.
-    Full,
-    /// Another kill-switch-active session is still connected — leave the rules
-    /// up, clear only the destroyed session's flag, and rebind the global table
-    /// to the survivor at `session_path`.
-    RebindTo { session_path: String },
-    /// This drop was not a genuine user disconnect (a swap for a new tunnel) — leave the
-    /// firewall entirely untouched; a replacement tunnel is coming.
-    Skip,
-}
-
-/// Decide the teardown action for a destroyed session. Pure: the caller passes
-/// the destroyed path, whether it was a swap for a new tunnel, and the surviving
-/// sessions as `(path, is_connected, kill_switch_active)` tuples, so this is
-/// hermetic and unit-testable while the async teardown that consumes it is not.
-pub(super) fn decide_kill_switch_teardown(
-    destroyed_path: &str,
-    is_auth_retry: bool,
-    survivors: impl IntoIterator<Item = (String, bool, bool)>,
-) -> KillSwitchTeardown {
-    if is_auth_retry {
-        return KillSwitchTeardown::Skip;
-    }
-    // A survivor keeps the firewall alive only if it is both still connected
-    // and was itself kill-switch-protected. Ignore the destroyed session's own
-    // lingering entry (SessDestroyed can race its tray removal).
-    let survivor = survivors
-        .into_iter()
-        .find(|(path, connected, ks_active)| path != destroyed_path && *connected && *ks_active);
-    match survivor {
-        Some((session_path, _, _)) => KillSwitchTeardown::RebindTo { session_path },
-        None => KillSwitchTeardown::Full,
-    }
-}
-
 /// Whether a destroyed session made way for a new tunnel. If the user disconnected
 /// it just as the app was about to replace it, the user's decision counts: the
 /// firewall is released. Pure (I6).
@@ -278,7 +234,7 @@ fn classify_drop(
     }
     match failure {
         None | Some(true) => DropAction::Unexpected,
-        // With a protected survivor the rules are its own: Expected rebinds.
+        // With a protected VPN up the rules are its own, and it isn't blocked.
         Some(false) if rules_active && !protected_survivor => DropAction::PromptOnly,
         Some(false) => DropAction::Expected,
     }
@@ -310,48 +266,49 @@ async fn remove_unused_bypass(tray: &ksni::blocking::Handle<VpnTray>) {
     }
 }
 
-/// Carry out a teardown decision for the session at `gone`.
-/// Impure (D-Bus + tray + notification); the decision itself is
-/// [`decide_kill_switch_teardown`].
-async fn run_teardown(
+/// Bring firewall and bypass routes in line with the VPNs that are left. See
+/// [`settle_rules`](super::status_handler::settle_rules). Impure.
+/// `keep`: the rules have to stay up in any case.
+fn settle(
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
-    gone: &str,
-    teardown: KillSwitchTeardown,
+    survivors: Survivors,
+    keep: bool,
 ) {
-    match teardown {
-        KillSwitchTeardown::Skip => return,
-        KillSwitchTeardown::Full => {
-            if super::status_handler::release_kill_switch_after(tray, gone).await {
-                return remove_unused_bypass(tray).await;
-            }
-            // Another VPN became protected since the decision: rebind to it.
+    // Asked now, and again when the rules' lock is free.
+    let needed = keep || super::status_handler::rules_needed(tray, survivors);
+    let (dbus, tray) = (dbus.clone(), tray.clone());
+    glib::spawn_future_local(async move {
+        if super::status_handler::settle_rules(&dbus, &tray, survivors, needed).await {
+            remove_unused_bypass(&tray).await;
         }
-        KillSwitchTeardown::RebindTo { .. } => {}
-    }
-    // Keep the firewall up for the tunnels that remain, dropping the gone
-    // session's interface from it. Bypass routes are global and independent —
-    // leave them in place.
-    if !super::status_handler::reload_without(dbus, tray, gone).await {
-        super::status_handler::release_kill_switch(tray).await;
-        remove_unused_bypass(tray).await;
-    }
+    });
+}
+
+/// Which lost VPN a Dismiss is about; `None`: all of them. Lifting the block is an
+/// answer for every one, wherever it was given. Pure (I6).
+fn answered_for(asked: Option<&str>, lifts_block: bool) -> Option<&str> {
+    asked.filter(|_| !lifts_block)
 }
 
 /// Release what an unexpectedly dropped tunnel left behind, after the user
 /// chose Dismiss, or Unblock Internet in the tray menu. The notification is
 /// persistent, so decide from the sessions that are up now: a tunnel connected
 /// since then keeps its protection.
-pub(super) fn dismiss_drop(dbus: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
+///
+/// `config_path`: the VPN that the user was asked about, if any.
+pub(super) fn dismiss_drop(
+    dbus: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+    config_path: Option<&str>,
+) {
     // Prompts still up are closed once the block is really lifted.
-    super::lost_vpn::go_on_without();
-    let sessions = super::status_handler::protection_snapshot(tray);
-    // No path to exclude: a destroyed session no longer reads as connected.
-    let teardown = decide_kill_switch_teardown("", false, sessions);
-    let (dbus, tray) = (dbus.clone(), tray.clone());
-    glib::spawn_future_local(async move {
-        run_teardown(&dbus, &tray, "", teardown).await;
-    });
+    let config_path = answered_for(config_path, crate::tray::can_unblock(tray));
+    super::lost_vpn::go_on_without(config_path);
+    if let Some(config_path) = config_path {
+        tray.update(|t| t.forget_vpn(None, config_path));
+    }
+    settle(dbus, tray, Survivors::Connected, false);
 }
 
 /// React to a destroyed session: schedule its tray removal, then either release
@@ -373,43 +330,44 @@ fn handle_session_destroyed(
     // Nothing left to sign in to.
     crate::dialogs::close_credentials_dialog(&session_path);
 
-    // Capture config info + the survivor snapshot BEFORE removing from tray or
-    // spawning async teardown (#6). Fall back to RECENT_DESTROYED_SESSIONS —
-    // status_handler removes the entry from tray.sessions 3s after Disconnected,
-    // but SessDestroyed can arrive several seconds later (~9s in the
-    // resume-after-long-pause path), so without this cache the reconnect
-    // notification silently fails to fire.
-    //
-    // The survivor snapshot is taken here (synchronously, at destroy time) — not
-    // inside the spawned teardown future — so the kill-switch decision reflects
-    // the exact state when the session died, immune to the 5s delayed removal
-    // racing the teardown (a survivor could be torn down or change state in the
-    // gap between scheduling the teardown and the future's first poll).
-    let (session_info, survivors_at_destroy) = tray
+    // Drained even when unused, or the entry would stay for good. It is there because
+    // status_handler removes the tray entry 3s after Disconnected, but SessDestroyed can
+    // arrive several seconds later (~9s in the resume-after-long-pause path): without it
+    // the reconnect notification silently fails to fire.
+    let cached = super::session_ops::RECENT_DESTROYED_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&session_path));
+    // USER_DISCONNECTED = a real user disconnect. AUTH_RETRY_SESSIONS = being replaced by
+    // a new tunnel, after a wrong password or by the tray's Reconnect (suppress the
+    // reconnect prompt but leave the firewall alone). A failure marker = the app ended a
+    // session the backend reported as failed. All three are drained so that they don't
+    // leak across sessions.
+    let markers = super::session_ops::take_end_markers(&session_path);
+    let (session_info, protected_survivor, only_cancelled) = tray
         .update(|t| {
             let info = t
                 .sessions
                 .get(&session_path)
-                .map(|s| (s.config_path.clone(), s.config_name.clone()));
-            let survivors = t
-                .sessions
-                .iter()
-                .map(|(p, s)| (p.clone(), s.status.is_connected(), s.kill_switch_active))
-                .collect::<Vec<_>>();
+                .map(|s| (s.config_path.clone(), s.config_name.clone()))
+                .or(cached);
             if let Some(s) = t.sessions.get_mut(&session_path) {
                 mark_destroyed(s);
             }
-            (info, survivors)
+            let config_path = info.as_ref().map_or("", |(path, _)| path);
+            // The VPN, not only this session: it may have been on its way back.
+            let session = t.sessions.get(&session_path);
+            let was_up = session.is_none_or(|s| s.connected_at.is_some()) || t.is_lost(config_path);
+            if markers.by_user {
+                t.forget_vpn(Some(&session_path), config_path);
+            } else {
+                t.end_is_known(&session_path, config_path);
+            }
+            // Whoever cancels an attempt for one VPN hasn't given up another, lost one.
+            let only_cancelled = !was_up && t.has_lost_vpn();
+            (info, t.has_protected_tunnel(), only_cancelled)
         })
-        .map(|(info, survivors)| {
-            // Drained even when unused, or the entry would stay for good.
-            let cached = super::session_ops::RECENT_DESTROYED_SESSIONS
-                .lock()
-                .ok()
-                .and_then(|mut m| m.remove(&session_path));
-            (info.or(cached), survivors)
-        })
-        .unwrap_or((None, Vec::new()));
+        .unwrap_or((None, false, false));
 
     // Delay removal so status notifications complete with the correct profile
     // name. The status_handler also schedules a 3s delayed removal on
@@ -426,35 +384,21 @@ fn handle_session_destroyed(
     });
     info!("Session destroyed, scheduled delayed removal");
 
-    // Classify the drop. USER_DISCONNECTED = a real user disconnect (tear the
-    // firewall down). AUTH_RETRY_SESSIONS = being replaced by a new tunnel, after
-    // a wrong password or by the tray's Reconnect (suppress the reconnect prompt
-    // but leave the firewall alone). A failure marker = the app ended a session the backend reported
-    // as failed. Drain all three so the markers don't leak across sessions.
-    let markers = super::session_ops::take_end_markers(&session_path);
-    let auth_retry = was_replaced(markers.by_user, markers.replaced);
-    let teardown = decide_kill_switch_teardown(&session_path, auth_retry, survivors_at_destroy);
+    let replaced = was_replaced(markers.by_user, markers.replaced);
     let action = classify_drop(
         markers.by_user,
-        auth_retry,
+        replaced,
         markers.failure,
         crate::dbus::killswitch::rules_active(),
-        matches!(teardown, KillSwitchTeardown::RebindTo { .. }),
+        protected_survivor,
     );
 
-    if action == DropAction::Expected {
-        // Expected disconnect — release kill-switch rules so the user's internet
-        // keeps working, UNLESS another protected session is still connected (the
-        // helper's kill-switch is a single global table; a blanket teardown would
-        // strip that survivor's protection — H2) or a new tunnel is replacing this one
-        // (Skip — H3). `teardown` was decided from the snapshot captured at
-        // destroy time (#6), not re-read inside the future.
-        let tray_clear = tray.clone();
-        let dbus_rebind = dbus.clone();
-        let destroyed = session_path.clone();
-        glib::spawn_future_local(async move {
-            run_teardown(&dbus_rebind, &tray_clear, &destroyed, teardown).await;
-        });
+    if replaced {
+        info!("Session makes way for a new one; firewall left alone");
+    } else if action == DropAction::Expected {
+        // Release the rules so the user's internet keeps working, unless another VPN
+        // needs them: they are a single global table (H2).
+        settle(dbus, tray, Survivors::All, only_cancelled);
     } else if let Some((config_path, config_name)) = session_info.as_ref()
         && !config_path.is_empty()
     {
@@ -496,9 +440,7 @@ fn handle_session_destroyed(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DropAction, KillSwitchTeardown, classify_drop, decide_kill_switch_teardown, was_replaced,
-    };
+    use super::{DropAction, answered_for, classify_drop, was_replaced};
 
     fn session_with_status(major: u32, minor: u32) -> crate::tray::SessionInfo {
         crate::tray::SessionInfo {
@@ -593,7 +535,7 @@ mod tests {
 
     #[test]
     fn failed_connect_beside_a_protected_tunnel_rebinds_to_it() {
-        // The rules belong to the other tunnel; Expected leads to RebindTo.
+        // The rules belong to the other tunnel, and are loaded again for it.
         assert_eq!(
             classify_drop(false, false, Some(false), true, true),
             DropAction::Expected
@@ -601,78 +543,18 @@ mod tests {
     }
 
     const A: &str = "/net/openvpn/v3/sessions/aaaa";
-    const B: &str = "/net/openvpn/v3/sessions/bbbb";
 
-    // (path, is_connected, kill_switch_active)
-    fn sess(path: &str, connected: bool, ks: bool) -> (String, bool, bool) {
-        (path.to_string(), connected, ks)
+    #[test]
+    fn dismiss_is_about_one_vpn_unless_it_lifts_the_block() {
+        assert_eq!(answered_for(Some("/c/a"), false), Some("/c/a"));
+        assert_eq!(answered_for(Some("/c/a"), true), None);
+        assert_eq!(answered_for(None, false), None);
     }
 
     #[test]
-    fn auth_retry_always_skips_teardown() {
-        // Even with no survivors, an auth-retry swap must leave the firewall up.
-        let d = decide_kill_switch_teardown(A, true, vec![]);
-        assert_eq!(d, KillSwitchTeardown::Skip);
-    }
-
-    #[test]
-    fn a_users_disconnect_releases_the_firewall_even_during_a_swap() {
-        let decide =
-            |by_user, marked| decide_kill_switch_teardown(A, was_replaced(by_user, marked), vec![]);
-        assert_eq!(decide(true, true), KillSwitchTeardown::Full);
-        assert_eq!(decide(false, true), KillSwitchTeardown::Skip);
-        assert_eq!(decide(true, false), KillSwitchTeardown::Full);
-    }
-
-    #[test]
-    fn last_protected_session_tears_down_fully() {
-        // Only the destroyed session remains in the map (SessDestroyed races its
-        // own tray removal) — no survivor, so full teardown.
-        let d = decide_kill_switch_teardown(A, false, vec![sess(A, true, true)]);
-        assert_eq!(d, KillSwitchTeardown::Full);
-    }
-
-    #[test]
-    fn no_sessions_left_tears_down_fully() {
-        let d = decide_kill_switch_teardown(A, false, vec![]);
-        assert_eq!(d, KillSwitchTeardown::Full);
-    }
-
-    #[test]
-    fn surviving_protected_session_triggers_rebind() {
-        // H2 core: disconnect A while B is connected + kill-switch-active → keep
-        // the firewall up and rebind the global table to B, never a blanket wipe.
-        let d =
-            decide_kill_switch_teardown(A, false, vec![sess(A, false, true), sess(B, true, true)]);
-        assert_eq!(
-            d,
-            KillSwitchTeardown::RebindTo {
-                session_path: B.to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn survivor_without_kill_switch_does_not_block_teardown() {
-        // B is connected but was never kill-switch-protected — nothing to
-        // preserve, so tearing down is correct.
-        let d = decide_kill_switch_teardown(A, false, vec![sess(B, true, false)]);
-        assert_eq!(d, KillSwitchTeardown::Full);
-    }
-
-    #[test]
-    fn disconnected_protected_survivor_does_not_block_teardown() {
-        // B carries a stale kill_switch_active flag but is no longer connected —
-        // it can't keep the firewall meaningful, so full teardown.
-        let d = decide_kill_switch_teardown(A, false, vec![sess(B, false, true)]);
-        assert_eq!(d, KillSwitchTeardown::Full);
-    }
-
-    #[test]
-    fn auth_retry_wins_even_with_protected_survivor() {
-        // Skip takes precedence over Rebind: an auth-retry swap must not touch
-        // the firewall at all, regardless of survivors.
-        let d = decide_kill_switch_teardown(A, true, vec![sess(B, true, true)]);
-        assert_eq!(d, KillSwitchTeardown::Skip);
+    fn a_users_disconnect_counts_even_during_a_swap() {
+        assert!(!was_replaced(true, true));
+        assert!(was_replaced(false, true));
+        assert!(!was_replaced(true, false));
     }
 }
