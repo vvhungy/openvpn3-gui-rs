@@ -57,6 +57,29 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.5.1" date="2026-12-30">
+      <description>
+        <p>Makes the kill-switch notice when its rules are gone, fixes it and split tunneling for IPv6, and copes with network changes. This release changes the kill-switch helper. After the update the old one keeps running until the computer is restarted. To replace it at once, disconnect the VPN, quit the app and run "sudo pkill -x openvpn3-killsw".</p>
+        <ul>
+          <li>Kill-switch: if another program removes or changes the firewall rules, they are restored at the next menu update, and a notification says so. Until then, traffic can leave outside the VPN.</li>
+          <li>Kill-switch: if the rules cannot be loaded, or the helper is gone, the tray says "Not working" and the app keeps trying. It used to say that the kill-switch is on.</li>
+          <li>Kill-switch: with several VPNs, disconnecting or pausing one keeps the rules while another protected VPN is on its way back.</li>
+          <li>Kill-switch: changing "Allow LAN" or emptying the split-tunneling list now also takes effect while all traffic is blocked.</li>
+          <li>Kill-switch: "Unblock Internet" and Dismiss also cancel an automatic reconnect that is waiting. It used to ask for a sign-in later.</li>
+          <li>Kill-switch: after a quick restart of the app, the cleanup after the old one no longer removes the new rules. A cleanup that fails is tried again; it could leave you offline.</li>
+          <li>IPv6: the kill-switch no longer cuts off a VPN server or bypass network after a while, and split tunneling uses the right network interface. This was the known problem in 0.5.0.</li>
+          <li>IPv6: "Allow LAN" now covers private IPv6 networks, too. IPv6 networks on the split-tunneling list are reported as failed if the network has no IPv6.</li>
+          <li>Split tunneling: the routes are renewed when the network changes, for example to another Wi-Fi. They used to stay wrong until the next connect.</li>
+          <li>Network: new setting "Restart VPN when the network changes" on the General tab, off by default. VPNs that use one-time codes may ask for a new one.</li>
+          <li>Sign-in: the window no longer opens or stays open for a VPN that has ended or is already connected.</li>
+          <li>Sign-in: no more false errors when a VPN is disconnected right after Connect, Resume, Pause or Restart, or ends by itself during the sign-in.</li>
+          <li>Preferences: a hint says that a stalled VPN is reconnected only if auto-reconnect is on.</li>
+          <li>Known problem: if a VPN keeps failing while it is being set up, auto-reconnect tries again without limit.</li>
+          <li>Known problem: on a network with IPv6 only, split tunneling is shown as active although it cannot work.</li>
+          <li>Testing: the helper is now also tested against the real Linux firewall and routing, and with its calls in every order.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-28">
       <description>
         <p>Fixes connecting again after the server ended a session, and logs session events to the system journal. The kill-switch helper has no changes since 0.4.8.</p>
