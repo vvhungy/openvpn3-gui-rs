@@ -19,6 +19,8 @@ mod slots;
 mod submit;
 
 pub(crate) use problem::SignInProblem;
+
+use super::auth_dispatch::{AuthDispatch, dispatch_from_groups};
 pub(crate) use retry::{
     CREDENTIAL_ATTEMPTS, MAX_CREDENTIAL_ATTEMPTS, active_attempt_total, next_attempt,
     should_retry_auth, should_retry_auth_globally,
@@ -67,6 +69,13 @@ pub(crate) async fn request_credentials(
         .build()
         .await?;
     let type_groups = session.UserInputQueueGetTypeGroup().await?;
+    if dispatch_from_groups(&type_groups) == Some(AuthDispatch::Unsupported) {
+        // No field of the window would be of any use.
+        let e = anyhow::anyhow!("it asks only for {type_groups:?}");
+        let problem = SignInProblem::Unsupported;
+        super::auth_handlers::tell_not_asked(dbus, session_path, config_name, e, problem).await;
+        return Ok(());
+    }
     let slots = collect_credential_slots(&session, &type_groups).await;
 
     if slots.is_empty() {
@@ -591,6 +600,20 @@ mod tests {
             state.lock().unwrap().open = Some(vec![]);
             let error = submit_credentials(dbus, PATH, &slots, &values).await;
             assert!(error.unwrap_err().is::<submit::QueueReset>());
+        });
+    }
+
+    /// Or the user would never hear that a session waits for them.
+    #[test]
+    fn a_session_that_cannot_be_asked_is_told_from_one_that_waits_for_nothing() {
+        use crate::app::auth_dispatch::{AuthDispatch, dispatch_for_session};
+        with_queue(Some(vec![]), async |dbus, _, state| {
+            assert_eq!(dispatch_for_session(dbus, PATH).await.unwrap(), None);
+            state.lock().unwrap().open = Some(vec![(5, "dynamic_challenge")]);
+            let asked = dispatch_for_session(dbus, PATH).await.unwrap();
+            assert_eq!(asked, Some(AuthDispatch::Credentials));
+            state.lock().unwrap().open = None;
+            assert!(dispatch_for_session(dbus, PATH).await.is_err());
         });
     }
 

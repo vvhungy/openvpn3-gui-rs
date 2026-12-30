@@ -44,7 +44,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     let mut items: Vec<MenuItem<VpnTray>> = Vec::new();
 
     let blocking = tray.is_blocking();
-    let label = if tray.firewall_broken {
+    let label = if tray.firewall_problem.is_some() {
         "⚠️ Kill-switch: Not working".to_string()
     } else if blocking {
         "🔒 Kill-switch: Blocking all traffic".to_string()
@@ -109,7 +109,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
     for session in tray.sessions.values() {
         items.push(
             SubMenu {
-                label: session.status_label(tray.firewall_broken),
+                label: session.status_label(tray.firewall_problem.is_some()),
                 submenu: session_submenu(session),
                 ..Default::default()
             }
@@ -212,7 +212,7 @@ pub(super) fn build_menu(tray: &VpnTray) -> Vec<MenuItem<VpnTray>> {
 mod tests {
     use super::*;
     use crate::dbus::types::{SessionStatus, StatusMajor, StatusMinor};
-    use crate::tray::indicator::{ConfigInfo, SessionInfo};
+    use crate::tray::indicator::{ConfigInfo, FirewallProblem, SessionInfo};
 
     fn menu_labels(items: &[MenuItem<VpnTray>]) -> Vec<String> {
         items
@@ -332,7 +332,7 @@ mod tests {
         let mut tray = make_tray();
         tray.kill_switch_enabled = true;
         tray.firewall_up = true;
-        tray.firewall_broken = true;
+        tray.firewall_problem = Some(FirewallProblem::Gone);
         assert!(!tray.is_blocking());
         let labels = menu_labels(&build_menu(&tray));
         assert_eq!(labels[0], "⚠️ Kill-switch: Not working");

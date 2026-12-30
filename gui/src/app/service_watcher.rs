@@ -19,6 +19,7 @@ use crate::config::{OPENVPN3_SERVICE, OPENVPN3_SESSIONS_SERVICE};
 use crate::settings::Settings;
 use crate::tray::{ActionSender, VpnTray};
 
+use super::bypass_apply::Why;
 use super::dbus_init::{handle_startup_connect, init_dbus};
 use super::lost_vpn::Loss;
 use super::session_ops::EndedSession;
@@ -171,6 +172,8 @@ struct LostSession {
     config_path: String,
     config_name: String,
     connected: bool,
+    /// It had been up, though perhaps not any more.
+    was_up: bool,
     protected: bool,
     /// Its end was already announced or is a leftover entry: nothing to follow up.
     ended: bool,
@@ -207,6 +210,7 @@ fn unreported(
             config_path: ended.config_path.clone(),
             config_name: ended.config_name.clone(),
             connected: true,
+            was_up: true,
             protected: true,
             ended: false,
             user_ended: false,
@@ -234,6 +238,7 @@ fn collect_lost_sessions(tray: &ksni::blocking::Handle<VpnTray>) -> Vec<(String,
                     config_path: s.config_path.clone(),
                     config_name: s.config_name.clone(),
                     connected: s.status.is_connected() || unreported,
+                    was_up: s.was_up(),
                     protected: s.kill_switch_active,
                     ended: s.status.is_disconnected() && !unreported,
                     user_ended: false,
@@ -282,7 +287,7 @@ async fn handle_sessions_service_lost(
 
     if !keep {
         super::status_handler::release_kill_switch(tray).await;
-        super::bypass_apply::remove_unused_bypass(tray).await;
+        super::bypass_apply::settle_bypass(dbus, tray, Why::Ended).await;
     }
 
     for path in &paths {
@@ -295,7 +300,8 @@ async fn handle_sessions_service_lost(
                 let loss = if s.connected {
                     Loss::Dropped
                 } else {
-                    Loss::Ask
+                    // Also paused, for instance.
+                    Loss::Ask { was_up: s.was_up }
                 };
                 super::lost_vpn::reconnect_or_prompt(
                     dbus,
@@ -332,6 +338,7 @@ mod tests {
             config_path: "/c/work".into(),
             config_name: "Work".into(),
             connected,
+            was_up: connected,
             protected,
             ended: false,
             user_ended,

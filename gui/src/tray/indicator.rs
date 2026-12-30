@@ -48,6 +48,18 @@ pub enum BypassState {
     },
 }
 
+/// Why there is no VPN, as far as the user is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoVpn {
+    /// It was up, and has dropped.
+    Lost,
+    /// It couldn't be connected.
+    NotConnected,
+    /// The same, and it was the app that tried, by itself: nothing else says that it has
+    /// given up.
+    GivenUp,
+}
+
 /// Action to dispatch from tray menu clicks back to the GTK app
 #[derive(Debug, Clone)]
 pub enum TrayAction {
@@ -65,8 +77,9 @@ pub enum TrayAction {
     /// that are still up. The config D-Bus path of the VPN that the user was asked
     /// about; `None` for the menu.
     DismissDrop(Option<String>),
-    /// (config_path, config_name): ask in a window what to do about a lost VPN.
-    AskAfterDrop(String, String),
+    /// (config_path, config_name, why): ask in a window what to do about a VPN that was lost
+    /// or couldn't be connected.
+    AskAfterDrop(String, String, NoVpn),
     ImportConfig,
     About,
     Quit,
@@ -117,7 +130,7 @@ impl SessionInfo {
         self.connected_at.is_some() || self.kill_switch_active
     }
 
-    /// `firewall_broken`: see [`VpnTray::firewall_broken`].
+    /// `firewall_broken`: see [`VpnTray::firewall_problem`].
     pub fn status_label(&self, firewall_broken: bool) -> String {
         let desc = get_status_description(self.status.major, self.status.minor);
         let protected = self.kill_switch_active && !firewall_broken;
@@ -173,6 +186,16 @@ fn format_duration(secs: u64) -> String {
 /// Channel sender for dispatching tray actions to the GTK main loop
 pub type ActionSender = UnboundedSender<TrayAction>;
 
+/// What is wrong with the kill-switch rules that should be up. It is tried again until
+/// they are loaded or nobody needs them any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallProblem {
+    /// They could not be loaded as they should be. Older ones may be up.
+    NotLoaded,
+    /// There are none.
+    Gone,
+}
+
 /// The tray state, owned by ksni
 pub struct VpnTray {
     /// Available configurations
@@ -188,9 +211,9 @@ pub struct VpnTray {
     /// Whether the kill-switch rules are loaded. They outlive the session that
     /// brought them, so the per-session flags can't tell.
     pub firewall_up: bool,
-    /// Whether something has removed or changed those rules and they can't be loaded
-    /// again: nothing is blocked, or not the right things.
-    pub firewall_broken: bool,
+    /// What is wrong with those rules, if anything: nothing is blocked, or not the right
+    /// things.
+    pub firewall_problem: Option<FirewallProblem>,
     /// Which VPNs those rules are for.
     pub(super) protection: super::protection::Protection,
     /// Bypass (split-tunnel) state — system-wide, not per-session.
@@ -207,7 +230,7 @@ impl VpnTray {
             action_tx,
             kill_switch_enabled: false,
             firewall_up: false,
-            firewall_broken: false,
+            firewall_problem: None,
             protection: Default::default(),
             bypass_state: BypassState::Off,
         }
@@ -216,7 +239,7 @@ impl VpnTray {
     /// Whether the kill-switch is holding back all traffic: its rules are loaded
     /// and no VPN is up to carry any.
     pub(crate) fn is_blocking(&self) -> bool {
-        self.can_unblock() && !self.firewall_broken
+        self.can_unblock() && self.firewall_problem.is_none()
     }
 
     /// Whether the kill-switch is meant to hold back all traffic, even if it can't

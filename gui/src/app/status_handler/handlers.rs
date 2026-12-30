@@ -342,6 +342,7 @@ pub(super) fn handle_auth_failed(
                 crate::dialogs::show_reconnect_notification(
                     config_path,
                     config_name,
+                    crate::tray::NoVpn::GivenUp,
                     blocked,
                     action_tx,
                 );

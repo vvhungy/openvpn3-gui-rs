@@ -52,6 +52,9 @@
       <summary>Show desktop notifications</summary>
       <description>
         Whether to show desktop notifications for VPN status changes.
+        Connection errors and warnings about missing kill-switch protection
+        are shown in any case. For the question about a lost VPN see
+        warn-on-unexpected-disconnect.
       </description>
     </key>
 
@@ -91,6 +94,9 @@
         Whether to show a persistent critical notification when a VPN
         session is lost unexpectedly (service crash, network loss, backend
         process killed). The notification includes a Reconnect action.
+        Even if this is off, it is shown when auto-reconnect isn't trying
+        again and kill-switch rules are up, or when auto-reconnect has
+        failed three times in a row or couldn't start an attempt.
       </description>
     </key>
 
@@ -99,8 +105,9 @@
       <summary>Auto-reconnect after unexpected disconnect</summary>
       <description>
         When enabled, the app automatically attempts to reconnect after an
-        unexpected disconnect (without user interaction). Single attempt only;
-        if it fails, falls through to the standard reconnect notification.
+        unexpected disconnect (without user interaction). If a VPN fails to
+        come up three times in a row, or an attempt can't be started, it asks
+        whether to reconnect.
       </description>
     </key>
 

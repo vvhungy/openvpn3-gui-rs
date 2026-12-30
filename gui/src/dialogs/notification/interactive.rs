@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use zbus::message::Type as MessageType;
 
 use crate::settings::Settings;
+use crate::tray::NoVpn;
 
 /// A notification-daemon signal relevant to the interactive notification that
 /// owns `target_id`, after filtering out everything addressed elsewhere.
@@ -114,6 +115,7 @@ fn handle_reconnect_action(
     key: &str,
     config_path: &str,
     config_name: &str,
+    why: NoVpn,
     action_tx: &crate::tray::ActionSender,
 ) -> bool {
     match key {
@@ -121,6 +123,7 @@ fn handle_reconnect_action(
             let _ = action_tx.unbounded_send(crate::tray::TrayAction::AskAfterDrop(
                 config_path.to_string(),
                 config_name.to_string(),
+                why,
             ));
             true
         }
@@ -283,16 +286,28 @@ where
 
 /// Build the reconnect notification spec. Pure — split out so the fields are
 /// testable without a D-Bus connection (I6 pure/impure split).
-fn reconnect_spec(config_path: &str, config_name: &str, blocked: bool) -> NotifSpec<'static> {
+fn reconnect_spec(
+    config_path: &str,
+    config_name: &str,
+    why: NoVpn,
+    blocked: bool,
+) -> NotifSpec<'static> {
     // The buttons may be folded away, so the text has to say what to do.
-    let body = if blocked {
-        "Internet is blocked. Click here to reconnect or unblock.".to_string()
-    } else {
-        format!("'{config_name}' disconnected unexpectedly. Click here to reconnect.")
+    let body = match why {
+        _ if blocked => "Internet is blocked. Click here to reconnect or unblock.".to_string(),
+        NoVpn::Lost => {
+            format!("'{config_name}' disconnected unexpectedly. Click here to reconnect.")
+        }
+        NoVpn::NotConnected | NoVpn::GivenUp => {
+            format!("'{config_name}' could not be connected. Click here to try again.")
+        }
     };
     NotifSpec {
         icon: "network-vpn",
-        summary: "VPN Disconnected",
+        summary: match why {
+            NoVpn::Lost => "VPN Disconnected",
+            NoVpn::NotConnected | NoVpn::GivenUp => "VPN Not Connected",
+        },
         body,
         // "default" is a click on the notification itself, not a button.
         actions: &[
@@ -346,21 +361,33 @@ fn first_run_help_spec() -> NotifSpec<'static> {
     }
 }
 
-/// Show a notification with a "Reconnect" action button for unexpected disconnects.
+/// Whether the user has to be asked. The `warn-on-unexpected-disconnect` setting (`warn`)
+/// doesn't count while the firewall is still up: then asking is how the user gets their
+/// connection back. Nor if the app has given up: auto-reconnect is on, so they count on it.
+/// Pure (I6).
+fn must_ask(why: NoVpn, rules_up: bool, warn: bool) -> bool {
+    why == NoVpn::GivenUp || rules_up || warn
+}
+
+/// Show a notification with a "Reconnect" action button if there is no VPN, see
+/// [`must_ask`].
 /// When the user clicks Reconnect, dispatches `TrayAction::Connect(config_path)`.
-/// Gated behind the `warn-on-unexpected-disconnect` setting, unless the firewall
-/// is still up: then it is how the user gets their connection back.
 /// `blocked`: no other VPN is up, so the firewall is holding back everything.
 pub fn show_reconnect_notification(
     config_path: String,
     config_name: String,
+    why: NoVpn,
     blocked: bool,
     action_tx: crate::tray::ActionSender,
 ) {
     let rules_up = crate::dbus::killswitch::rules_active();
-    if !rules_up && !Settings::new().warn_on_unexpected_disconnect() {
+    let warn = Settings::new().warn_on_unexpected_disconnect();
+    if !must_ask(why, rules_up, warn) {
+        info!("'{config_name}': {why:?}, not asking: the warning is off, and nothing is blocked");
         return;
     }
+    // If it doesn't show up, this tells whether the app or the desktop is to blame.
+    warn!("'{config_name}': {why:?}, showing reconnect notification");
     // Not only when `blocked`: this has to be seen beside another VPN as well.
     if rules_up {
         // Persistent and critical as well, so they would stay in front.
@@ -369,22 +396,24 @@ pub fn show_reconnect_notification(
     }
     spawn_notif(
         "Reconnect notification",
-        do_reconnect_notification(config_path, config_name, blocked, action_tx),
+        do_reconnect_notification(config_path, config_name, why, blocked, action_tx),
     );
 }
 
 async fn do_reconnect_notification(
     config_path: String,
     config_name: String,
+    why: NoVpn,
     blocked: bool,
     action_tx: crate::tray::ActionSender,
 ) -> anyhow::Result<()> {
     // Always create a fresh notification — the reconnect notification is a
     // persistent action-button dialog, not a status toast.  Reusing the ID
     // from a previous connection toast fails when the daemon already reaped it.
-    let spec = reconnect_spec(&config_path, &config_name, blocked);
+    let spec = reconnect_spec(&config_path, &config_name, why, blocked);
     run_action_notification(spec, |action_key: String| {
-        let close = handle_reconnect_action(&action_key, &config_path, &config_name, &action_tx);
+        let close =
+            handle_reconnect_action(&action_key, &config_path, &config_name, why, &action_tx);
         Box::pin(std::future::ready(close))
     })
     .await
@@ -450,7 +479,13 @@ mod tests {
         // The toast may be hours old: only the handler knows which tunnels are
         // up now, so tearing down from here could strip a live one.
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        assert!(handle_reconnect_action("dismiss", "/c/work", "Work", &tx));
+        assert!(handle_reconnect_action(
+            "dismiss",
+            "/c/work",
+            "Work",
+            NoVpn::Lost,
+            &tx
+        ));
         match rx.try_recv() {
             Ok(crate::tray::TrayAction::DismissDrop(path)) => {
                 assert_eq!(path.as_deref(), Some("/c/work"));
@@ -462,7 +497,13 @@ mod tests {
     #[test]
     fn unknown_action_keeps_the_toast_and_does_nothing() {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        assert!(!handle_reconnect_action("other", "/c/work", "Work", &tx));
+        assert!(!handle_reconnect_action(
+            "other",
+            "/c/work",
+            "Work",
+            NoVpn::Lost,
+            &tx
+        ));
         assert!(rx.try_recv().is_err());
     }
 
@@ -471,10 +512,14 @@ mod tests {
         // Its buttons may be folded away, and without this GNOME would throw the
         // toast out on such a click.
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        assert!(handle_reconnect_action("default", "/c/work", "Work", &tx));
+        let why = NoVpn::NotConnected;
+        assert!(handle_reconnect_action(
+            "default", "/c/work", "Work", why, &tx
+        ));
         match rx.try_recv() {
-            Ok(crate::tray::TrayAction::AskAfterDrop(path, name)) => {
+            Ok(crate::tray::TrayAction::AskAfterDrop(path, name, asked)) => {
                 assert_eq!((path.as_str(), name.as_str()), ("/c/work", "Work"));
+                assert_eq!(asked, why);
             }
             other => panic!("expected AskAfterDrop, got {other:?}"),
         }
@@ -482,14 +527,40 @@ mod tests {
 
     #[test]
     fn reconnect_toast_says_what_a_click_does() {
-        let blocked = reconnect_spec("/c/acme", "acme", true).body;
-        assert_eq!(
-            blocked,
-            "Internet is blocked. Click here to reconnect or unblock."
-        );
-        let open = reconnect_spec("/c/acme", "acme", false).body;
-        assert!(open.contains("'acme'") && open.contains("Click here"));
-        assert!(!open.contains("blocked"));
+        for why in [NoVpn::Lost, NoVpn::NotConnected, NoVpn::GivenUp] {
+            let blocked = reconnect_spec("/c/acme", "acme", why, true).body;
+            assert_eq!(
+                blocked,
+                "Internet is blocked. Click here to reconnect or unblock."
+            );
+            let open = reconnect_spec("/c/acme", "acme", why, false).body;
+            assert!(open.contains("'acme'") && open.contains("Click here"));
+            assert!(!open.contains("blocked"));
+        }
+    }
+
+    #[test]
+    fn a_vpn_that_was_never_up_is_not_called_disconnected() {
+        for why in [NoVpn::NotConnected, NoVpn::GivenUp] {
+            let spec = reconnect_spec("/c/acme", "acme", why, false);
+            assert_eq!(spec.summary, "VPN Not Connected");
+            assert_eq!(
+                spec.body,
+                "'acme' could not be connected. Click here to try again."
+            );
+        }
+    }
+
+    #[test]
+    fn giving_up_never_happens_in_silence() {
+        for (rules_up, warn) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(must_ask(NoVpn::GivenUp, rules_up, warn));
+            // Otherwise the user can choose, unless everything is blocked. They know of
+            // their own Connect.
+            for why in [NoVpn::Lost, NoVpn::NotConnected] {
+                assert_eq!(must_ask(why, rules_up, warn), rules_up || warn);
+            }
+        }
     }
 
     #[test]
@@ -532,7 +603,7 @@ mod tests {
 
     #[test]
     fn reconnect_spec_is_critical_and_persistent() {
-        let s = reconnect_spec("/c/acme", "acme", false);
+        let s = reconnect_spec("/c/acme", "acme", NoVpn::Lost, false);
         assert_eq!(s.icon, "network-vpn");
         assert_eq!(s.summary, "VPN Disconnected");
         assert!(

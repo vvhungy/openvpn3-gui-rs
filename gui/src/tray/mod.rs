@@ -14,4 +14,6 @@ pub(crate) use lookup::{
 
 pub(crate) use protection::{Endpoint, Returning, Survivors, is_returning};
 
-pub use indicator::{ActionSender, BypassState, ConfigInfo, SessionInfo, TrayAction, VpnTray};
+pub use indicator::{
+    ActionSender, BypassState, ConfigInfo, FirewallProblem, NoVpn, SessionInfo, TrayAction, VpnTray,
+};

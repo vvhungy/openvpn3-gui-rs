@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use crate::dbus::types::SessionStatus;
 use crate::tray::VpnTray;
 
+use super::auth_dispatch::AuthDispatch;
 use super::credential_handler::SignInProblem;
 
 /// Returns `true` if `status` requested auth/input and the corresponding
@@ -60,11 +61,19 @@ fn handle_user_input_required(
     let (config_name, config_path) = crate::tray::session_config_identity(tray, path);
     glib::spawn_future_local(async move {
         match super::auth_dispatch::dispatch_for_session(&dbus_conn, &session_path).await {
-            Some(super::auth_dispatch::AuthDispatch::Credentials) => {
+            Ok(Some(AuthDispatch::Credentials)) => {
                 ask_for_credentials(&dbus_conn, &session_path, &config_path, &config_name).await;
             }
-            None => {
-                warn!("No input slots found for {}", session_path);
+            Ok(Some(AuthDispatch::Unsupported)) => {
+                let e = anyhow::anyhow!("it asks for something the app has no window for");
+                let problem = SignInProblem::Unsupported;
+                tell_not_asked(&dbus_conn, &session_path, &config_name, e, problem).await;
+            }
+            // Every signal arrives twice: it may have been answered by now.
+            Ok(None) => info!("Session {} waits for nothing", session_path),
+            Err(e) => {
+                let problem = SignInProblem::Unknown;
+                tell_not_asked(&dbus_conn, &session_path, &config_name, e, problem).await;
             }
         }
     });
@@ -101,12 +110,25 @@ async fn ask_for_credentials(
     )
     .await;
     if let Err(e) = asked {
-        let problem = SignInProblem::find(dbus, session_path, e).await;
-        // The end of a session is reported by whoever was connecting it, or follows from
-        // its SessDestroyed.
-        if problem == SignInProblem::Unknown {
-            problem.tell(config_name);
-        }
+        let problem = SignInProblem::Unknown;
+        tell_not_asked(dbus, session_path, config_name, e, problem).await;
+    }
+}
+
+/// Tell the user that a session waits for something that couldn't be asked for: `problem`,
+/// if it really does.
+pub(super) async fn tell_not_asked(
+    dbus: &zbus::Connection,
+    session_path: &str,
+    config_name: &str,
+    error: anyhow::Error,
+    problem: SignInProblem,
+) {
+    let found = SignInProblem::find(dbus, session_path, error).await;
+    // The end of a session is reported by whoever was connecting it, or follows from
+    // its SessDestroyed.
+    if found == SignInProblem::Unknown {
+        problem.tell(config_name);
     }
 }
 

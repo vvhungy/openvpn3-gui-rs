@@ -15,6 +15,7 @@ use crate::dbus::{
 };
 use crate::tray::{SessionInfo, Survivors, VpnTray};
 
+use super::bypass_apply::Why;
 use super::lost_vpn::Loss;
 use super::session_ops::EndedSession;
 
@@ -250,7 +251,7 @@ fn loss(action: &DropAction, was_up: bool) -> Loss {
     match action {
         DropAction::Unexpected if was_up => Loss::Dropped,
         DropAction::Unexpected => Loss::NeverUp,
-        DropAction::Expected | DropAction::PromptOnly => Loss::Ask,
+        DropAction::Expected | DropAction::PromptOnly => Loss::Ask { was_up },
     }
 }
 
@@ -282,7 +283,7 @@ fn settle(
     let (dbus, tray) = (dbus.clone(), tray.clone());
     glib::spawn_future_local(async move {
         if super::status_handler::settle_rules(&dbus, &tray, survivors, needed).await {
-            super::bypass_apply::remove_unused_bypass(&tray).await;
+            super::bypass_apply::settle_bypass(&dbus, &tray, Why::Ended).await;
         }
     });
 }
@@ -420,7 +421,14 @@ fn handle_session_destroyed(
     } else if action == DropAction::PromptOnly
         && let Some((path, name)) = super::lost_vpn::last_lost()
     {
-        super::lost_vpn::reconnect_or_prompt(dbus, tray, action_tx, &path, &name, Loss::Ask);
+        super::lost_vpn::reconnect_or_prompt(
+            dbus,
+            tray,
+            action_tx,
+            &path,
+            &name,
+            Loss::Ask { was_up: true },
+        );
     } else {
         // Deliberate no-op, logged so it isn't silent (H4): either we have no
         // captured identity for this path, or its config_path is empty — the
@@ -567,7 +575,7 @@ mod tests {
         // OpenVPN3 also ends a session without a reason that it failed to set up.
         assert_eq!(loss(&DropAction::Unexpected, false), Loss::NeverUp);
         for was_up in [true, false] {
-            assert_eq!(loss(&DropAction::PromptOnly, was_up), Loss::Ask);
+            assert_eq!(loss(&DropAction::PromptOnly, was_up), Loss::Ask { was_up });
         }
     }
 

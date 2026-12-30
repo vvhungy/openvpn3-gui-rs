@@ -15,6 +15,8 @@ pub(crate) enum SignInProblem {
     OnPurpose,
     /// The session ended by itself.
     Ended,
+    /// It waits for something the app has no window for, so trying again is no use.
+    Unsupported,
     /// Anything else. The session may still be waiting for a sign-in.
     Unknown,
 }
@@ -58,6 +60,12 @@ impl SignInProblem {
                 "Connection Failed",
                 format!("The session for '{config_name}' ended during sign-in."),
             )),
+            Self::Unsupported => Some((
+                "Sign-In Not Supported",
+                format!(
+                    "'{config_name}' asks for a kind of sign-in that this app doesn't support."
+                ),
+            )),
             Self::Unknown => Some((
                 "Sign-In Failed",
                 format!("Sign-in to '{config_name}' failed. Please try again."),
@@ -95,6 +103,8 @@ mod tests {
         assert_eq!(text(SignInProblem::OnPurpose), None);
         let (_, ended) = text(SignInProblem::Ended).unwrap();
         assert_eq!(ended, "The session for 'Work' ended during sign-in.");
+        let (_, unsupported) = text(SignInProblem::Unsupported).unwrap();
+        assert!(!unsupported.contains("try again"), "{unsupported}");
         let (title, unknown) = text(SignInProblem::Unknown).unwrap();
         assert_eq!(title, "Sign-In Failed");
         assert_eq!(unknown, "Sign-in to 'Work' failed. Please try again.");

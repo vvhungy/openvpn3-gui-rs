@@ -16,7 +16,7 @@ use super::killswitch_glue::{
 };
 use crate::dbus::killswitch::{self, RulesCheck};
 use crate::dialogs::Restored;
-use crate::tray::VpnTray;
+use crate::tray::{FirewallProblem, VpnTray};
 
 /// If the rules keep being removed, the user is told again only after they have stayed
 /// up for this long.
@@ -70,22 +70,50 @@ enum News {
     Broken,
 }
 
-/// Whether the firewall counts as broken after this check, and what to tell the user.
-/// `last_restored`: when it was put back before, if it was. Pure (I6).
+/// What is wrong with the rules after this check, and what to tell the user.
+/// `found`: what the helper said. `check`: what came of the whole check, with the app's own
+/// load. `before`: what was wrong until now. `unsaid`: "there are none" isn't what the user
+/// was told last. A question about a lost VPN may have taken its place.
+/// `last_restored`: when they were put back before, if they were. Pure (I6).
 fn assess(
+    found: RulesCheck,
     check: RulesCheck,
-    broken: bool,
+    before: Option<FirewallProblem>,
+    unsaid: bool,
     last_restored: Option<Instant>,
     now: Instant,
-) -> (bool, Option<News>) {
+) -> (Option<FirewallProblem>, Option<News>) {
     let again = last_restored.is_some_and(|last| now.duration_since(last) < QUIET);
+    let broken = before.is_some();
     match check {
-        RulesCheck::Failed | RulesCheck::Forgotten => (true, (!broken).then_some(News::Broken)),
+        RulesCheck::Failed | RulesCheck::Forgotten => {
+            let problem = match found {
+                RulesCheck::Failed | RulesCheck::Forgotten => FirewallProblem::Gone,
+                // After a load that failed the helper can't tell any more. What it said
+                // before still holds: nothing has been loaded since.
+                RulesCheck::Unknown => before.unwrap_or(FirewallProblem::NotLoaded),
+                RulesCheck::Fine | RulesCheck::Restored => FirewallProblem::NotLoaded,
+            };
+            let is_news = !broken || (problem == FirewallProblem::Gone && unsaid);
+            (Some(problem), is_news.then_some(News::Broken))
+        }
         // The user has read that it is broken, so this is news in any case.
-        RulesCheck::Restored => (false, (broken || !again).then_some(News::Restored)),
-        RulesCheck::Fine => (false, broken.then_some(News::Restored)),
-        RulesCheck::Unknown => (broken, None),
+        RulesCheck::Restored => (None, (broken || !again).then_some(News::Restored)),
+        RulesCheck::Fine => (None, broken.then_some(News::Restored)),
+        RulesCheck::Unknown => (before, None),
     }
+}
+
+/// Whether a question about a lost VPN may say that everything is blocked, which has just
+/// stopped being true. One that is asked later doesn't say so. `can_unblock`: no VPN is up,
+/// so everything should be blocked. Pure (I6).
+fn outdates_question(
+    before: Option<FirewallProblem>,
+    after: Option<FirewallProblem>,
+    can_unblock: bool,
+) -> bool {
+    let gone = Some(FirewallProblem::Gone);
+    can_unblock && after == gone && before != gone
 }
 
 /// Whether the app has to load the rules itself. The helper only knows those that it has
@@ -134,7 +162,7 @@ fn current_task(tray: &ksni::blocking::Handle<VpnTray>) -> Task {
         .update(|t| {
             let connected = t.sessions.values().any(|s| s.status.is_connected());
             let live = t.has_live_vpn(block_during_pause);
-            (t.firewall_broken, live, connected)
+            (t.firewall_problem.is_some(), live, connected)
         })
         .unwrap_or_default();
     let to_keep = killswitch::rules_to_keep().is_some();
@@ -164,13 +192,15 @@ pub(crate) async fn check_rules(dbus: &zbus::Connection, tray: &ksni::blocking::
         }
         Task::Check => {}
     }
-    let broken = tray.update(|t| t.firewall_broken).unwrap_or(false);
-    let mut check = killswitch::refresh_rules().await;
+    let before = tray.update(|t| t.firewall_problem).flatten();
+    let broken = before.is_some();
+    let mut found = killswitch::refresh_rules().await;
+    let mut check = found;
     // What the helper does about a load that failed is no news about others.
     let tampered = check == RulesCheck::Restored && !broken;
     let mut completed = false;
     if must_load(check, broken) {
-        check = load_again(dbus, tray, check, broken).await;
+        (found, check) = load_again(dbus, tray, found, broken).await;
     } else if check != RulesCheck::Failed && left_out(tray) {
         match cover_left_out(dbus, tray).await {
             Ok(covered) => completed = covered,
@@ -184,8 +214,12 @@ pub(crate) async fn check_rules(dbus: &zbus::Connection, tray: &ksni::blocking::
         }
     }
     let now = Instant::now();
-    let (broken, news) = assess(check, broken, history().restored, now);
-    tray.update(|t| t.firewall_broken = broken);
+    let unsaid = crate::dialogs::is_broken_killswitch_unsaid();
+    let (problem, news) = assess(found, check, before, unsaid, history().restored, now);
+    tray.update(|t| t.firewall_problem = problem);
+    if outdates_question(before, problem, crate::tray::can_unblock(tray)) {
+        crate::dialogs::close_all_drop_prompts();
+    }
     match news {
         Some(News::Restored) => tell(tampered, tray),
         Some(News::Broken) => crate::dialogs::show_killswitch_broken_notification(),
@@ -203,43 +237,43 @@ pub(crate) async fn check_rules(dbus: &zbus::Connection, tray: &ksni::blocking::
 }
 
 /// Load the rules for the VPNs that are up; without any, the last ones, so that
-/// everything stays blocked. The caller holds [`RULES_LOCK`].
+/// everything stays blocked. Returns `found`, or what the helper would say now if that has
+/// changed, and what came of it. The caller holds [`RULES_LOCK`].
 async fn load_again(
     dbus: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
-    check: RulesCheck,
+    found: RulesCheck,
     broken: bool,
-) -> RulesCheck {
+) -> (RulesCheck, RulesCheck) {
     if !can_load(dbus, tray).await {
-        return RulesCheck::Failed;
+        return (found, RulesCheck::Failed);
     }
-    let settings = crate::settings::Settings::new();
-    let bypass =
-        crate::settings::enabled_cidrs(&settings.bypass_cidrs(), &settings.bypass_cidrs_disabled());
-    if check == RulesCheck::Forgotten && !bypass.is_empty() {
-        // A helper that has just started doesn't have the list, and it goes into the
-        // rules. If this fails, those networks are blocked: too much, not too little.
-        killswitch::set_bypass_cidrs(bypass).await;
+    if found == RulesCheck::Forgotten {
+        crate::app::bypass_apply::give_list_for_rules(dbus, tray).await;
     }
     let loaded = match sync_or_last_locked(dbus, tray).await {
         Ok(KillSwitchSync::Applied(_)) => Ok(true),
         Ok(KillSwitchSync::HelperMissing) => Ok(false),
-        Ok(KillSwitchSync::TurnedOff | KillSwitchSync::NoTunnel) => return RulesCheck::Unknown,
+        Ok(KillSwitchSync::TurnedOff | KillSwitchSync::NoTunnel) => {
+            return (found, RulesCheck::Unknown);
+        }
         // Perhaps a VPN that is up can't be read. If the helper has nothing to go by, load
         // the last rules: they were for that VPN and block everything else.
         Err(e) => match killswitch::rules_to_keep() {
             Some((interfaces, servers, lan))
-                if matches!(check, RulesCheck::Forgotten | RulesCheck::Unknown) =>
+                if matches!(found, RulesCheck::Forgotten | RulesCheck::Unknown) =>
             {
-                let loaded = killswitch::add_rules(interfaces, servers, lan).await;
-                // Unless a load for newer ones had failed before: then that is still to
-                // be done.
-                if broken { Err(e) } else { loaded }
+                match killswitch::add_rules(interfaces, servers, lan).await {
+                    // A load for newer ones had failed before, and is still to be done. But
+                    // there are some.
+                    Ok(true) if broken => return (RulesCheck::Fine, RulesCheck::Failed),
+                    loaded => loaded,
+                }
             }
             _ => Err(e),
         },
     };
-    match loaded {
+    let check = match loaded {
         Ok(true) => RulesCheck::Restored,
         Ok(false) => RulesCheck::Failed,
         Err(e) => {
@@ -249,7 +283,8 @@ async fn load_again(
             }
             RulesCheck::Failed
         }
-    }
+    };
+    (found, check)
 }
 
 #[cfg(test)]
@@ -258,6 +293,18 @@ mod tests {
 
     const RESTORED: Option<News> = Some(News::Restored);
     const BROKEN: Option<News> = Some(News::Broken);
+    const GONE: Option<FirewallProblem> = Some(FirewallProblem::Gone);
+    const NOT_LOADED: Option<FirewallProblem> = Some(FirewallProblem::NotLoaded);
+
+    /// A check that the app itself adds nothing to, and the last thing said still stands.
+    fn check_once(
+        check: RulesCheck,
+        before: Option<FirewallProblem>,
+        last_restored: Option<Instant>,
+        now: Instant,
+    ) -> (Option<FirewallProblem>, Option<News>) {
+        assess(check, check, before, false, last_restored, now)
+    }
 
     #[test]
     fn the_user_is_told_once_while_the_rules_keep_being_removed() {
@@ -267,15 +314,18 @@ mod tests {
         // Every 10 seconds for an hour.
         for n in 0..360 {
             let now = start + Duration::from_secs(n * 10);
-            let (broken, news) = assess(RulesCheck::Restored, false, last, now);
-            assert!(!broken);
+            let (problem, news) = check_once(RulesCheck::Restored, None, last, now);
+            assert_eq!(problem, None);
             last = Some(now);
             told.extend(news.map(|_| n));
         }
         assert_eq!(told, [0]);
         // It stayed up for a while, so this is something new.
         let later = last.unwrap() + QUIET;
-        assert_eq!(assess(RulesCheck::Restored, false, last, later).1, RESTORED);
+        assert_eq!(
+            check_once(RulesCheck::Restored, None, last, later).1,
+            RESTORED
+        );
     }
 
     #[test]
@@ -283,13 +333,74 @@ mod tests {
         let now = Instant::now();
         let just_now = Some(now);
         for failed in [RulesCheck::Failed, RulesCheck::Forgotten] {
-            assert_eq!(assess(failed, false, None, now), (true, BROKEN));
-            assert_eq!(assess(failed, true, None, now), (true, None), "once");
+            assert_eq!(check_once(failed, None, None, now), (GONE, BROKEN));
+            assert_eq!(check_once(failed, GONE, None, now), (GONE, None), "once");
+            // Until now it was only that newer rules couldn't be loaded.
+            let worse = assess(failed, failed, NOT_LOADED, true, None, now);
+            assert_eq!(worse, (GONE, BROKEN));
         }
         // Told even if the one before was just now: the warning has to go.
         for back in [RulesCheck::Restored, RulesCheck::Fine] {
-            assert_eq!(assess(back, true, just_now, now), (false, RESTORED));
+            for problem in [GONE, NOT_LOADED] {
+                let news = check_once(back, problem, just_now, now);
+                assert_eq!(news, (None, RESTORED));
+            }
         }
+    }
+
+    /// Whether each of these checks tells the user that there are no rules, if no load works.
+    /// `found`: what the helper says. `replaced`: something else took the place of the
+    /// warning just before this check, or sending it had failed.
+    fn told(before: Option<FirewallProblem>, checks: &[(RulesCheck, bool)]) -> Vec<bool> {
+        let (mut problem, mut unsaid) = (before, true);
+        let mut told = vec![];
+        for (found, replaced) in checks {
+            unsaid |= replaced;
+            let failed = RulesCheck::Failed;
+            let (after, news) = assess(*found, failed, problem, unsaid, None, Instant::now());
+            problem = after;
+            unsaid &= news != BROKEN;
+            told.push(news == BROKEN);
+        }
+        told
+    }
+
+    /// The helper says once that there are none. After the app's load has failed, too, it
+    /// can't tell any more (`Firewall::refresh`: "the last change failed").
+    #[test]
+    fn a_warning_about_missing_rules_that_was_replaced_comes_back_once() {
+        use RulesCheck::{Failed, Forgotten, Unknown};
+        for gone in [Failed, Forgotten] {
+            let checks = [(gone, false), (Unknown, false), (Unknown, true)];
+            let checks = [&checks[..], &[(Unknown, false), (Unknown, true)]].concat();
+            assert_eq!(told(None, &checks), [true, false, true, false, true]);
+        }
+        // Older rules may be up, and the user has been told of the load that failed.
+        let checks = [(Unknown, false), (Unknown, true)];
+        assert_eq!(told(NOT_LOADED, &checks), [false, false]);
+    }
+
+    /// The wanted rules can't be made, but the last ones are up again.
+    #[test]
+    fn rules_that_are_up_are_not_said_to_be_gone() {
+        for before in [NOT_LOADED, GONE] {
+            let (fine, failed) = (RulesCheck::Fine, RulesCheck::Failed);
+            let after = assess(fine, failed, before, true, None, Instant::now());
+            assert_eq!(after, (NOT_LOADED, None));
+        }
+    }
+
+    #[test]
+    fn a_question_that_says_all_is_blocked_goes_when_the_rules_do() {
+        for before in [None, NOT_LOADED] {
+            assert!(outdates_question(before, GONE, true));
+            assert!(!outdates_question(before, GONE, false), "a VPN is up");
+            assert!(!outdates_question(before, NOT_LOADED, true), "older ones");
+            assert!(!outdates_question(before, None, true));
+        }
+        // Asked since, so it doesn't say that.
+        assert!(!outdates_question(GONE, GONE, true));
+        assert!(!outdates_question(GONE, None, true));
     }
 
     #[test]
@@ -330,10 +441,10 @@ mod tests {
     #[test]
     fn no_answer_changes_nothing() {
         let now = Instant::now();
-        assert_eq!(assess(RulesCheck::Fine, false, None, now), (false, None));
-        for broken in [false, true] {
-            let same = assess(RulesCheck::Unknown, broken, None, now);
-            assert_eq!(same, (broken, None));
+        assert_eq!(check_once(RulesCheck::Fine, None, None, now), (None, None));
+        for before in [None, NOT_LOADED, GONE] {
+            let same = check_once(RulesCheck::Unknown, before, None, now);
+            assert_eq!(same, (before, None));
         }
     }
 }

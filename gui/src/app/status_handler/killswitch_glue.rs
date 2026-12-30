@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
 use super::rules_check;
-use crate::tray::{Endpoint, Survivors, VpnTray, is_returning};
+use crate::app::bypass_apply::Why;
+use crate::tray::{Endpoint, FirewallProblem, Survivors, VpnTray, is_returning};
 
 /// One-shot flag — fire the "helper missing" notification at most once per
 /// app session. The Preferences hint label persists as the visual reminder.
@@ -78,9 +79,19 @@ pub(crate) async fn sync_kill_switch(
     conn: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
 ) -> anyhow::Result<KillSwitchSync> {
+    look_first(conn, tray).await;
     let _guard = RULES_LOCK.lock().await;
     let synced = sync_locked(conn, tray).await;
     follow_up_sync(tray, synced)
+}
+
+/// Before every load of rules that should be up already: a helper that has started since has
+/// none. Loaded without a look they would be back without a word about the time without
+/// them. The caller doesn't hold [`RULES_LOCK`] yet.
+async fn look_first(conn: &zbus::Connection, tray: &ksni::blocking::Handle<VpnTray>) {
+    if crate::dbus::killswitch::rules_to_keep().is_some() {
+        rules_check::check_rules(conn, tray).await;
+    }
 }
 
 /// The same after a change of the settings. If everything is blocked because no VPN is
@@ -89,9 +100,30 @@ pub(crate) async fn resync_kill_switch(
     conn: &zbus::Connection,
     tray: &ksni::blocking::Handle<VpnTray>,
 ) -> anyhow::Result<KillSwitchSync> {
+    look_first(conn, tray).await;
     let _guard = RULES_LOCK.lock().await;
     let synced = sync_or_last_locked(conn, tray).await;
     follow_up_sync(tray, synced)
+}
+
+/// The same for rules that are up: another bypass list goes into them. Waits for a load that
+/// is under way. Returns whether they are up with it.
+pub(crate) async fn reload_if_up(
+    conn: &zbus::Connection,
+    tray: &ksni::blocking::Handle<VpnTray>,
+) -> anyhow::Result<bool> {
+    look_first(conn, tray).await;
+    let _guard = RULES_LOCK.lock().await;
+    if !crate::dbus::killswitch::rules_active() {
+        return Ok(false);
+    }
+    let synced = match sync_or_last_locked(conn, tray).await {
+        // They stay as they are, which isn't as they should be.
+        Ok(KillSwitchSync::HelperMissing) => Err(anyhow::anyhow!("the helper is not installed")),
+        synced => synced,
+    };
+    let synced = follow_up_sync(tray, synced)?;
+    Ok(matches!(synced, KillSwitchSync::Applied(_)))
 }
 
 /// Keep track of whether the rules work, for the regular check.
@@ -112,8 +144,13 @@ fn follow_up_sync(
         // What is up now, if anything, isn't what should be. The regular check tries
         // again.
         Err(_) => {
-            let was_broken = tray.update(|t| std::mem::replace(&mut t.firewall_broken, true));
-            if was_broken == Some(false) && crate::dbus::killswitch::rules_to_keep().is_none() {
+            // `Gone` stays: they aren't back just because another load has failed.
+            let is_new = tray.update(|t| {
+                let before = t.firewall_problem;
+                t.firewall_problem = before.or(Some(FirewallProblem::NotLoaded));
+                before.is_none()
+            });
+            if is_new == Some(true) && crate::dbus::killswitch::rules_to_keep().is_none() {
                 rules_check::needed_from_now();
             }
         }
@@ -138,7 +175,7 @@ pub(super) async fn sync_or_last_locked(
     if !crate::dbus::killswitch::add_rules(interfaces, servers, allow_lan).await? {
         return Ok(KillSwitchSync::HelperMissing);
     }
-    let was_broken = tray.update(|t| std::mem::take(&mut t.firewall_broken));
+    let was_broken = tray.update(|t| t.firewall_problem.take().is_some());
     Ok(KillSwitchSync::Applied(Change {
         was_broken: was_broken.unwrap_or(false),
         ..Change::default()
@@ -254,7 +291,7 @@ pub(super) async fn sync_locked(
     }
     let was_broken = tray.update(|t| {
         t.firewall_up = true;
-        std::mem::take(&mut t.firewall_broken)
+        t.firewall_problem.take().is_some()
     });
     Ok(KillSwitchSync::Applied(Change {
         covered: read,
@@ -287,9 +324,15 @@ pub(crate) async fn settle_rules(
     survivors: Survivors,
     needed_before: bool,
 ) -> bool {
+    let needed = || {
+        let enabled = crate::settings::Settings::new().enable_kill_switch();
+        enabled && (needed_before || rules_needed(tray, survivors))
+    };
+    if needed() {
+        look_first(conn, tray).await;
+    }
     let _guard = RULES_LOCK.lock().await;
-    let enabled = crate::settings::Settings::new().enable_kill_switch();
-    if !enabled || !(needed_before || rules_needed(tray, survivors)) {
+    if !needed() {
         release_locked(tray).await;
         return true;
     }
@@ -319,7 +362,7 @@ pub(crate) fn rules_needed(tray: &ksni::blocking::Handle<VpnTray>, survivors: Su
 async fn release_locked(tray: &ksni::blocking::Handle<VpnTray>) {
     let had_rules = crate::dbus::killswitch::rules_active();
     let was_broken = tray.update(|t| {
-        let was_broken = t.firewall_broken;
+        let was_broken = t.firewall_problem.is_some();
         t.end_protection();
         was_broken
     });
@@ -344,13 +387,14 @@ pub(super) async fn remove_locked(tray: &ksni::blocking::Handle<VpnTray>, had_ru
     if !crate::dbus::killswitch::remove_rules().await {
         // Without the helper it can't be told whether they are up: it takes them with it,
         // unless it was killed.
-        let broken = had_rules && !crate::dbus::killswitch::helper_may_run().await;
-        tray.update(|t| t.firewall_broken = broken);
+        let is_unclear = had_rules && !crate::dbus::killswitch::helper_may_run().await;
+        let problem = is_unclear.then_some(FirewallProblem::NotLoaded);
+        tray.update(|t| t.firewall_problem = problem);
         return false;
     }
     tray.update(|t| {
         t.firewall_up = false;
-        t.firewall_broken = false;
+        t.firewall_problem = None;
     });
     // Drift is about sets that are part of the rules.
     if crate::app::stats_poller::clear_drift(tray) {
@@ -374,6 +418,13 @@ pub(crate) fn tell_applied(tray: &ksni::blocking::Handle<VpnTray>) {
     }
 }
 
+/// A VPN is up, and there are no rules for lack of the helper. Said once per run.
+pub(crate) fn tell_helper_missing() {
+    if !HELPER_MISSING_NOTIFIED.swap(true, Ordering::Relaxed) {
+        crate::dialogs::show_helper_missing_notification();
+    }
+}
+
 pub(super) fn on_connected(
     conn: &zbus::Connection,
     session_path: &str,
@@ -384,16 +435,11 @@ pub(super) fn on_connected(
     let conn = conn.clone();
     let tray = tray.clone();
 
-    // Bypass routing is independent of kill-switch (D4). Apply whenever
-    // the user has configured bypass CIDRs — no KS gate.
-    let bypass_cidrs =
-        crate::settings::enabled_cidrs(&settings.bypass_cidrs(), &settings.bypass_cidrs_disabled());
     let ks_enabled = settings.enable_kill_switch();
 
     glib::spawn_future_local(async move {
-        // Push bypass CIDRs and install routing (replaces any prior state). The
-        // SetBypassCidrs→ApplyBypassRoutes gate lives inside apply_bypass.
-        crate::app::bypass_apply::apply_bypass(&tray, bypass_cidrs, "session connect").await;
+        // Independent of the kill-switch (D4). First: the rules contain the bypass list.
+        crate::app::bypass_apply::settle_bypass(&conn, &tray, Why::Connected).await;
 
         // Kill-switch firewall — gated by user preference.
         if !ks_enabled {
@@ -406,9 +452,7 @@ pub(super) fn on_connected(
             }
             Ok(KillSwitchSync::Applied(_)) => LEFT_OUT.to_string(),
             Ok(KillSwitchSync::HelperMissing) => {
-                if !HELPER_MISSING_NOTIFIED.swap(true, Ordering::Relaxed) {
-                    crate::dialogs::show_helper_missing_notification();
-                }
+                tell_helper_missing();
                 return;
             }
             // Already disconnected, or turned off.
