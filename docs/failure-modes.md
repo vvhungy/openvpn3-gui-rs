@@ -31,6 +31,7 @@ produces. **Fixed in S24** marks issues closed this sprint.
 | 21 | Auto-reconnect: attempts end before the VPN is up, and OpenVPN3 gives no reason | changes via signal | session removed after 3s | after 3 in a row same as #14/#15; the kill-switch stays on. Counted anew once the VPN was up, or the user connects or dismisses | — | warn | **Yes** |
 | 22 | Split tunneling: routes can't be applied, e.g. the helper is gone | unchanged | "Split tunnel: Apply failed" | "Split Tunneling Apply Failed", once; tried again with every statistics refresh | — | warn | **Yes** |
 | 23 | Split tunneling: routes can't be removed | unchanged | "Split tunnel: Could not be turned off" until they are; tried again with every statistics refresh | none | — | warn | **Yes** |
+| 24 | The sign-in can't be sent, or the session can't be asked what it wants | unchanged | unchanged | "Sign-In Failed", without a cause as none is known | none | error | **Yes** |
 
 ## Fixes applied Sprint 24
 

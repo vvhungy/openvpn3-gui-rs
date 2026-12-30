@@ -10,12 +10,15 @@
 //! Sibling modules own the two halves this one dispatches to:
 //! - [`keyring`] — open/unlock, read-back, persist (secret-store side).
 //! - [`submit`] — push values to the D-Bus input queue and act on the outcome.
+//! - [`problem`] — what the user hears if that fails.
 
 mod keyring;
+mod problem;
 mod retry;
 mod slots;
 mod submit;
 
+pub(crate) use problem::SignInProblem;
 pub(crate) use retry::{
     CREDENTIAL_ATTEMPTS, MAX_CREDENTIAL_ATTEMPTS, active_attempt_total, next_attempt,
     should_retry_auth, should_retry_auth_globally,
@@ -415,6 +418,21 @@ mod tests {
             let name = self.open()?[id as usize].1.to_string();
             Ok((kind, group, id, name, String::new(), true))
         }
+
+        /// Without questions left it refuses every value.
+        #[zbus(name = "UserInputProvide")]
+        fn provide(
+            &self,
+            _kind: u32,
+            _group: u32,
+            _id: u32,
+            _value: &str,
+        ) -> zbus::fdo::Result<()> {
+            match self.open()?.is_empty() {
+                true => Err(zbus::fdo::Error::Failed("User input not required".into())),
+                false => Err(zbus::fdo::Error::Failed("Something else".into())),
+            }
+        }
     }
 
     /// Run `test` against a session that waits for `open`.
@@ -541,6 +559,38 @@ mod tests {
             state.lock().unwrap().listed = false;
             let request = request_credentials(dbus, PATH, "/c/1", "VPN", HashMap::new());
             assert!(request.await.is_err());
+        });
+    }
+
+    /// Whatever goes wrong, the user is left with a window or a message.
+    #[test]
+    fn a_sign_in_that_fails_is_told_by_what_is_known_of_the_session() {
+        with_queue(None, async |dbus, _, state| {
+            for (listed, expected) in [
+                (true, SignInProblem::Unknown),
+                (false, SignInProblem::Ended),
+            ] {
+                state.lock().unwrap().listed = listed;
+                // The session wanted something else, and then can't be asked what.
+                let request = request_credentials(dbus, PATH, "/c/1", "VPN", HashMap::new());
+                let error = request.await.unwrap_err();
+                let problem = SignInProblem::find(dbus, PATH, error).await;
+                assert_eq!(problem, expected);
+            }
+        });
+    }
+
+    /// Only then does it make sense to ask again. Otherwise the user is told.
+    #[test]
+    fn values_that_are_not_wanted_any_more_are_told_from_other_errors() {
+        with_queue(Some(vec![(1, "password")]), async |dbus, session, state| {
+            let slots = asked(&session).await;
+            let values = [("password".to_string(), "x".to_string())];
+            let error = submit_credentials(dbus, PATH, &slots, &values).await;
+            assert!(!error.unwrap_err().is::<submit::QueueReset>());
+            state.lock().unwrap().open = Some(vec![]);
+            let error = submit_credentials(dbus, PATH, &slots, &values).await;
+            assert!(error.unwrap_err().is::<submit::QueueReset>());
         });
     }
 
